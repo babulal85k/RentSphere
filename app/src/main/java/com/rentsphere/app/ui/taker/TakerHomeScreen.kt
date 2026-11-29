@@ -1137,7 +1137,31 @@ fun TakerHomeScreen(
             notifications = notifications,
             onDismiss = { showNotifications = false },
             onDeleteNotification = onDeleteNotification,
-            onClearAllNotifications = onClearAllNotifications
+            onClearAllNotifications = onClearAllNotifications,
+            onNotificationClick = { notification ->
+                showNotifications = false
+                val text = "${notification.eventType} ${notification.subject} ${notification.body}".lowercase()
+                when {
+                    "kyc" in text || "verification" in text || "document" in text -> {
+                        showSettings = true
+                    }
+                    "ticket" in text || "support" in text || "help" in text -> {
+                        showHelp = true
+                    }
+                    "dispute" in text || "arbitration" in text -> {
+                        selectedTab = 1
+                        selectedBookingFilter = "Disputed"
+                    }
+                    else -> {
+                        selectedTab = 1
+                        selectedBookingFilter = when {
+                            "completed" in text || "return" in text -> "Completed"
+                            "pending" in text -> "Pending"
+                            else -> "Active"
+                        }
+                    }
+                }
+            }
         )
     }
 }

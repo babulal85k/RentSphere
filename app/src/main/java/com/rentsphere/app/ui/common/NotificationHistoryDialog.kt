@@ -10,6 +10,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -30,7 +31,8 @@ fun NotificationHistoryDialog(
     notifications: List<EmailNotification>,
     onDismiss: () -> Unit,
     onDeleteNotification: (String) -> Unit = {},
-    onClearAllNotifications: () -> Unit = {}
+    onClearAllNotifications: () -> Unit = {},
+    onNotificationClick: ((EmailNotification) -> Unit)? = null
 ) {
     var showClearConfirm by remember { mutableStateOf(false) }
 
@@ -76,7 +78,8 @@ fun NotificationHistoryDialog(
             }
             Spacer(Modifier.height(4.dp))
             Text(
-                "Tap any alert to view full details, copy OTPs, or dismiss",
+                if (onNotificationClick != null) "Tap any alert to jump directly to its page, or copy OTPs"
+                else "Tap any alert to view full details, copy OTPs, or dismiss",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -119,7 +122,13 @@ fun NotificationHistoryDialog(
                     items(notifications, key = { it.id }) { item ->
                         AppNotificationCard(
                             item = item,
-                            onDelete = { onDeleteNotification(item.id) }
+                            onDelete = { onDeleteNotification(item.id) },
+                            onNotificationClick = onNotificationClick?.let { onClick ->
+                                {
+                                    onClick(item)
+                                    onDismiss()
+                                }
+                            }
                         )
                     }
                 }
@@ -153,10 +162,27 @@ fun NotificationHistoryDialog(
     }
 }
 
+fun resolveNotificationTarget(item: EmailNotification): Pair<String, androidx.compose.ui.graphics.vector.ImageVector> {
+    val text = "${item.eventType} ${item.subject} ${item.body}".lowercase()
+    return when {
+        "kyc" in text || "verification" in text || "re_kyc" in text || "document" in text || "aadhaar" in text || "pan" in text ->
+            "Complete KYC Verification" to Icons.Rounded.VerifiedUser
+        "dispute" in text || "arbitration" in text || "complaint" in text ->
+            "View Dispute Resolution" to Icons.Rounded.ReportProblem
+        "ticket" in text || "support" in text || "help" in text ->
+            "SphereBot Help & Support" to Icons.Rounded.SupportAgent
+        "item_approved" in text || "item_rejected" in text || "product" in text || "asset" in text || "catalog" in text || "listing" in text ->
+            "View Listed Assets" to Icons.Rounded.Inventory2
+        else ->
+            "View Booking & OTP" to Icons.AutoMirrored.Rounded.ArrowForward
+    }
+}
+
 @Composable
 private fun AppNotificationCard(
     item: EmailNotification,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onNotificationClick: (() -> Unit)? = null
 ) {
     var isExpanded by remember { mutableStateOf(false) }
     val clipboardManager = LocalClipboardManager.current
@@ -177,6 +203,8 @@ private fun AppNotificationCard(
             ?: """\b\d{4}\b""".toRegex().find(item.body)?.value
     }
 
+    val (targetLabel, targetIcon) = remember(item) { resolveNotificationTarget(item) }
+
     Card(
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(
@@ -187,7 +215,13 @@ private fun AppNotificationCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .clickable { isExpanded = !isExpanded }
+            .clickable {
+                if (onNotificationClick != null) {
+                    onNotificationClick()
+                } else {
+                    isExpanded = !isExpanded
+                }
+            }
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -249,70 +283,87 @@ private fun AppNotificationCard(
                 lineHeight = MaterialTheme.typography.bodySmall.lineHeight * 1.2
             )
 
-            // OTP Highlight Badge & Quick Actions when expanded or OTP present
-            AnimatedVisibility(visible = isExpanded) {
-                Column(modifier = Modifier.padding(top = 12.dp)) {
-                    if (!otpMatch.isNullOrBlank()) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+            // Detected OTP badge (always visible if OTP detected, so user can easily copy without expanding)
+            if (!otpMatch.isNullOrBlank()) {
+                Spacer(Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Key, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "Detected OTP: $otpMatch",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                            )
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                clipboardManager.setText(AnnotatedString(otpMatch))
+                                Toast.makeText(context, "OTP $otpMatch copied to clipboard!", Toast.LENGTH_SHORT).show()
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            shape = RoundedCornerShape(8.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Rounded.Key, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(
-                                        "Detected OTP: $otpMatch",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        color = MaterialTheme.colorScheme.onPrimaryContainer
-                                    )
-                                }
-                                FilledTonalButton(
-                                    onClick = {
-                                        clipboardManager.setText(AnnotatedString(otpMatch))
-                                        Toast.makeText(context, "OTP $otpMatch copied to clipboard!", Toast.LENGTH_SHORT).show()
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                    shape = RoundedCornerShape(8.dp)
-                                ) {
-                                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Copy OTP", style = MaterialTheme.typography.labelSmall)
-                                }
-                            }
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Copy OTP", style = MaterialTheme.typography.labelSmall)
                         }
                     }
+                }
+            }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End,
-                        verticalAlignment = Alignment.CenterVertically
+            // Direct page redirection button (prominent action affordance)
+            if (onNotificationClick != null) {
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = onNotificationClick,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(targetIcon, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(targetLabel, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.weight(1f))
+                    Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = null, modifier = Modifier.size(16.dp))
+                }
+            }
+
+            // Quick actions / expand toggle
+            AnimatedVisibility(visible = isExpanded) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        onClick = {
+                            clipboardManager.setText(AnnotatedString("${item.subject}\n\n${item.body}"))
+                            Toast.makeText(context, "Notification copied to clipboard", Toast.LENGTH_SHORT).show()
+                        }
                     ) {
-                        TextButton(
-                            onClick = {
-                                clipboardManager.setText(AnnotatedString("${item.subject}\n\n${item.body}"))
-                                Toast.makeText(context, "Notification copied to clipboard", Toast.LENGTH_SHORT).show()
-                            }
-                        ) {
-                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Copy Full Text", style = MaterialTheme.typography.labelSmall)
-                        }
+                        Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Copy Full Text", style = MaterialTheme.typography.labelSmall)
+                    }
 
-                        TextButton(
-                            onClick = onDelete,
-                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                        ) {
-                            Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Dismiss", style = MaterialTheme.typography.labelSmall)
-                        }
+                    TextButton(
+                        onClick = onDelete,
+                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                    ) {
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Dismiss", style = MaterialTheme.typography.labelSmall)
                     }
                 }
             }
@@ -323,17 +374,22 @@ private fun AppNotificationCard(
                     horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        "Tap to expand & actions",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    Icon(
-                        Icons.Rounded.ExpandMore,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(16.dp)
-                    )
+                    TextButton(
+                        onClick = { isExpanded = true },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                    ) {
+                        Text(
+                            "More details",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Icon(
+                            Icons.Rounded.ExpandMore,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
             }
         }

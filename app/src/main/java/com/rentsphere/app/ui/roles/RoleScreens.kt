@@ -972,7 +972,25 @@ fun RenterStudioScreen(
             notifications = notifications,
             onDismiss = { showNotifications = false },
             onDeleteNotification = onDeleteNotification,
-            onClearAllNotifications = onClearAllNotifications
+            onClearAllNotifications = onClearAllNotifications,
+            onNotificationClick = { notification ->
+                showNotifications = false
+                val text = "${notification.eventType} ${notification.subject} ${notification.body}".lowercase()
+                when {
+                    "kyc" in text || "verification" in text || "document" in text -> {
+                        showSettings = true
+                    }
+                    "ticket" in text || "support" in text || "help" in text -> {
+                        showHelp = true
+                    }
+                    "item" in text || "product" in text || "asset" in text || "catalog" in text || "listing" in text -> {
+                        selectedTab = 0 // My Listed Assets
+                    }
+                    else -> {
+                        selectedTab = 1 // Bookings & OTP
+                    }
+                }
+            }
         )
     }
 
@@ -2786,7 +2804,25 @@ fun AdminCommandScreen(
             notifications = notifications,
             onDismiss = { showNotifications = false },
             onDeleteNotification = onDeleteNotification,
-            onClearAllNotifications = onClearAllNotifications
+            onClearAllNotifications = onClearAllNotifications,
+            onNotificationClick = { notification ->
+                showNotifications = false
+                val text = "${notification.eventType} ${notification.subject} ${notification.body}".lowercase()
+                when {
+                    "kyc" in text || "verification" in text || "re_kyc" in text || "document" in text -> {
+                        selectedTab = 2 // KYC tab
+                    }
+                    "dispute" in text || "arbitration" in text || "claim" in text -> {
+                        selectedTab = 3 // Disputes tab
+                    }
+                    "user" in text || "account" in text || "ban" in text -> {
+                        selectedTab = 1 // Users tab
+                    }
+                    else -> {
+                        selectedTab = 0 // Products / Catalog tab
+                    }
+                }
+            }
         )
     }
 
@@ -7361,7 +7397,28 @@ fun SuperAdminCommandScreen(
             notifications = notifications,
             onDismiss = { showNotifications = false },
             onDeleteNotification = onDeleteNotification,
-            onClearAllNotifications = onClearAllNotifications
+            onClearAllNotifications = onClearAllNotifications,
+            onNotificationClick = { notification ->
+                showNotifications = false
+                val text = "${notification.eventType} ${notification.subject} ${notification.body}".lowercase()
+                when {
+                    "kyc" in text || "verification" in text || "re_kyc" in text || "document" in text -> {
+                        selectedTab = 2 // Master KYC
+                    }
+                    "dispute" in text || "arbitration" in text || "claim" in text -> {
+                        selectedTab = 4 // Disputes
+                    }
+                    "catalog" in text || "item" in text || "product" in text || "asset" in text -> {
+                        selectedTab = 3 // Catalog
+                    }
+                    "admin" in text || "super" in text -> {
+                        selectedTab = 0 // Admins
+                    }
+                    else -> {
+                        selectedTab = 1 // Audit Tracker
+                    }
+                }
+            }
         )
     }
 }
