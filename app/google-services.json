@@ -1,6 +1,7 @@
 {
   "project_info": {
     "project_number": "668215929537",
+    "firebase_url": "https://rentsphere-9a9a2-default-rtdb.asia-southeast1.firebasedatabase.app",
     "project_id": "rentsphere-9a9a2",
     "storage_bucket": "rentsphere-9a9a2.firebasestorage.app"
   },
@@ -12,7 +13,28 @@
           "package_name": "com.rentsphere.app"
         }
       },
-      "oauth_client": [],
+      "oauth_client": [
+        {
+          "client_id": "668215929537-052f70l6nah29bkqq2khmblo91vn7gic.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.rentsphere.app",
+            "certificate_hash": "8854126c4d28d51322d099fa8518c61c302e8edd"
+          }
+        },
+        {
+          "client_id": "668215929537-u9ajl0lrphp82qilsinmqgpt2akiijgf.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.rentsphere.app",
+            "certificate_hash": "17e3d19ce99d4018d661a11e39e6734f20e99e73"
+          }
+        },
+        {
+          "client_id": "668215929537-502btjiiv4qejr6nrv37slijc5fl170j.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
       "api_key": [
         {
           "current_key": "AIzaSyBlhiB9aGSHyUBdGONsIu2iveHycBoyMIo"
@@ -20,7 +42,12 @@
       ],
       "services": {
         "appinvite_service": {
-          "other_platform_oauth_client": []
+          "other_platform_oauth_client": [
+            {
+              "client_id": "668215929537-502btjiiv4qejr6nrv37slijc5fl170j.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
         }
       }
     }
