@@ -1,0 +1,230 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Helper functions
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && (
+        request.auth.token.admin == true ||
+        request.auth.token.superAdmin == true ||
+        (exists(/databases/$(database)/documents/adminUsers/$(request.auth.uid)) && get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data.status == 'ACTIVE') ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && (
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'ADMIN' ||
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'SUPER_ADMIN'
+        ))
+      );
+    }
+
+    function isSuperAdmin() {
+      return isAuthenticated() && (
+        request.auth.token.superAdmin == true ||
+        (exists(/databases/$(database)/documents/adminUsers/$(request.auth.uid)) && get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data.role == 'super_admin') ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'SUPER_ADMIN')
+      );
+    }
+
+    // 1. ADMIN USERS DIRECTORY
+    match /adminUsers/{adminId} {
+      allow read: if isAdmin() || isSuperAdmin();
+      allow write: if isSuperAdmin();
+    }
+
+    // 2. ROLES DIRECTORY (Readable by administrators)
+    match /roles/{roleId} {
+      allow read: if isAdmin() || isSuperAdmin();
+      allow write: if isSuperAdmin();
+    }
+
+    // 3. DEPARTMENTS DIRECTORY (Readable by administrators)
+    match /departments/{deptId} {
+      allow read: if isAdmin() || isSuperAdmin();
+      allow write: if isSuperAdmin();
+    }
+
+    // 4. PLATFORM SETTINGS & BOOTSTRAP
+    match /platformSettings/{settingId} {
+      allow read: if isAdmin() || isSuperAdmin();
+      allow write: if isSuperAdmin();
+    }
+
+    // 5. ADMIN AUDIT LOGS (Immutable, tamper-proof activity logs)
+    match /adminAuditLogs/{logId} {
+      allow read: if isAdmin() || isSuperAdmin();
+      allow create: if isAdmin() || isSuperAdmin();
+      allow update, delete: if false;
+    }
+
+    // Legacy admin audit logs compatibility
+    match /admin_audit_logs/{logId} {
+      allow read: if isAdmin() || isSuperAdmin();
+      allow create: if isAdmin() || isSuperAdmin();
+      allow update, delete: if false;
+    }
+
+    match /admin_activity_logs/{logId} {
+      allow read: if isAdmin() || isSuperAdmin();
+      allow create: if isAdmin() || isSuperAdmin();
+      allow update, delete: if false;
+    }
+
+    // 6. LEGACY SYSTEM CONFIG (Previously insecure; locked to admin read, zero client writes)
+    match /system_config/{configId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // 7. USERS COLLECTION (Customers & Vendors)
+    // - Authenticated users can read public member profiles
+    // - Users can create and update their own basic profile
+    // - Users CANNOT promote themselves to ADMIN or SUPER_ADMIN
+    // - Users CANNOT alter administrative authority levels
+    match /users/{userId} {
+      allow read: if isAuthenticated();
+
+      allow create: if isAuthenticated() && (
+        (request.auth.uid == userId
+          && request.resource.data.role != 'ADMIN'
+          && request.resource.data.role != 'SUPER_ADMIN')
+        || isSuperAdmin()
+        || (isAdmin() && request.resource.data.role != 'SUPER_ADMIN')
+      );
+
+      allow update: if isAuthenticated() && (
+        // Self-update without privilege escalation
+        (request.auth.uid == userId
+          && (!('role' in request.resource.data) || request.resource.data.role == resource.data.role || (request.resource.data.role != 'ADMIN' && request.resource.data.role != 'SUPER_ADMIN'))
+          && (!('adminLevel' in request.resource.data) || request.resource.data.adminLevel == resource.data.adminLevel)
+          && (!('adminPermissions' in request.resource.data) || request.resource.data.adminPermissions == resource.data.adminPermissions)
+        )
+        // Or Super Admin management
+        || isSuperAdmin()
+      );
+
+      // Super Admin or self-deletion of customer/vendor accounts (Super Admin cannot be deleted by client)
+      allow delete: if isSuperAdmin() || (isAuthenticated() && request.auth.uid == userId && resource.data.role != 'SUPER_ADMIN');
+    }
+
+    // 8. ITEMS COLLECTION (Listings)
+    match /items/{itemId} {
+      allow read: if true;
+      allow create, update: if isAuthenticated();
+      allow delete: if isAuthenticated();
+    }
+
+    // 9. BOOKINGS COLLECTION (Escrow & Rentals)
+    match /bookings/{bookingId} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated();
+      allow delete: if isAuthenticated();
+    }
+
+    // 10. NOTIFICATIONS COLLECTION
+    match /notifications/{notificationId} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated();
+      allow delete: if isAuthenticated();
+    }
+
+    // 11. REVIEWS COLLECTION
+    match /reviews/{reviewId} {
+      allow read: if true;
+      allow create, update: if isAuthenticated();
+      allow delete: if isAuthenticated();
+    }
+
+    // 12. SUPPORT TICKETS
+    match /support_tickets/{ticketId} {
+      allow read, write: if isAuthenticated();
+    }
+
+
+    // 14. HANDOVER RECORDS (Immutable proof of physical custody transfer)
+    match /handoverRecords/{handoverId} {
+      allow read: if isAuthenticated() && (
+        resource.data.takerId == request.auth.uid ||
+        resource.data.renterId == request.auth.uid ||
+        isAdmin()
+      );
+      allow write: if false; // Created strictly via Cloud Functions (confirmHandover)
+    }
+
+    // 15. HANDOVER CHALLENGES (Dual verification tokens & hashed OTPs)
+    match /handoverChallenges/{bookingId} {
+      allow read: if isAuthenticated() && (
+        resource.data.takerId == request.auth.uid ||
+        resource.data.renterId == request.auth.uid ||
+        isAdmin()
+      );
+      allow write: if false; // Generated and verified strictly via Cloud Functions
+    }
+
+    // 16. RETURN REQUESTS
+    match /returnRequests/{requestId} {
+      allow read: if isAuthenticated() && (
+        resource.data.customerId == request.auth.uid ||
+        resource.data.vendorId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isAuthenticated() && request.resource.data.customerId == request.auth.uid;
+      allow update: if isAuthenticated() && (
+        resource.data.customerId == request.auth.uid ||
+        resource.data.vendorId == request.auth.uid ||
+        isAdmin()
+      );
+      allow delete: if false;
+    }
+
+    // 17. RETURN CHALLENGES (Return QR & hashed OTP sessions)
+    match /returnChallenges/{bookingId} {
+      allow read: if isAuthenticated() && (
+        resource.data.customerId == request.auth.uid ||
+        resource.data.vendorId == request.auth.uid ||
+        isAdmin()
+      );
+      allow write: if false; // Managed strictly via Cloud Functions
+    }
+
+    // 18. RETURN INSPECTIONS (Condition assessments & evidence)
+    match /returnInspections/{inspectionId} {
+      allow read: if isAuthenticated() && (
+        resource.data.customerId == request.auth.uid ||
+        resource.data.vendorId == request.auth.uid ||
+        isAdmin()
+      );
+      allow write: if false; // Recorded strictly via Cloud Functions (submitReturnInspection)
+    }
+
+    // 19. DAMAGE CLAIMS & DISPUTES
+    match /damageClaims/{claimId} {
+      allow read: if isAuthenticated() && (
+        resource.data.customerId == request.auth.uid ||
+        resource.data.vendorId == request.auth.uid ||
+        isAdmin()
+      );
+      allow write: if false; // Managed strictly via Cloud Functions and Admin review
+    }
+
+    // 20. LEDGER ENTRIES & ESCROW RELEASES (Immutable financial records)
+    match /ledgerEntries/{entryId} {
+      allow read: if isAuthenticated() && (
+        resource.data.actorUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow write: if false; // Zero client writes; ledger is backend-only
+    }
+
+    // 21. SECURITY DEPOSITS
+    match /securityDeposits/{depositId} {
+      allow read: if isAuthenticated() && (
+        resource.data.customerId == request.auth.uid ||
+        resource.data.vendorId == request.auth.uid ||
+        isAdmin()
+      );
+      allow write: if false; // Created and refunded strictly via Cloud Functions
+    }
+  }
+}

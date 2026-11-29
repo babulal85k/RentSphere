@@ -1,0 +1,42 @@
+# Service Account Keys & Secrets (STRICTLY PROHIBITED FROM REPOSITORY)
+*serviceAccountKey*.json
+*service-account*.json
+*-firebase-adminsdk-*.json
+*.pem
+*.p12
+*.key
+.env
+.env.local
+*.bb.json
+
+# Memory Dumps & Diagnostics
+*.hprof
+
+# IDE & Android Studio
+*.iml
+.gradle/
+.gradle
+local.properties
+.idea/
+.idea
+
+# Build Artifacts
+.DS_Store
+build/
+*/build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+
+# Node & Cloud Functions
+functions/node_modules/
+functions/lib/
+functions/.runtimeconfig.json
+
+# Logs
+firebase-debug.log
+firebase-debug.*.log
+firestore-debug.log
+ui-debug.log
