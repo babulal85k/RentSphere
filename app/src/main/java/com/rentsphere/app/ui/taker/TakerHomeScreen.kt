@@ -73,6 +73,7 @@ fun TakerHomeScreen(
     var showSettings by remember { mutableStateOf(false) }
     var showHelp by remember { mutableStateOf(false) }
     var showNotifications by remember { mutableStateOf(false) }
+    var showOptionsMenu by remember { mutableStateOf(false) }
 
     // Delivery Location PIN Selection
     var customerPinCode by remember { mutableStateOf("560001") }
@@ -200,12 +201,15 @@ fun TakerHomeScreen(
                     }
                 },
                 actions = {
-                    // Notifications Tray Button
+                    // Notifications Tray Button with Live Count Badge
                     IconButton(onClick = { showNotifications = true }) {
                         BadgedBox(
                             badge = {
                                 if (notifications.isNotEmpty()) {
-                                    Badge { Text(notifications.size.coerceAtMost(99).toString()) }
+                                    Badge(
+                                        containerColor = MaterialTheme.colorScheme.error,
+                                        contentColor = MaterialTheme.colorScheme.onError
+                                    ) { Text(notifications.size.coerceAtMost(99).toString()) }
                                 }
                             }
                         ) {
@@ -213,14 +217,140 @@ fun TakerHomeScreen(
                         }
                     }
 
-                    // Help & FAQ
+                    // SphereBot 24/7 AI Assistant Shortcut
                     IconButton(onClick = { showHelp = true }) {
-                        Icon(Icons.Rounded.SupportAgent, contentDescription = "Help & Support")
+                        Icon(Icons.Rounded.SmartToy, contentDescription = "SphereBot AI Help", tint = MaterialTheme.colorScheme.primary)
                     }
 
-                    // Settings & Profile
-                    IconButton(onClick = { showSettings = true }) {
-                        Icon(Icons.Rounded.Settings, contentDescription = "Settings")
+                    // Upgraded Action Overflow Menu
+                    Box {
+                        IconButton(onClick = { showOptionsMenu = true }) {
+                            Icon(Icons.Rounded.MoreVert, contentDescription = "More Options")
+                        }
+
+                        DropdownMenu(
+                            expanded = showOptionsMenu,
+                            onDismissRequest = { showOptionsMenu = false },
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.widthIn(min = 220.dp)
+                        ) {
+                            // User Info Card Header
+                            DropdownMenuItem(
+                                text = {
+                                    Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                                        Text(
+                                            user.fullName.ifBlank { "User Account" },
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            user.effectiveEmail.ifBlank { user.effectivePhone }.ifBlank { "Borrower Member" },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                },
+                                onClick = {
+                                    showOptionsMenu = false
+                                    showSettings = true
+                                },
+                                leadingIcon = {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.primaryContainer,
+                                        modifier = Modifier.size(36.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text(
+                                                user.fullName.take(1).uppercase().ifBlank { "U" },
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer
+                                            )
+                                        }
+                                    }
+                                }
+                            )
+
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+                            // Delivery Location / PIN Selector
+                            DropdownMenuItem(
+                                text = { Text("Delivery PIN ($customerPinCode)") },
+                                onClick = {
+                                    showOptionsMenu = false
+                                    showPinSelectorDialog = true
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.PinDrop, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                }
+                            )
+
+                            // Profile & App Settings
+                            DropdownMenuItem(
+                                text = { Text("Account & Settings") },
+                                onClick = {
+                                    showOptionsMenu = false
+                                    showSettings = true
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.Settings, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                }
+                            )
+
+                            // SphereBot AI & FAQ
+                            DropdownMenuItem(
+                                text = { Text("SphereBot AI Help & FAQ") },
+                                onClick = {
+                                    showOptionsMenu = false
+                                    showHelp = true
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.SupportAgent, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
+                                }
+                            )
+
+                            // Theme Toggle Menu item
+                            val isDark = currentThemeMode == com.rentsphere.app.ui.theme.AppThemeMode.DARK
+                            DropdownMenuItem(
+                                text = {
+                                    Text(if (isDark) "Switch to Light Mode" else "Switch to Dark Mode")
+                                },
+                                onClick = {
+                                    showOptionsMenu = false
+                                    onThemeModeChange(
+                                        if (isDark) com.rentsphere.app.ui.theme.AppThemeMode.LIGHT
+                                        else com.rentsphere.app.ui.theme.AppThemeMode.DARK
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        if (isDark) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.tertiary
+                                    )
+                                }
+                            )
+
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+                            // Sign Out
+                            DropdownMenuItem(
+                                text = {
+                                    Text("Sign Out", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+                                },
+                                onClick = {
+                                    showOptionsMenu = false
+                                    onLogout()
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.AutoMirrored.Rounded.Logout,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            )
+                        }
                     }
                 }
             )

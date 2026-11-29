@@ -13,6 +13,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -89,6 +90,7 @@ fun RenterStudioScreen(
     var showSettings by remember { mutableStateOf(false) }
     var showHelp by remember { mutableStateOf(false) }
     var showNotifications by remember { mutableStateOf(false) }
+    var showOptionsMenu by remember { mutableStateOf(false) }
 
     // Upload Recent Photo Dialog State (itemId, bookingId?)
     var photoUploadTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
@@ -146,7 +148,10 @@ fun RenterStudioScreen(
                         BadgedBox(
                             badge = {
                                 if (notifications.isNotEmpty()) {
-                                    Badge { Text(notifications.size.coerceAtMost(99).toString()) }
+                                    Badge(
+                                        containerColor = MaterialTheme.colorScheme.error,
+                                        contentColor = MaterialTheme.colorScheme.onError
+                                    ) { Text(notifications.size.coerceAtMost(99).toString()) }
                                 }
                             }
                         ) {
@@ -154,10 +159,133 @@ fun RenterStudioScreen(
                         }
                     }
                     IconButton(onClick = { showHelp = true }) {
-                        Icon(Icons.Rounded.SupportAgent, contentDescription = "Help & Support")
+                        Icon(Icons.Rounded.SmartToy, contentDescription = "SphereBot AI Help", tint = MaterialTheme.colorScheme.primary)
                     }
-                    IconButton(onClick = { showSettings = true }) {
-                        Icon(Icons.Rounded.Settings, contentDescription = "Settings")
+
+                    // Upgraded Overflow Menu for Vendor / Owner
+                    Box {
+                        IconButton(onClick = { showOptionsMenu = true }) {
+                            Icon(Icons.Rounded.MoreVert, contentDescription = "More Options")
+                        }
+
+                        DropdownMenu(
+                            expanded = showOptionsMenu,
+                            onDismissRequest = { showOptionsMenu = false },
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.widthIn(min = 220.dp)
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                                        Text(
+                                            user.fullName.ifBlank { "Owner Account" },
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            user.effectiveEmail.ifBlank { user.effectivePhone }.ifBlank { "Vendor Partner" },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                },
+                                onClick = {
+                                    showOptionsMenu = false
+                                    showSettings = true
+                                },
+                                leadingIcon = {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                        modifier = Modifier.size(36.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text(
+                                                user.fullName.take(1).uppercase().ifBlank { "O" },
+                                                fontWeight = FontWeight.Bold,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                                            )
+                                        }
+                                    }
+                                }
+                            )
+
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+                            DropdownMenuItem(
+                                text = { Text("List New Asset") },
+                                onClick = {
+                                    showOptionsMenu = false
+                                    selectedTab = 0
+                                    isAddingItem = true
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.AddCircleOutline, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                }
+                            )
+
+                            DropdownMenuItem(
+                                text = { Text("Account & Settings") },
+                                onClick = {
+                                    showOptionsMenu = false
+                                    showSettings = true
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.Settings, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                }
+                            )
+
+                            DropdownMenuItem(
+                                text = { Text("SphereBot AI Help & FAQ") },
+                                onClick = {
+                                    showOptionsMenu = false
+                                    showHelp = true
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Rounded.SupportAgent, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
+                                }
+                            )
+
+                            val isDark = currentThemeMode == com.rentsphere.app.ui.theme.AppThemeMode.DARK
+                            DropdownMenuItem(
+                                text = {
+                                    Text(if (isDark) "Switch to Light Mode" else "Switch to Dark Mode")
+                                },
+                                onClick = {
+                                    showOptionsMenu = false
+                                    onThemeModeChange(
+                                        if (isDark) com.rentsphere.app.ui.theme.AppThemeMode.LIGHT
+                                        else com.rentsphere.app.ui.theme.AppThemeMode.DARK
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        if (isDark) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.tertiary
+                                    )
+                                }
+                            )
+
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+                            DropdownMenuItem(
+                                text = {
+                                    Text("Sign Out", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+                                },
+                                onClick = {
+                                    showOptionsMenu = false
+                                    onLogout()
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.AutoMirrored.Rounded.Logout,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            )
+                        }
                     }
                 }
             )
