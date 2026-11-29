@@ -480,6 +480,17 @@ object AppStrings {
         "Remaining" to "शेष समय",
         "Escrow Protection Active" to "एस्क्रो सुरक्षा सक्रिय",
         "Secured" to "सुरक्षित",
+        "Add Photo" to "फोटो जोड़ें",
+        "Select Photo Source" to "फोटो स्रोत चुनें",
+        "Take Photo with Camera" to "कैमरा से फोटो खींचें",
+        "Capture clear photo using device camera" to "डिवाइस कैमरे से स्पष्ट फोटो लें",
+        "Choose from Gallery" to "गैलरी से चुनें",
+        "Choose photos from device gallery" to "डिवाइस गैलरी से तस्वीरें चुनें",
+        "Choose multiple photos from device gallery" to "डिवाइस गैलरी से कई तस्वीरें चुनें",
+        "Upload Asset Photos (Camera or Gallery)" to "सामान की तस्वीरें जोड़ें (कैमरा या गैलरी)",
+        "Upload Photo (Camera or Gallery)" to "तस्वीर जोड़ें (कैमरा या गैलरी)",
+        "Add Image (Camera or Gallery)" to "तस्वीर जोड़ें (कैमरा या गैलरी)",
+        "Add Photos (Camera / Gallery)" to "तस्वीरें जोड़ें (कैमरा / गैलरी)",
 
         // Additional Renter, Admin & SuperAdmin Strings
         "List Asset" to "सामान लिस्ट करें",

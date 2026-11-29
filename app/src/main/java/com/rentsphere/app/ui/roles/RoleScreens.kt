@@ -472,7 +472,7 @@ fun RenterStudioScreen(
                                         // Multi-Image Upload & Preview Section
                                         Text("Asset Images (Add Multiple Photos)", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                                         MultipleImagePickerButton(
-                                            buttonText = "Upload Asset Photos from Device",
+                                            buttonText = "Add Photos (Camera / Gallery)".tr(),
                                             folder = "items",
                                             onUploadImage = onUploadImage,
                                             onImagesUploaded = { urls ->
@@ -1334,7 +1334,7 @@ fun RenterStudioScreen(
                     HorizontalDivider()
                     Text("Images (${editImageList.size})", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                     MultipleImagePickerButton(
-                        buttonText = "Upload Photos from Device",
+                        buttonText = "Add Photos (Camera / Gallery)".tr(),
                         folder = "items",
                         onUploadImage = onUploadImage,
                         onImagesUploaded = { urls ->

@@ -19,6 +19,7 @@
 local.properties
 .idea/
 .idea
+.kotlin/
 
 # Build Artifacts
 .DS_Store
@@ -29,6 +30,7 @@ captures/
 .cxx/
 *.apk
 *.aab
+app/release/
 
 # Node & Cloud Functions
 functions/node_modules/
