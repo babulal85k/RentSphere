@@ -39,6 +39,7 @@ import com.rentsphere.app.ui.common.AppStrings
 import com.rentsphere.app.ui.common.LocalAppLanguage
 import com.rentsphere.app.ui.common.RentSphereLogo
 import com.rentsphere.app.ui.common.TopBarLanguageToggle
+import com.rentsphere.app.ui.common.tr
 import com.rentsphere.app.ui.theme.SuccessGreen
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -223,7 +224,7 @@ fun AuthScreen(
                                 shape = SegmentedButtonDefaults.itemShape(0, 2)
                             ) {
                                 Text(
-                                    "Sign In",
+                                    "Sign In".tr(currentLanguage),
                                     fontWeight = if (currentMode != AuthMode.REGISTER) FontWeight.Bold else FontWeight.Normal
                                 )
                             }
@@ -233,7 +234,7 @@ fun AuthScreen(
                                 shape = SegmentedButtonDefaults.itemShape(1, 2)
                             ) {
                                 Text(
-                                    "Create Account",
+                                    "Create Account".tr(currentLanguage),
                                     fontWeight = if (currentMode == AuthMode.REGISTER) FontWeight.Bold else FontWeight.Normal
                                 )
                             }
@@ -251,12 +252,12 @@ fun AuthScreen(
                         ) {
                             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 Text(
-                                    "Welcome Back",
+                                    "Welcome Back".tr(currentLanguage),
                                     style = MaterialTheme.typography.titleLarge,
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    "Sign in to access your rentals, catalog and escrow wallet.",
+                                    "Sign in to access your rentals, catalog and escrow wallet.".tr(currentLanguage),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -265,7 +266,7 @@ fun AuthScreen(
                                 OutlinedTextField(
                                     value = loginIdentifier,
                                     onValueChange = { loginIdentifier = it },
-                                    label = { Text("Email or Mobile Number") },
+                                    label = { Text("Email or Mobile Number".tr(currentLanguage)) },
                                     placeholder = { Text("name@domain.com or +91 9876543210") },
                                     leadingIcon = {
                                         Icon(
@@ -287,7 +288,7 @@ fun AuthScreen(
                                 OutlinedTextField(
                                     value = loginPassword,
                                     onValueChange = { loginPassword = it },
-                                    label = { Text("Password") },
+                                    label = { Text("Password".tr(currentLanguage)) },
                                     leadingIcon = {
                                         Icon(Icons.Rounded.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                                     },
@@ -327,7 +328,7 @@ fun AuthScreen(
                                         contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp)
                                     ) {
                                         Text(
-                                            "Forgot Password?",
+                                            "Forgot Password?".tr(currentLanguage),
                                             style = MaterialTheme.typography.labelMedium,
                                             color = MaterialTheme.colorScheme.primary,
                                             fontWeight = FontWeight.SemiBold
@@ -381,7 +382,7 @@ fun AuthScreen(
                                     } else {
                                         Icon(Icons.AutoMirrored.Rounded.Login, contentDescription = null, modifier = Modifier.size(18.dp))
                                         Spacer(Modifier.width(8.dp))
-                                        Text("Sign In", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                                        Text("Sign In".tr(currentLanguage), fontWeight = FontWeight.Bold, fontSize = 15.sp)
                                     }
                                 }
 
@@ -394,7 +395,7 @@ fun AuthScreen(
                                 ) {
                                     HorizontalDivider(modifier = Modifier.weight(1f))
                                     Text(
-                                        "  OR CONTINUE WITH  ",
+                                        if (currentLanguage == AppLanguage.HINDI) "  या इनके साथ जारी रखें  " else "  OR CONTINUE WITH  ",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -436,7 +437,7 @@ fun AuthScreen(
                                             modifier = Modifier.size(20.dp)
                                         )
                                         Spacer(Modifier.width(6.dp))
-                                        Text("Phone OTP", fontWeight = FontWeight.SemiBold)
+                                        Text(if (currentLanguage == AppLanguage.HINDI) "फ़ोन ओटीपी" else "Phone OTP", fontWeight = FontWeight.SemiBold)
                                     }
                                 }
 
@@ -447,13 +448,13 @@ fun AuthScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        "Don't have an account?",
+                                        if (currentLanguage == AppLanguage.HINDI) "खाता नहीं है?" else "Don't have an account?",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                     TextButton(onClick = { currentMode = AuthMode.REGISTER }) {
                                         Text(
-                                            "Create Account",
+                                            "Create Account".tr(currentLanguage),
                                             fontWeight = FontWeight.Bold,
                                             style = MaterialTheme.typography.labelMedium
                                         )

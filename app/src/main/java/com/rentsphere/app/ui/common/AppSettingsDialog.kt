@@ -73,7 +73,7 @@ fun AppSettingsDialog(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    "RentSphere Settings",
+                    "RentSphere Settings".tr(),
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold
                 )
@@ -124,7 +124,7 @@ fun AppSettingsDialog(
 
                         AssistChip(
                             onClick = {},
-                            label = { Text(user.role.label.substringBefore(" ")) }
+                            label = { Text(user.role.getLocalizedLabel(LocalAppLanguage.current).substringBefore(" ")) }
                         )
                     }
 
@@ -147,12 +147,12 @@ fun AppSettingsDialog(
                         Icon(Icons.Rounded.LocationOn, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         val locText = if (user.address.isNotBlank()) "${user.address}, ${user.city}, ${user.state}" else "${user.city}, ${user.state}"
-                        Text("Location: $locText", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                        Text("${"Location".tr()}: $locText", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
                         TextButton(
                             onClick = { showLocationDialog = true },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                         ) {
-                            Text("Change")
+                            Text("Change".tr())
                         }
                     }
 
@@ -161,14 +161,14 @@ fun AppSettingsDialog(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Rounded.Phone, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Phone: ${user.phoneNumber}", style = MaterialTheme.typography.bodySmall)
+                            Text("${"Phone".tr()}: ${user.phoneNumber}", style = MaterialTheme.typography.bodySmall)
                         }
                     }
                     if (user.email.isNotBlank()) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Rounded.Email, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("Email: ${user.email}", style = MaterialTheme.typography.bodySmall)
+                            Text("${"Email".tr()}: ${user.email}", style = MaterialTheme.typography.bodySmall)
                         }
                     }
 
@@ -181,16 +181,16 @@ fun AppSettingsDialog(
                     ) {
                         Icon(Icons.Rounded.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Edit Profile & Add Details")
+                        Text("Edit Profile & Add Details".tr())
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         val isVerified = user.isActuallyVerified
                         val statusText = when {
-                            user.kycStatus == "RE_KYC_REQUIRED" -> "Re-KYC Verification Required"
-                            isVerified -> "KYC Verified Member"
-                            user.kycStatus == "PENDING" -> "KYC Under Admin Review"
-                            user.kycStatus == "REJECTED" -> "KYC Verification Rejected"
-                            else -> "KYC Verification Incomplete"
+                            user.kycStatus == "RE_KYC_REQUIRED" -> "Re-KYC Verification Required".tr()
+                            isVerified -> "KYC Verified Member".tr()
+                            user.kycStatus == "PENDING" -> "KYC Under Admin Review".tr()
+                            user.kycStatus == "REJECTED" -> "KYC Verification Rejected".tr()
+                            else -> "KYC Verification Incomplete".tr()
                         }
                         val statusColor = when {
                             user.kycStatus == "RE_KYC_REQUIRED" -> MaterialTheme.colorScheme.error
@@ -238,9 +238,9 @@ fun AppSettingsDialog(
                             Spacer(Modifier.width(6.dp))
                             Text(
                                 when {
-                                    user.kycStatus == "RE_KYC_REQUIRED" -> "Complete Re-KYC Verification"
-                                    user.kycStatus == "PENDING" -> "Update KYC Submission"
-                                    else -> "Submit KYC Identity Proof"
+                                    user.kycStatus == "RE_KYC_REQUIRED" -> "Complete Re-KYC Verification".tr()
+                                    user.kycStatus == "PENDING" -> "Update KYC Submission".tr()
+                                    else -> "Submit KYC Identity Proof".tr()
                                 }
                             )
                         }
@@ -259,7 +259,7 @@ fun AppSettingsDialog(
                                 onClick = { showKycDialog = true },
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
                             ) {
-                                Text("Re-verify / Update ID", style = MaterialTheme.typography.labelSmall)
+                                Text("Re-verify / Update ID".tr(), style = MaterialTheme.typography.labelSmall)
                             }
                         }
                     }
@@ -267,36 +267,36 @@ fun AppSettingsDialog(
             }
 
             // In-App Notification Alerts
-            Text("In-App Notification Alerts", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text("In-App Notification Alerts".tr(), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             Card(
                 shape = RoundedCornerShape(16.dp),
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
             ) {
                 Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                     NotificationToggleRow(
-                        title = "Booking Requests & Escrow Alerts",
-                        subtitle = "Alert breakdown when item is booked or requested",
+                        title = "Booking Requests & Escrow Alerts".tr(),
+                        subtitle = "Alert breakdown when item is booked or requested".tr(),
                         checked = alertsOnBooked,
                         onCheckedChange = { alertsOnBooked = it }
                     )
                     HorizontalDivider()
                     NotificationToggleRow(
-                        title = "Booking Approval & Pickup OTP",
-                        subtitle = "Handover OTP alert when booking is approved",
+                        title = "Booking Approval & Pickup OTP".tr(),
+                        subtitle = "Handover OTP alert when booking is approved".tr(),
                         checked = alertsOnApproved,
                         onCheckedChange = { alertsOnApproved = it }
                     )
                     HorizontalDivider()
                     NotificationToggleRow(
-                        title = "Delivery & Return OTP Updates",
-                        subtitle = "Handover delivery confirmation & return OTP alert",
+                        title = "Delivery & Return OTP Updates".tr(),
+                        subtitle = "Handover delivery confirmation & return OTP alert".tr(),
                         checked = alertsOnDelivered,
                         onCheckedChange = { alertsOnDelivered = it }
                     )
                     HorizontalDivider()
                     NotificationToggleRow(
-                        title = "Decline & Refund Alerts",
-                        subtitle = "Instant alert when booking is declined & refunded",
+                        title = "Decline & Refund Alerts".tr(),
+                        subtitle = "Instant alert when booking is declined & refunded".tr(),
                         checked = alertsOnRejected,
                         onCheckedChange = { alertsOnRejected = it }
                     )
@@ -309,10 +309,10 @@ fun AppSettingsDialog(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                            Text("Device Push Notifications", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                            Text("Device Push Notifications".tr(), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
                             Text(
-                                if (DeviceNotificationHelper.hasNotificationPermission(context)) "Active & enabled on this Android device"
-                                else "Permission needed for heads-up alerts",
+                                if (DeviceNotificationHelper.hasNotificationPermission(context)) "Active & enabled on this Android device".tr()
+                                else "Permission needed for heads-up alerts".tr(),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = if (DeviceNotificationHelper.hasNotificationPermission(context)) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
                             )
@@ -338,12 +338,12 @@ fun AppSettingsDialog(
             }
 
             // Theme Selection
-            Text("Appearance", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+            Text("Appearance".tr(), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                 val modes = listOf(
-                    AppThemeMode.SYSTEM to "System",
-                    AppThemeMode.LIGHT to "Light",
-                    AppThemeMode.DARK to "Dark"
+                    AppThemeMode.SYSTEM to "System".tr(),
+                    AppThemeMode.LIGHT to "Light".tr(),
+                    AppThemeMode.DARK to "Dark".tr()
                 )
                 modes.forEachIndexed { index, (mode, label) ->
                     SegmentedButton(
@@ -374,7 +374,7 @@ fun AppSettingsDialog(
             ) {
                 Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(8.dp))
-                Text("Sign Out of Account")
+                Text("Sign Out of Account".tr())
             }
 
             // Danger Zone: Account Deletion
@@ -386,7 +386,7 @@ fun AppSettingsDialog(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Rounded.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(20.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Danger Zone", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
+                        Text("Danger Zone".tr(), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
                     }
                     Text(
                         "Deactivate your RentSphere account and delist all items. Your account will become inactive and you will be signed out. Historical transactions and identity records remain securely archived for regulatory and security compliance.",
@@ -401,7 +401,7 @@ fun AppSettingsDialog(
                     ) {
                         Icon(Icons.Rounded.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Deactivate / Delete My Account")
+                        Text("Deactivate / Delete My Account".tr())
                     }
                 }
             }

@@ -35,6 +35,9 @@ import com.rentsphere.app.ui.common.LocalAppLanguage
 import com.rentsphere.app.ui.common.NotificationHistoryDialog
 import com.rentsphere.app.ui.common.SingleImagePickerButton
 import com.rentsphere.app.ui.common.TopBarLanguageToggle
+import com.rentsphere.app.ui.common.getLocalizedName
+import com.rentsphere.app.ui.common.getLocalizedTitle
+import com.rentsphere.app.ui.common.tr
 import com.rentsphere.app.ui.theme.SuccessGreen
 import com.rentsphere.app.ui.theme.TertiaryLight
 
@@ -192,7 +195,7 @@ fun TakerHomeScreen(
                 title = {
                     Column {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("RentSphere", fontWeight = FontWeight.ExtraBold)
+                            Text("RentSphere".tr(currentLanguage), fontWeight = FontWeight.ExtraBold)
                             Spacer(Modifier.width(6.dp))
                             Badge(
                                 containerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -200,7 +203,7 @@ fun TakerHomeScreen(
                             ) { Text(AppStrings.roleBorrower(currentLanguage)) }
                         }
                         Text(
-                            "${user.city}, ${user.state} • ${selectedScope.title}",
+                            "${user.city}, ${user.state} • ${selectedScope.getLocalizedTitle(currentLanguage)}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -285,7 +288,7 @@ fun TakerHomeScreen(
 
                             // Delivery Location / PIN Selector
                             DropdownMenuItem(
-                                text = { Text("Delivery PIN ($customerPinCode)") },
+                                text = { Text(if (currentLanguage == AppLanguage.HINDI) "डिलीवरी पिन ($customerPinCode)" else "Delivery PIN ($customerPinCode)") },
                                 onClick = {
                                     showOptionsMenu = false
                                     showPinSelectorDialog = true
@@ -297,7 +300,7 @@ fun TakerHomeScreen(
 
                             // Profile & App Settings
                             DropdownMenuItem(
-                                text = { Text("Account & Settings") },
+                                text = { Text("Account & Settings".tr(currentLanguage)) },
                                 onClick = {
                                     showOptionsMenu = false
                                     showSettings = true
@@ -309,7 +312,7 @@ fun TakerHomeScreen(
 
                             // SphereBot AI & FAQ
                             DropdownMenuItem(
-                                text = { Text("SphereBot AI Help & FAQ") },
+                                text = { Text("SphereBot AI Help & FAQ".tr(currentLanguage)) },
                                 onClick = {
                                     showOptionsMenu = false
                                     showHelp = true
@@ -323,7 +326,7 @@ fun TakerHomeScreen(
                             val isDark = currentThemeMode == com.rentsphere.app.ui.theme.AppThemeMode.DARK
                             DropdownMenuItem(
                                 text = {
-                                    Text(if (isDark) "Switch to Light Mode" else "Switch to Dark Mode")
+                                    Text(if (isDark) (if (currentLanguage == AppLanguage.HINDI) "लाइट मोड में बदलें" else "Switch to Light Mode") else (if (currentLanguage == AppLanguage.HINDI) "डार्क मोड में बदलें" else "Switch to Dark Mode"))
                                 },
                                 onClick = {
                                     showOptionsMenu = false
@@ -346,7 +349,7 @@ fun TakerHomeScreen(
                             // Sign Out
                             DropdownMenuItem(
                                 text = {
-                                    Text("Sign Out", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+                                    Text("Sign Out".tr(currentLanguage), color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
                                 },
                                 onClick = {
                                     showOptionsMenu = false
@@ -449,7 +452,7 @@ fun TakerHomeScreen(
                             )
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                "Delivering to $customerPinCode",
+                                if (currentLanguage == AppLanguage.HINDI) "डिलीवरी स्थान: $customerPinCode" else "Delivering to $customerPinCode",
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.primary
@@ -654,7 +657,7 @@ fun TakerHomeScreen(
                                 FilterChip(
                                     selected = selectedCategory == cat,
                                     onClick = { selectedCategory = cat },
-                                    label = { Text(cat, style = MaterialTheme.typography.labelMedium) },
+                                    label = { Text(cat.tr(currentLanguage), style = MaterialTheme.typography.labelMedium) },
                                     shape = RoundedCornerShape(12.dp),
                                     colors = FilterChipDefaults.filterChipColors(
                                         selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -735,7 +738,7 @@ fun TakerHomeScreen(
                             FilterChip(
                                 selected = selectedScope == scope,
                                 onClick = { selectedScope = scope },
-                                label = { Text(scope.title, style = MaterialTheme.typography.labelMedium) },
+                                label = { Text(scope.getLocalizedTitle(currentLanguage), style = MaterialTheme.typography.labelMedium) },
                                 shape = RoundedCornerShape(12.dp),
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
@@ -1195,6 +1198,7 @@ private fun TakerBookingCard(
         elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
+        val curLang = LocalAppLanguage.current
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(booking.itemTitle, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
@@ -1202,20 +1206,20 @@ private fun TakerBookingCard(
                 if (booking.isEarlyReturnRequested) {
                     AssistChip(
                         onClick = {},
-                        label = { Text("Early Return") },
+                        label = { Text("Early Return".tr()) },
                         colors = AssistChipDefaults.assistChipColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)
                     )
                     Spacer(Modifier.width(6.dp))
                 }
                 AssistChip(
                     onClick = {},
-                    label = { Text(booking.status.displayTitle) }
+                    label = { Text(booking.status.getLocalizedTitle(curLang)) }
                 )
             }
 
             Text(
-                "Duration: ${booking.totalEffectiveDays} Days (${booking.selectedScope.title})" +
-                        if (booking.startDateDelayDays > 0) " • Delayed start +${booking.startDateDelayDays}d" else "",
+                "${"Duration".tr()}: ${booking.totalEffectiveDays} ${"days".tr()} (${booking.selectedScope.getLocalizedTitle(curLang)})" +
+                        if (booking.startDateDelayDays > 0) " • +${booking.startDateDelayDays}d" else "",
                 style = MaterialTheme.typography.bodySmall
             )
 
@@ -1232,7 +1236,8 @@ private fun TakerBookingCard(
                         Icon(Icons.Rounded.Payments, contentDescription = null, tint = SuccessGreen, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            "Cash on Delivery: Pay ₹${booking.grandTotalInr} in cash or UPI to host upon handover",
+                            if (curLang == AppLanguage.HINDI) "कैश ऑन डिलीवरी: हैंडओवर पर होस्ट को नकद या यूपीआई द्वारा ₹${booking.grandTotalInr} का भुगतान करें"
+                            else "Cash on Delivery: Pay ₹${booking.grandTotalInr} in cash or UPI to host upon handover",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
                             color = SuccessGreen
@@ -1252,7 +1257,7 @@ private fun TakerBookingCard(
                         Icon(Icons.Rounded.Shield, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            "Escrow Protection Active • ₹${booking.grandTotalInr} Secured",
+                            "${"Escrow Protection Active".tr()} • ₹${booking.grandTotalInr} ${"Secured".tr()}",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onPrimaryContainer
@@ -1275,7 +1280,7 @@ private fun TakerBookingCard(
                         Icon(Icons.Rounded.Schedule, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            "Booked on: ${booking.formattedBookingDate}",
+                            "${"Booked on".tr()}: ${booking.formattedBookingDate}",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Medium
                         )
@@ -1284,7 +1289,7 @@ private fun TakerBookingCard(
                         Icon(Icons.Rounded.CalendarToday, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            "Start: ${booking.formattedStartDate}",
+                            "${"Start".tr()}: ${booking.formattedStartDate}",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Medium
                         )
@@ -1293,7 +1298,7 @@ private fun TakerBookingCard(
                         Icon(Icons.Rounded.EventAvailable, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            "Due Date: ${booking.formattedEndDate}",
+                            "${"Due Date".tr()}: ${booking.formattedEndDate}",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Medium
                         )
@@ -1305,7 +1310,7 @@ private fun TakerBookingCard(
                             Icon(Icons.Rounded.Timer, contentDescription = null, tint = TertiaryLight, modifier = Modifier.size(14.dp))
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                "Remaining: ${booking.remainingTimeText()}",
+                                "${"Remaining".tr()}: ${booking.remainingTimeText()}",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = TertiaryLight
@@ -1327,7 +1332,7 @@ private fun TakerBookingCard(
                     Icon(Icons.Rounded.LocalShipping, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        "${partner.displayName} • Tracking: ${booking.trackingNumber ?: "Awaiting Dispatch"}",
+                        "${partner.getLocalizedName(curLang)} • ${"Tracking".tr()}: ${booking.trackingNumber ?: "Awaiting Dispatch".tr()}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -1360,9 +1365,9 @@ private fun TakerBookingCard(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Icons.Rounded.Verified, contentDescription = null, tint = SuccessGreen, modifier = Modifier.size(14.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("Recent Asset Condition Photo", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                                Text("Recent Asset Condition Photo".tr(), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
                             }
-                            Text("Tap to inspect current physical condition", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Tap to inspect current physical condition".tr(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
                 }
@@ -1374,7 +1379,7 @@ private fun TakerBookingCard(
                     Icon(Icons.Rounded.HourglassTop, contentDescription = null, tint = TertiaryLight, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        "Recent condition photo requested from owner (Awaiting upload)",
+                        "Recent condition photo requested from owner (Awaiting upload)".tr(),
                         style = MaterialTheme.typography.labelSmall,
                         color = TertiaryLight,
                         fontWeight = FontWeight.Medium
@@ -1389,7 +1394,7 @@ private fun TakerBookingCard(
                 ) {
                     Icon(Icons.Rounded.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Ask for Recent Image of Item", style = MaterialTheme.typography.labelSmall)
+                    Text("Ask for Recent Image of Item".tr(), style = MaterialTheme.typography.labelSmall)
                 }
             }
 
@@ -1406,8 +1411,8 @@ private fun TakerBookingCard(
                                 Icon(Icons.Rounded.Key, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                                 Spacer(Modifier.width(8.dp))
                                 Column {
-                                    Text("Pickup Handover OTP: ${booking.pickupOtp}", fontWeight = FontWeight.ExtraBold, fontSize = 16.sp)
-                                    Text("Share with owner or delivery driver at physical handover", style = MaterialTheme.typography.bodySmall)
+                                    Text("${"Pickup Handover OTP".tr()}: ${booking.pickupOtp}", fontWeight = FontWeight.ExtraBold, fontSize = 16.sp)
+                                    Text("Share with owner or delivery driver at physical handover".tr(), style = MaterialTheme.typography.bodySmall)
                                 }
                             }
                             Surface(
@@ -1426,7 +1431,7 @@ private fun TakerBookingCard(
                                         fontWeight = FontWeight.Bold
                                     )
                                     Text(
-                                        "Dual Verification Active",
+                                        "Dual Verification Active".tr(),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.primary,
                                         fontWeight = FontWeight.SemiBold
@@ -1434,7 +1439,7 @@ private fun TakerBookingCard(
                                 }
                             }
                             Text(
-                                "The rental clock will strictly start upon verified physical handover.",
+                                "The rental clock will strictly start upon verified physical handover.".tr(),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1462,7 +1467,7 @@ private fun TakerBookingCard(
                                         Icon(Icons.Rounded.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(6.dp))
                                         Text(
-                                            "OVERDUE • Return immediately to prevent additional late fees",
+                                            "OVERDUE • Return immediately to prevent additional late fees".tr(),
                                             style = MaterialTheme.typography.labelSmall,
                                             fontWeight = FontWeight.Bold,
                                             color = MaterialTheme.colorScheme.onErrorContainer
@@ -1478,7 +1483,7 @@ private fun TakerBookingCard(
                             ) {
                                 Column {
                                     Text(
-                                        "Due: ${booking.formattedEndDate}",
+                                        "${"Due".tr()}: ${booking.formattedEndDate}",
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = FontWeight.Bold
                                     )
@@ -1505,8 +1510,8 @@ private fun TakerBookingCard(
                                 Icon(Icons.Rounded.LockClock, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
                                 Spacer(Modifier.width(8.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text("Return Handover OTP: ${booking.returnOtp}", fontWeight = FontWeight.Bold)
-                                    Text("Share when returning item to release deposit", style = MaterialTheme.typography.bodySmall)
+                                    Text("${"Return Handover OTP".tr()}: ${booking.returnOtp}", fontWeight = FontWeight.Bold)
+                                    Text("Share when returning item to release deposit".tr(), style = MaterialTheme.typography.bodySmall)
                                 }
                             }
 
@@ -1519,7 +1524,7 @@ private fun TakerBookingCard(
                                     shape = RoundedCornerShape(8.dp),
                                     modifier = Modifier.weight(1f)
                                 ) {
-                                    Text("+ Extend")
+                                    Text("+ Extend".tr())
                                 }
 
                                 if (!booking.isEarlyReturnRequested) {
@@ -1531,7 +1536,7 @@ private fun TakerBookingCard(
                                     ) {
                                         Icon(Icons.Rounded.FastForward, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(4.dp))
-                                        Text("Return Early")
+                                        Text("Return Early".tr())
                                     }
                                 } else {
                                     FilledTonalButton(
@@ -1539,14 +1544,15 @@ private fun TakerBookingCard(
                                         shape = RoundedCornerShape(8.dp),
                                         modifier = Modifier.weight(1f)
                                     ) {
-                                        Text("Early Return Active")
+                                        Text("Early Return Active".tr())
                                     }
                                 }
                             }
 
                             if (booking.isEarlyReturnRequested) {
                                 Text(
-                                    "Early return initiated! Provide OTP ${booking.returnOtp} to owner during return to immediately release deposit.",
+                                    if (curLang == AppLanguage.HINDI) "शीघ्र वापसी शुरू की गई! जमा राशि तुरंत वापस पाने के लिए वापसी के समय मालिक को ओटीपी ${booking.returnOtp} दें।"
+                                    else "Early return initiated! Provide OTP ${booking.returnOtp} to owner during return to immediately release deposit.",
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.secondary
@@ -1571,7 +1577,7 @@ private fun TakerBookingCard(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = SuccessGreen, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Rental completed & deposit released.", color = SuccessGreen, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                                Text("Rental completed & deposit released.".tr(), color = SuccessGreen, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                             }
                             Text(
                                 "How was your experience with ${booking.itemTitle}? Leave a review to help the community.",
@@ -1584,7 +1590,7 @@ private fun TakerBookingCard(
                             ) {
                                 Icon(Icons.Rounded.Star, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Write Review & Rate Item")
+                                Text("Write Review & Rate Item".tr())
                             }
                         }
                     }
@@ -1975,15 +1981,16 @@ private fun RentalItemCard(
 
                 Spacer(Modifier.height(14.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    val curLang = LocalAppLanguage.current
                     Column {
                         Text(
-                            "₹${item.dailyRateInr} / day",
+                            "₹${item.dailyRateInr} ${"/day".tr()}",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.primary,
                             fontWeight = FontWeight.ExtraBold
                         )
                         Text(
-                            "Deposit: ₹${item.securityDepositInr} • ${activeScope.title}: ₹${activeScope.logisticsFeeInr}",
+                            "${"Deposit".tr()}: ₹${item.securityDepositInr} • ${activeScope.getLocalizedTitle(curLang)}: ₹${activeScope.logisticsFeeInr}",
                             style = MaterialTheme.typography.labelSmall
                         )
                     }
@@ -1994,7 +2001,7 @@ private fun RentalItemCard(
                         shape = RoundedCornerShape(12.dp)
                     ) {
                         Text(
-                            if (item.isStockAvailable) "Rent Now" else "Out of Stock",
+                            if (item.isStockAvailable) "Rent Now".tr() else "Out of Stock".tr(),
                             fontWeight = FontWeight.Bold
                         )
                     }
@@ -2033,12 +2040,13 @@ private fun BookingEscrowBottomSheet(
                 .padding(horizontal = 24.dp)
                 .padding(bottom = 32.dp)
         ) {
-            Text("Escrow Rental Checkout", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            val curLang = LocalAppLanguage.current
+            Text("Escrow Rental Checkout".tr(), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
             Text(item.title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(16.dp))
 
             // Duration Slider
-            Text("Rental Duration: $days Days", fontWeight = FontWeight.SemiBold)
+            Text("${"Rental Duration".tr()}: $days ${"days".tr()}", fontWeight = FontWeight.SemiBold)
             Slider(
                 value = days.toFloat(),
                 onValueChange = { days = it.toInt().coerceAtLeast(1) },
@@ -2048,7 +2056,7 @@ private fun BookingEscrowBottomSheet(
             // Start Delay Picker
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = if (delayStartDays == 0) "Rental Starts: Today" else "Rental Starts: +$delayStartDays Days Later",
+                    text = if (delayStartDays == 0) "${"Rental Starts".tr()}: ${"Today".tr()}" else "${"Rental Starts".tr()}: +$delayStartDays ${"days".tr()}",
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Medium
                 )
@@ -2057,7 +2065,7 @@ private fun BookingEscrowBottomSheet(
                     listOf(0, 1, 2, 5).forEach { d ->
                         AssistChip(
                             onClick = { delayStartDays = d },
-                            label = { Text(if (d == 0) "Today" else "+${d}d") }
+                            label = { Text(if (d == 0) "Today".tr() else "+${d}d") }
                         )
                     }
                 }
@@ -2066,7 +2074,7 @@ private fun BookingEscrowBottomSheet(
             Spacer(Modifier.height(8.dp))
 
             // Multi-Delivery Partner Selection
-            Text("Logistics & Return Delivery Partner", style = MaterialTheme.typography.labelLarge)
+            Text("Logistics & Return Delivery Partner".tr(), style = MaterialTheme.typography.labelLarge)
             Spacer(Modifier.height(4.dp))
             val availablePartners = if (scope == GeoScope.HYPER_LOCAL) {
                 listOf(DeliveryPartner.SHADOWFAX_LOCAL, DeliveryPartner.DELHIVERY_EXPRESS)
@@ -2100,21 +2108,21 @@ private fun BookingEscrowBottomSheet(
                         Icon(Icons.Rounded.Payments, contentDescription = null, tint = SuccessGreen)
                         Spacer(Modifier.width(10.dp))
                         Column {
-                            Text("Cash on Delivery (COD) Enabled", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall, color = SuccessGreen)
-                            Text("For local handovers, you can pay ₹$totalPayable directly to the owner/courier in cash or UPI at delivery.", style = MaterialTheme.typography.bodySmall)
+                            Text("Cash on Delivery (COD) Enabled".tr(), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall, color = SuccessGreen)
+                            Text(if (curLang == AppLanguage.HINDI) "स्थानीय हैंडओवर के लिए, आप डिलीवरी पर सीधे मालिक/कूरियर को नकद या यूपीआई द्वारा ₹$totalPayable का भुगतान कर सकते हैं।" else "For local handovers, you can pay ₹$totalPayable directly to the owner/courier in cash or UPI at delivery.", style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
             }
 
             HorizontalDivider(Modifier.padding(vertical = 10.dp))
-            PriceRow("Payment Mode", if (isLocal) "💵 Cash on Delivery (Pay at Handover)" else "🛡️ Online Escrow")
-            PriceRow("Rental Subtotal ($days days × ₹${item.dailyRateInr})", "₹$subtotal")
-            PriceRow("5% Escrow Damage Shield", "₹$damageShield")
-            PriceRow("${scope.title} Logistics (${selectedPartner?.displayName?.substringBefore(" ") ?: "Standard"})", "₹${scope.logisticsFeeInr}")
-            PriceRow("100% Refundable Security Deposit", "₹${item.securityDepositInr}")
+            PriceRow("Payment Mode".tr(), if (isLocal) "💵 Cash on Delivery (Pay at Handover)".tr() else "🛡️ Online Escrow".tr())
+            PriceRow("${"Rental Subtotal".tr()} ($days ${"days".tr()} × ₹${item.dailyRateInr})", "₹$subtotal")
+            PriceRow("5% Escrow Damage Shield".tr(), "₹$damageShield")
+            PriceRow("${scope.getLocalizedTitle(curLang)} (${selectedPartner?.displayName?.substringBefore(" ") ?: "Standard".tr()})", "₹${scope.logisticsFeeInr}")
+            PriceRow("100% Refundable Security Deposit".tr(), "₹${item.securityDepositInr}")
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
-            PriceRow(if (isLocal) "Total Payable on Delivery" else "Total Escrow Hold", "₹$totalPayable", bold = true)
+            PriceRow(if (isLocal) "Total Payable on Delivery".tr() else "Total Escrow Hold".tr(), "₹$totalPayable", bold = true)
 
             Spacer(Modifier.height(16.dp))
             Button(
@@ -2130,8 +2138,8 @@ private fun BookingEscrowBottomSheet(
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    if (isLocal) "Book with Cash on Delivery & Get OTP"
-                    else "Pay Escrow & Generate Pickup OTP",
+                    if (isLocal) "Book with Cash on Delivery & Get OTP".tr()
+                    else "Pay Escrow & Generate Pickup OTP".tr(),
                     fontWeight = FontWeight.Bold
                 )
             }

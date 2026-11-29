@@ -40,6 +40,9 @@ import com.rentsphere.app.ui.common.MultipleImagePickerButton
 import com.rentsphere.app.ui.common.NotificationHistoryDialog
 import com.rentsphere.app.ui.common.SingleImagePickerButton
 import com.rentsphere.app.ui.common.TopBarLanguageToggle
+import com.rentsphere.app.ui.common.tr
+import com.rentsphere.app.ui.common.getLocalizedTitle
+import com.rentsphere.app.ui.common.getLocalizedLabel
 import com.rentsphere.app.ui.taker.ItemDetailScreen
 import com.rentsphere.app.ui.theme.SuccessGreen
 import com.rentsphere.app.ui.theme.TertiaryLight
@@ -305,7 +308,7 @@ fun RenterStudioScreen(
                 ExtendedFloatingActionButton(
                     onClick = { isAddingItem = true },
                     icon = { Icon(Icons.Rounded.Add, contentDescription = "Add New Asset") },
-                    text = { Text("List Asset", fontWeight = FontWeight.Bold) },
+                    text = { Text("List Asset".tr(), fontWeight = FontWeight.Bold) },
                     containerColor = MaterialTheme.colorScheme.primary,
                     contentColor = MaterialTheme.colorScheme.onPrimary
                 )
@@ -329,7 +332,7 @@ fun RenterStudioScreen(
                         Icon(Icons.Rounded.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error)
                         Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Re-KYC Verification Required", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onErrorContainer)
+                            Text("Re-KYC Verification Required".tr(), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onErrorContainer)
                             Text(
                                 user.kycRejectionReason.ifBlank { "Admin has requested updated identity documents. Tap to complete Re-KYC." },
                                 style = MaterialTheme.typography.bodySmall,
@@ -347,7 +350,7 @@ fun RenterStudioScreen(
                     onClick = {
                         selectedTab = 0
                     },
-                    text = { Text("My Listed Assets (${ownerItems.size})") }
+                    text = { Text("${"My Listed Assets".tr()} (${ownerItems.size})") }
                 )
                 Tab(
                     selected = selectedTab == 1,
@@ -355,7 +358,7 @@ fun RenterStudioScreen(
                         selectedTab = 1
                         isAddingItem = false
                     },
-                    text = { Text("Bookings & OTP (${incomingBookings.size})") }
+                    text = { Text("${"Bookings & OTP".tr()} (${incomingBookings.size})") }
                 )
             }
 
@@ -2160,22 +2163,22 @@ fun AdminCommandScreen(
                 Tab(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
-                    text = { Text("All Products (${effectiveItems.size})") }
+                    text = { Text("${"All Products".tr()} (${effectiveItems.size})") }
                 )
                 Tab(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    text = { Text("Users & Moderation (${visibleUsers.size})") }
+                    text = { Text("${"Users & Moderation".tr()} (${visibleUsers.size})") }
                 )
                 Tab(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
-                    text = { Text("KYC Verifications (${visiblePendingKycUsers.size})") }
+                    text = { Text("${"KYC Verifications".tr()} (${visiblePendingKycUsers.size})") }
                 )
                 Tab(
                     selected = selectedTab == 3,
                     onClick = { selectedTab = 3 },
-                    text = { Text("Disputes (${disputedBookings.size})") }
+                    text = { Text("${"Disputes".tr()} (${disputedBookings.size})") }
                 )
             }
 
@@ -3648,37 +3651,37 @@ fun SuperAdminCommandScreen(
                 Tab(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
-                    text = { Text("Dashboard") }
+                    text = { Text("Dashboard".tr()) }
                 )
                 Tab(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    text = { Text("Admins (${if (adminUserRecords.isNotEmpty()) adminUserRecords.size else adminUsers.size})") }
+                    text = { Text("${"Admins".tr()} (${if (adminUserRecords.isNotEmpty()) adminUserRecords.size else adminUsers.size})") }
                 )
                 Tab(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
-                    text = { Text("User Management (${allUsers.size})") }
+                    text = { Text("${"User Management".tr()} (${allUsers.size})") }
                 )
                 Tab(
                     selected = selectedTab == 3,
                     onClick = { selectedTab = 3 },
-                    text = { Text("Activities (${unifiedActivities.size})") }
+                    text = { Text("${"Activities".tr()} (${unifiedActivities.size})") }
                 )
                 Tab(
                     selected = selectedTab == 4,
                     onClick = { selectedTab = 4 },
-                    text = { Text("Master KYC (${pendingKycUsers.size})") }
+                    text = { Text("${"Master KYC".tr()} (${pendingKycUsers.size})") }
                 )
                 Tab(
                     selected = selectedTab == 5,
                     onClick = { selectedTab = 5 },
-                    text = { Text("Master Catalog (${allItems.size})") }
+                    text = { Text("${"Master Catalog".tr()} (${allItems.size})") }
                 )
                 Tab(
                     selected = selectedTab == 6,
                     onClick = { selectedTab = 6 },
-                    text = { Text("Orders & Escrow (${allBookings.size})") }
+                    text = { Text("${"Orders & Escrow".tr()} (${allBookings.size})") }
                 )
             }
 
