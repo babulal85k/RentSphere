@@ -168,46 +168,34 @@ fun AuthScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center
             ) {
-                // Top Master Root Terminal Header & Language Selector
+                // Top Header & Language Selector
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     TopBarLanguageToggle(
                         currentLanguage = currentLanguage,
                         onLanguageChange = onLanguageChange
                     )
-                    AssistChip(
-                        onClick = {
-                            superAdminPortalError = null
-                            showSuperAdminPortal = true
-                        },
-                        label = {
-                            Text(
-                                "Root Master Portal",
-                                fontWeight = FontWeight.Bold,
-                                style = MaterialTheme.typography.labelSmall
-                            )
-                        },
-                        leadingIcon = {
-                            Icon(
-                                Icons.Rounded.Security,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.tertiary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        },
-                        colors = AssistChipDefaults.assistChipColors(
-                            containerColor = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.35f)
-                        )
-                    )
                 }
 
                 Spacer(Modifier.height(10.dp))
 
                 // RentSphere Branding & Logo
+                var logoTapCount by remember { mutableIntStateOf(0) }
                 RentSphereLogo(
+                    modifier = Modifier.clickable(
+                        interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
+                        indication = null
+                    ) {
+                        logoTapCount++
+                        if (logoTapCount >= 5) {
+                            logoTapCount = 0
+                            superAdminPortalError = null
+                            showSuperAdminPortal = true
+                        }
+                    },
                     iconSize = 72.dp,
                     showText = true,
                     showTagline = true
