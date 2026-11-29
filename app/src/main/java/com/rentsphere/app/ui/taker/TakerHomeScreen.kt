@@ -43,7 +43,7 @@ fun TakerHomeScreen(
     notifications: List<EmailNotification> = emptyList(),
     reviewsForItem: (String) -> List<ItemReview> = { emptyList() },
     onBookItem: (RentalItem, GeoScope, Int, Int, DeliveryPartner?) -> Unit,
-    onBookItemAdv: ((RentalItem, GeoScope, Int, Int, DeliveryPartner?, String, Long, Long, String) -> Unit)? = null,
+    onBookItemAdv: ((RentalItem, GeoScope, Int, Int, DeliveryPartner?, String, Long, Long, String, String) -> Unit)? = null,
     onExtendRental: (BookingRequest, Int, Int) -> Unit = { _, _, _ -> },
     onRequestEarlyReturn: (BookingRequest, String, String?) -> Unit = { _, _, _ -> },
     onRequestRecentPhoto: (BookingRequest) -> Unit = {},
@@ -165,9 +165,9 @@ fun TakerHomeScreen(
                 onBookItem(detailItem, scope, days, delayStart, partner)
                 selectedDetailItem = null
             },
-            onConfirmBookingAdv = { mode, periods, startMs, endMs, partner, scope, returnMethod ->
+            onConfirmBookingAdv = { mode, periods, startMs, endMs, partner, scope, returnMethod, paymentMethod ->
                 if (onBookItemAdv != null) {
-                    onBookItemAdv(detailItem, scope, periods, 0, partner, mode, startMs, endMs, returnMethod)
+                    onBookItemAdv(detailItem, scope, periods, 0, partner, mode, startMs, endMs, returnMethod, paymentMethod)
                 } else {
                     onBookItem(detailItem, scope, periods, 0, partner)
                 }
@@ -1209,6 +1209,48 @@ private fun TakerBookingCard(
                 style = MaterialTheme.typography.bodySmall
             )
 
+            if (booking.isCashOnDelivery) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = SuccessGreen.copy(alpha = 0.15f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.Payments, contentDescription = null, tint = SuccessGreen, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "Cash on Delivery: Pay ₹${booking.grandTotalInr} in cash or UPI to host upon handover",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = SuccessGreen
+                        )
+                    }
+                }
+            } else {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.Shield, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "Escrow Protection Active • ₹${booking.grandTotalInr} Secured",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                }
+            }
+
             // Date, Time & Remaining Time Badge Card
             Card(
                 colors = CardDefaults.cardColors(
@@ -2032,23 +2074,56 @@ private fun BookingEscrowBottomSheet(
                 }
             }
 
+            val isLocal = scope == GeoScope.HYPER_LOCAL
+
+            if (isLocal) {
+                Spacer(Modifier.height(10.dp))
+                Card(
+                    shape = RoundedCornerShape(10.dp),
+                    colors = CardDefaults.cardColors(containerColor = SuccessGreen.copy(alpha = 0.12f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.Payments, contentDescription = null, tint = SuccessGreen)
+                        Spacer(Modifier.width(10.dp))
+                        Column {
+                            Text("Cash on Delivery (COD) Enabled", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall, color = SuccessGreen)
+                            Text("For local handovers, you can pay ₹$totalPayable directly to the owner/courier in cash or UPI at delivery.", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            }
+
             HorizontalDivider(Modifier.padding(vertical = 10.dp))
+            PriceRow("Payment Mode", if (isLocal) "💵 Cash on Delivery (Pay at Handover)" else "🛡️ Online Escrow")
             PriceRow("Rental Subtotal ($days days × ₹${item.dailyRateInr})", "₹$subtotal")
             PriceRow("5% Escrow Damage Shield", "₹$damageShield")
             PriceRow("${scope.title} Logistics (${selectedPartner?.displayName?.substringBefore(" ") ?: "Standard"})", "₹${scope.logisticsFeeInr}")
             PriceRow("100% Refundable Security Deposit", "₹${item.securityDepositInr}")
             HorizontalDivider(Modifier.padding(vertical = 8.dp))
-            PriceRow("Total Escrow Hold", "₹$totalPayable", bold = true)
+            PriceRow(if (isLocal) "Total Payable on Delivery" else "Total Escrow Hold", "₹$totalPayable", bold = true)
 
             Spacer(Modifier.height(16.dp))
             Button(
                 onClick = { onConfirmBooking(days, delayStartDays, selectedPartner) },
                 shape = RoundedCornerShape(12.dp),
+                colors = if (isLocal) ButtonDefaults.buttonColors(containerColor = SuccessGreen) else ButtonDefaults.buttonColors(),
                 modifier = Modifier.fillMaxWidth().height(52.dp)
             ) {
-                Icon(Icons.Rounded.Shield, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(
+                    if (isLocal) Icons.Rounded.Payments else Icons.Rounded.Shield,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
                 Spacer(Modifier.width(8.dp))
-                Text("Pay Escrow & Generate Pickup OTP", fontWeight = FontWeight.Bold)
+                Text(
+                    if (isLocal) "Book with Cash on Delivery & Get OTP"
+                    else "Pay Escrow & Generate Pickup OTP",
+                    fontWeight = FontWeight.Bold
+                )
             }
         }
     }

@@ -398,7 +398,7 @@ class MainActivity : ComponentActivity() {
                                         }
                                     }
                                 },
-                                onBookItemAdv = { item, geoScope, periods, delayStart, partner, mode, startMs, endMs, returnMethod ->
+                                onBookItemAdv = { item, geoScope, periods, delayStart, partner, mode, startMs, endMs, returnMethod, paymentMethod ->
                                     scope.launch {
                                         rentalRepository.createBooking(
                                             taker = activeUser,
@@ -411,11 +411,15 @@ class MainActivity : ComponentActivity() {
                                             numberOfPeriods = periods,
                                             requestedStartTimestamp = startMs,
                                             requestedEndTimestamp = endMs,
-                                            returnMethod = returnMethod
+                                            returnMethod = returnMethod,
+                                            paymentMethod = paymentMethod
                                         ).onSuccess { created ->
-                                            snackbarHostState.showSnackbar(
+                                            val message = if (created.isCashOnDelivery) {
+                                                "Booking placed with Cash on Delivery! Handover OTP: ${created.pickupOtp}"
+                                            } else {
                                                 "Booking confirmed in escrow! Handover OTP: ${created.pickupOtp}"
-                                            )
+                                            }
+                                            snackbarHostState.showSnackbar(message)
                                         }.onFailure {
                                             snackbarHostState.showSnackbar(
                                                 it.localizedMessage ?: "Could not create booking"

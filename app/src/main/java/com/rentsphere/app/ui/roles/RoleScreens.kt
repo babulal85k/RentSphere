@@ -1508,6 +1508,28 @@ private fun RenterBookingCard(
             Text("Borrower: ${booking.takerName} (${booking.takerEmail}) • ${booking.totalEffectiveDays} Days (${booking.selectedScope.title})")
             Text("Escrow Total: ₹${booking.grandTotalInr} (Subtotal ₹${booking.rentalSubtotalInr} + Deposit ₹${booking.refundableDepositInr})", style = MaterialTheme.typography.bodySmall)
 
+            if (booking.isCashOnDelivery) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = SuccessGreen.copy(alpha = 0.15f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.Payments, contentDescription = null, tint = SuccessGreen, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "Cash on Delivery: Collect ₹${booking.grandTotalInr} from borrower before OTP handover",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = SuccessGreen
+                        )
+                    }
+                }
+            }
+
             // Date, Time & Remaining Time Card
             Card(
                 colors = CardDefaults.cardColors(
@@ -1665,6 +1687,27 @@ private fun RenterBookingCard(
                     var showHandoverInspection by remember { mutableStateOf(false) }
                     var conditionNotes by remember { mutableStateOf("Item in good working condition") }
                     var accessoriesChecked by remember { mutableStateOf(true) }
+                    if (booking.isCashOnDelivery) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Rounded.Payments, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    "Payment Due: Collect ₹${booking.grandTotalInr} in cash or UPI from borrower before entering their OTP!",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                        }
+                    }
 
                     Text("Dual Verification Handover System:", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelMedium)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {

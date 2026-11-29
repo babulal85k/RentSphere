@@ -25,6 +25,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.rentsphere.app.data.model.*
+import com.rentsphere.app.ui.theme.SuccessGreen
 import com.rentsphere.app.ui.theme.TertiaryLight
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -36,7 +37,7 @@ fun ItemDetailScreen(
     reviews: List<ItemReview>,
     onDismiss: () -> Unit,
     onConfirmBooking: (days: Int, delayStart: Int, partner: DeliveryPartner?, scope: GeoScope) -> Unit = { _, _, _, _ -> },
-    onConfirmBookingAdv: ((durationMode: String, periods: Int, startMs: Long, endMs: Long, partner: DeliveryPartner?, scope: GeoScope, returnMethod: String) -> Unit)? = null,
+    onConfirmBookingAdv: ((durationMode: String, periods: Int, startMs: Long, endMs: Long, partner: DeliveryPartner?, scope: GeoScope, returnMethod: String, paymentMethod: String) -> Unit)? = null,
     onSubmitReview: (rating: Int, comment: String) -> Unit = { _, _ -> },
     onEditItem: (() -> Unit)? = null
 ) {
@@ -45,6 +46,12 @@ fun ItemDetailScreen(
     val isOwner = (user.uid.isNotBlank() && user.uid == item.ownerId) || user.role == UserRole.ADMIN
 
     var selectedScope by remember { mutableStateOf(initialScope) }
+    val isLocalScope = selectedScope == GeoScope.HYPER_LOCAL
+    var selectedPaymentMethod by remember(selectedScope) {
+        mutableStateOf(
+            if (isLocalScope) PaymentMethod.CASH_ON_DELIVERY else PaymentMethod.ONLINE_ESCROW
+        )
+    }
     var selectedDurationMode by remember { mutableStateOf(RentalDurationMode.TWENTY_FOUR_HOUR_PERIODS) }
     var selectedReturnMethod by remember { mutableStateOf(ReturnMethod.VENDOR_PICKUP) }
     var rentalDays by remember { mutableIntStateOf(3) }
@@ -208,7 +215,8 @@ fun ItemDetailScreen(
                                         startMs + agreedMs,
                                         selectedPartner,
                                         selectedScope,
-                                        selectedReturnMethod.name
+                                        selectedReturnMethod.name,
+                                        selectedPaymentMethod.id
                                     )
                                 } else {
                                     onConfirmBooking(rentalDays, delayStartDays, selectedPartner, selectedScope)
@@ -217,14 +225,20 @@ fun ItemDetailScreen(
                             },
                             enabled = canBook,
                             shape = RoundedCornerShape(12.dp),
+                            colors = if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) ButtonDefaults.buttonColors(containerColor = SuccessGreen) else ButtonDefaults.buttonColors(),
                             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp)
                         ) {
-                            Icon(Icons.Rounded.Shield, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(
+                                if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) Icons.Rounded.Payments else Icons.Rounded.Shield,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
                             Spacer(Modifier.width(8.dp))
                             Text(
                                 when {
                                     !item.isStockAvailable -> "Out of Stock"
                                     !isDurationValid -> "Duration Invalid"
+                                    selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY -> "Rent (Cash on Delivery)"
                                     else -> "Rent & Get OTP"
                                 },
                                 fontWeight = FontWeight.Bold
@@ -791,17 +805,99 @@ fun ItemDetailScreen(
                         }
                     }
 
+                    Spacer(Modifier.height(14.dp))
+
+                    // F. Payment Method Selection (Cash on Delivery for Local)
+                    Text("6. Payment Settlement Mode", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(6.dp))
+                    PaymentMethod.entries.forEach { method ->
+                        val isCod = method == PaymentMethod.CASH_ON_DELIVERY
+                        val isAllowed = !isCod || isLocalScope
+                        val isSelected = selectedPaymentMethod == method && isAllowed
+                        Card(
+                            shape = RoundedCornerShape(10.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f)
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 3.dp)
+                                .clickable(enabled = isAllowed) {
+                                    selectedPaymentMethod = method
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = isSelected,
+                                    onClick = { if (isAllowed) selectedPaymentMethod = method },
+                                    enabled = isAllowed
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            if (isCod) Icons.Rounded.Payments else Icons.Rounded.Shield,
+                                            contentDescription = null,
+                                            tint = if (isCod) SuccessGreen else MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            method.title,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (isAllowed) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
+                                        )
+                                        if (isCod && isLocalScope) {
+                                            Spacer(Modifier.width(6.dp))
+                                            Badge(
+                                                containerColor = SuccessGreen.copy(alpha = 0.2f),
+                                                contentColor = SuccessGreen
+                                            ) { Text("Hyper-Local Special") }
+                                        }
+                                    }
+                                    Text(
+                                        if (!isAllowed) "Available exclusively for Hyper-Local handovers within 5 km"
+                                        else method.description,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     Spacer(Modifier.height(16.dp))
 
-                    // Escrow Breakdown Card
+                    // Escrow / Cash Breakdown Card
                     Card(
                         shape = RoundedCornerShape(14.dp),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(modifier = Modifier.padding(16.dp)) {
-                            Text("Escrow Protection Summary", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) "Cash on Delivery & Handover Summary"
+                                else "Escrow Protection Summary",
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.titleSmall
+                            )
                             Spacer(Modifier.height(8.dp))
+                            Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+                                Text("Payment Settlement", style = MaterialTheme.typography.bodySmall)
+                                Spacer(Modifier.weight(1f))
+                                Text(
+                                    if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) "💵 Cash on Delivery (Pay at Handover)"
+                                    else "🛡️ Prepaid Online Escrow",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) SuccessGreen else MaterialTheme.colorScheme.primary
+                                )
+                            }
                             Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
                                 Text("Rental Charge (${if (selectedDurationMode == RentalDurationMode.TWENTY_FOUR_HOUR_PERIODS) "$rentalDays × 24h" else "${fixedHours}h"})", style = MaterialTheme.typography.bodySmall)
                                 Spacer(Modifier.weight(1f))
@@ -831,7 +927,12 @@ fun ItemDetailScreen(
                             }
                             HorizontalDivider(Modifier.padding(vertical = 6.dp))
                             Row(modifier = Modifier.fillMaxWidth()) {
-                                Text("Total Escrow Payable", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                                Text(
+                                    if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) "Payable on Delivery"
+                                    else "Total Escrow Payable",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
                                 Spacer(Modifier.weight(1f))
                                 Text("₹$totalPayable", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold, color = MaterialTheme.colorScheme.primary)
                             }
@@ -867,7 +968,8 @@ fun ItemDetailScreen(
                                                 startMs + agreedMs,
                                                 selectedPartner,
                                                 selectedScope,
-                                                selectedReturnMethod.name
+                                                selectedReturnMethod.name,
+                                                selectedPaymentMethod.id
                                             )
                                         } else {
                                             onConfirmBooking(rentalDays, delayStartDays, selectedPartner, selectedScope)
@@ -875,11 +977,20 @@ fun ItemDetailScreen(
                                         onDismiss()
                                     },
                                     shape = RoundedCornerShape(12.dp),
+                                    colors = if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) ButtonDefaults.buttonColors(containerColor = SuccessGreen) else ButtonDefaults.buttonColors(),
                                     modifier = Modifier.fillMaxWidth().height(48.dp)
                                 ) {
-                                    Icon(Icons.Rounded.Shield, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Icon(
+                                        if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) Icons.Rounded.Payments else Icons.Rounded.Shield,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
                                     Spacer(Modifier.width(8.dp))
-                                    Text("Pay Escrow & Generate Pickup OTP", fontWeight = FontWeight.Bold)
+                                    Text(
+                                        if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) "Book with Cash on Delivery & Get OTP"
+                                        else "Pay Escrow & Generate Pickup OTP",
+                                        fontWeight = FontWeight.Bold
+                                    )
                                 }
                             }
                         }

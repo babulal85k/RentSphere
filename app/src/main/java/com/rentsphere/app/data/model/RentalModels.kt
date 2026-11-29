@@ -183,6 +183,11 @@ enum class ReturnInspectionCondition(val title: String, val description: String)
     MISSING_PARTS("Missing Parts / Accessories", "Cable, charger or accessory missing; replacement deduction")
 }
 
+enum class PaymentMethod(val id: String, val title: String, val description: String) {
+    CASH_ON_DELIVERY("CASH_ON_DELIVERY", "Cash on Delivery", "Pay in cash or direct UPI to the host upon item delivery & OTP verification"),
+    ONLINE_ESCROW("ONLINE_ESCROW", "RentSphere Escrow", "100% Secure online pre-authorization held safely in escrow until return")
+}
+
 @IgnoreExtraProperties
 data class ProductRentalSettings(
     val supportedDurationModes: List<String> = listOf("fixed_date_time", "twenty_four_hour_periods"),
@@ -585,8 +590,12 @@ data class BookingRequest(
     val pricingSnapshot: BookingPricingSnapshot? = null,
     val returnMethod: String = "VENDOR_PICKUP",
     val returnStatus: String = "NOT_REQUESTED",
+    val paymentMethod: String = "CASH_ON_DELIVERY",
     val handoverChallengeToken: String? = null
 ) {
+    @get:Exclude
+    val isCashOnDelivery: Boolean
+        get() = paymentMethod == "CASH_ON_DELIVERY" || (selectedScope == GeoScope.HYPER_LOCAL && paymentMethod != "ONLINE_ESCROW")
     @get:Exclude
     val totalEffectiveDays: Int
         get() = durationDays + extendedDays

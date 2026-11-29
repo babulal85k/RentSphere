@@ -1922,7 +1922,8 @@ class RentalRepository(
         numberOfPeriods: Int = durationDays,
         requestedStartTimestamp: Long = 0L,
         requestedEndTimestamp: Long = 0L,
-        returnMethod: String = "VENDOR_PICKUP"
+        returnMethod: String = "VENDOR_PICKUP",
+        paymentMethod: String = if (scope == GeoScope.HYPER_LOCAL) "CASH_ON_DELIVERY" else "ONLINE_ESCROW"
     ): Result<BookingRequest> = runCatching {
         val agreedMs = if (durationMode == "FIXED_DATE_TIME" && requestedEndTimestamp > requestedStartTimestamp) {
             requestedEndTimestamp - requestedStartTimestamp
@@ -2008,25 +2009,32 @@ class RentalRepository(
             agreedDurationMs = agreedMs,
             pricingSnapshot = pricingSnapshot,
             returnMethod = returnMethod,
+            paymentMethod = paymentMethod,
             handoverChallengeToken = challengeToken
         )
         docRef.set(request).await()
 
         val delayNote = if (delayStartDays > 0) " (Delayed Start: +$delayStartDays days)" else ""
         val logisticsNote = if (deliveryPartner != null) " via ${deliveryPartner.displayName} (Tracking: $trackingNum)" else ""
+        val paymentMethodNotice = if (request.isCashOnDelivery) {
+            "- Payment Method: 💵 Cash on Delivery (Pay ₹${request.grandTotalInr} to host upon handover & OTP verification)"
+        } else {
+            "- Payment Method: 🛡️ RentSphere Escrow Protection (₹${request.grandTotalInr} held in escrow)"
+        }
 
         // 1. In-App Notification to Borrower (Taker)
         val borrowerMessage = """
             Hello ${request.takerName},
 
-            Your booking request for "${request.itemTitle}" has been received and placed in Escrow protection!
+            Your booking request for "${request.itemTitle}" has been received!
             
             - Duration: $durationDays Days$delayNote
             - Geographic Scope: ${scope.title}$logisticsNote
             - Rental Subtotal: ₹$subtotal
             - 5% Escrow Damage Shield: ₹$damageShield
             - 100% Refundable Security Deposit: ₹${item.securityDepositInr}
-            - Grand Total Escrow Hold: ₹${request.grandTotalInr}
+            - Grand Total: ₹${request.grandTotalInr}
+            $paymentMethodNotice
 
             Once the owner approves your reservation, you will receive your 4-Digit Pickup Handover OTP.
             
@@ -2042,6 +2050,12 @@ class RentalRepository(
 
         // 2. In-App Notification to Renter (Owner)
         if (ownerEmail.isNotBlank()) {
+            val ownerPaymentNotice = if (request.isCashOnDelivery) {
+                "- Payment: 💵 Cash on Delivery (Collect ₹${request.grandTotalInr} from borrower in cash/UPI at handover before entering OTP)"
+            } else {
+                "- Total Booking Value: ₹${request.grandTotalInr} (Escrow Secured)"
+            }
+
             val ownerMessage = """
                 Hello ${item.ownerName.ifBlank { "Owner" }},
 
@@ -2050,7 +2064,7 @@ class RentalRepository(
                 - Borrower: ${request.takerName} (${request.takerEmail})
                 - Duration: $durationDays Days$delayNote
                 - Scope: ${scope.title}$logisticsNote
-                - Total Booking Value: ₹${request.grandTotalInr} (Escrow Secured)
+                $ownerPaymentNotice
                 
                 Please review and approve or decline the reservation in your Renter Studio.
             """.trimIndent()
@@ -2071,6 +2085,12 @@ class RentalRepository(
             .update("status", BookingStatus.APPROVED_AWAITING_PICKUP.name)
             .await()
 
+        val borrowerPaymentNotice = if (booking.isCashOnDelivery) {
+            "💵 Cash on Delivery: Please pay ₹${booking.grandTotalInr} in cash or UPI to the host upon pickup handover when sharing your OTP."
+        } else {
+            "RentSphere Escrow Protection is active."
+        }
+
         // 1. In-App Notification to Borrower (Taker)
         val borrowerMessage = """
             Great news ${booking.takerName}!
@@ -2082,9 +2102,9 @@ class RentalRepository(
             Please provide this OTP to the owner or delivery partner during package handover to verify and start your rental.
             
             Geographic Scope: ${booking.selectedScope.title}
-            Total Deposit Held in Escrow: ₹${booking.refundableDepositInr}
+            Total Deposit: ₹${booking.refundableDepositInr}
             
-            RentSphere Escrow Protection is active.
+            $borrowerPaymentNotice
         """.trimIndent()
 
         dispatchNotification(
@@ -2097,11 +2117,17 @@ class RentalRepository(
         // 2. In-App Notification to Renter (Owner)
         val ownerEmail = resolveOwnerEmail(booking)
         if (ownerEmail.isNotBlank()) {
+            val ownerPaymentNotice = if (booking.isCashOnDelivery) {
+                "- Payment: 💵 Cash on Delivery (Collect ₹${booking.grandTotalInr} from borrower before entering their 4-digit OTP)"
+            } else {
+                "- Security Deposit in Escrow: ₹${booking.refundableDepositInr}"
+            }
+
             val ownerMessage = """
                 You approved the booking for "${booking.itemTitle}" by ${booking.takerName}.
                 
                 - Pickup Handover OTP: Required from borrower at handover
-                - Security Deposit in Escrow: ₹${booking.refundableDepositInr}
+                $ownerPaymentNotice
                 
                 When meeting for handover (or shipping), ask the borrower for their 4-digit Pickup Handover OTP and verify it in your Renter Studio to activate the rental.
             """.trimIndent()
