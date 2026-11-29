@@ -34,7 +34,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.rentsphere.app.data.model.UserRole
 import com.rentsphere.app.data.repository.AuthRepository
+import com.rentsphere.app.ui.common.AppLanguage
+import com.rentsphere.app.ui.common.AppStrings
+import com.rentsphere.app.ui.common.LocalAppLanguage
 import com.rentsphere.app.ui.common.RentSphereLogo
+import com.rentsphere.app.ui.common.TopBarLanguageToggle
 import com.rentsphere.app.ui.theme.SuccessGreen
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -47,6 +51,8 @@ enum class AuthMode {
 
 @Composable
 fun AuthScreen(
+    currentLanguage: AppLanguage = LocalAppLanguage.current,
+    onLanguageChange: (AppLanguage) -> Unit = {},
     isLoading: Boolean,
     errorMessage: String?,
     superAdminExists: Boolean = false,
@@ -162,11 +168,16 @@ fun AuthScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center
             ) {
-                // Top Master Root Terminal Header
+                // Top Master Root Terminal Header & Language Selector
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
+                    TopBarLanguageToggle(
+                        currentLanguage = currentLanguage,
+                        onLanguageChange = onLanguageChange
+                    )
                     AssistChip(
                         onClick = {
                             superAdminPortalError = null

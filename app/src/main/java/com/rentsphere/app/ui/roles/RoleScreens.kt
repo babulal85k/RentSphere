@@ -31,11 +31,15 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
 import com.rentsphere.app.data.model.*
+import com.rentsphere.app.ui.common.AppLanguage
 import com.rentsphere.app.ui.common.AppSettingsDialog
+import com.rentsphere.app.ui.common.AppStrings
 import com.rentsphere.app.ui.common.HelpSupportDialog
+import com.rentsphere.app.ui.common.LocalAppLanguage
 import com.rentsphere.app.ui.common.MultipleImagePickerButton
 import com.rentsphere.app.ui.common.NotificationHistoryDialog
 import com.rentsphere.app.ui.common.SingleImagePickerButton
+import com.rentsphere.app.ui.common.TopBarLanguageToggle
 import com.rentsphere.app.ui.taker.ItemDetailScreen
 import com.rentsphere.app.ui.theme.SuccessGreen
 import com.rentsphere.app.ui.theme.TertiaryLight
@@ -67,6 +71,8 @@ fun RenterStudioScreen(
     onClearAllNotifications: () -> Unit = {},
     currentThemeMode: com.rentsphere.app.ui.theme.AppThemeMode = com.rentsphere.app.ui.theme.LocalThemeMode.current,
     onThemeModeChange: (com.rentsphere.app.ui.theme.AppThemeMode) -> Unit = {},
+    currentLanguage: AppLanguage = LocalAppLanguage.current,
+    onLanguageChange: (AppLanguage) -> Unit = {},
     onLogout: () -> Unit
 ) {
     var selectedTab by remember { mutableIntStateOf(0) } // 0: My Listed Assets (First), 1: Bookings & OTP (Last)
@@ -129,12 +135,12 @@ fun RenterStudioScreen(
                 title = {
                     Column {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("Renter Studio", fontWeight = FontWeight.Bold)
+                            Text(AppStrings.renterStudio(currentLanguage), fontWeight = FontWeight.Bold)
                             Spacer(Modifier.width(6.dp))
                             Badge(
                                 containerColor = MaterialTheme.colorScheme.secondaryContainer,
                                 contentColor = MaterialTheme.colorScheme.onSecondaryContainer
-                            ) { Text("Owner") }
+                            ) { Text(AppStrings.roleOwner(currentLanguage)) }
                         }
                         Text(
                             user.fullName.ifBlank { user.phoneOrEmail },
@@ -144,6 +150,10 @@ fun RenterStudioScreen(
                     }
                 },
                 actions = {
+                    TopBarLanguageToggle(
+                        currentLanguage = currentLanguage,
+                        onLanguageChange = onLanguageChange
+                    )
                     IconButton(onClick = { showNotifications = true }) {
                         BadgedBox(
                             badge = {
@@ -1992,6 +2002,8 @@ fun AdminCommandScreen(
     onClearAllNotifications: () -> Unit = {},
     currentThemeMode: com.rentsphere.app.ui.theme.AppThemeMode = com.rentsphere.app.ui.theme.LocalThemeMode.current,
     onThemeModeChange: (com.rentsphere.app.ui.theme.AppThemeMode) -> Unit = {},
+    currentLanguage: AppLanguage = LocalAppLanguage.current,
+    onLanguageChange: (AppLanguage) -> Unit = {},
     onLogout: () -> Unit
 ) {
     val effectiveItems = if (allItems.isNotEmpty()) allItems else pendingApprovalItems
@@ -2096,7 +2108,7 @@ fun AdminCommandScreen(
                 title = {
                     Column {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("Admin Command Console", fontWeight = FontWeight.Bold)
+                            Text(AppStrings.adminConsole(currentLanguage), fontWeight = FontWeight.Bold)
                             Spacer(Modifier.width(6.dp))
                             Badge(containerColor = MaterialTheme.colorScheme.primaryContainer) {
                                 Text(adminUser.adminLevel.ifBlank { "Admin" })
@@ -2115,6 +2127,10 @@ fun AdminCommandScreen(
                     }
                 },
                 actions = {
+                    TopBarLanguageToggle(
+                        currentLanguage = currentLanguage,
+                        onLanguageChange = onLanguageChange
+                    )
                     IconButton(onClick = { showNotifications = true }) {
                         BadgedBox(
                             badge = {
@@ -3233,6 +3249,8 @@ fun SuperAdminCommandScreen(
     onClearAllNotifications: () -> Unit = {},
     currentThemeMode: com.rentsphere.app.ui.theme.AppThemeMode = com.rentsphere.app.ui.theme.LocalThemeMode.current,
     onThemeModeChange: (com.rentsphere.app.ui.theme.AppThemeMode) -> Unit = {},
+    currentLanguage: AppLanguage = LocalAppLanguage.current,
+    onLanguageChange: (AppLanguage) -> Unit = {},
     onLogout: () -> Unit
 ) {
     var selectedTab by remember { mutableIntStateOf(0) } // 0: Admins, 1: Audit Tracker, 2: Master KYC, 3: Catalog, 4: Disputes
@@ -3584,7 +3602,7 @@ fun SuperAdminCommandScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Rounded.Security, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary, modifier = Modifier.size(22.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Root Master Console", fontWeight = FontWeight.Bold)
+                            Text(AppStrings.rootConsole(currentLanguage), fontWeight = FontWeight.Bold)
                             Spacer(Modifier.width(6.dp))
                             Badge(containerColor = MaterialTheme.colorScheme.tertiaryContainer) {
                                 Text("SUPER ADMIN", fontWeight = FontWeight.ExtraBold)
@@ -3594,6 +3612,10 @@ fun SuperAdminCommandScreen(
                     }
                 },
                 actions = {
+                    TopBarLanguageToggle(
+                        currentLanguage = currentLanguage,
+                        onLanguageChange = onLanguageChange
+                    )
                     IconButton(onClick = { showBroadcastDialog = true }) {
                         Icon(Icons.Rounded.Campaign, contentDescription = "Platform Broadcast Announcement", tint = MaterialTheme.colorScheme.tertiary)
                     }

@@ -27,10 +27,14 @@ import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import com.rentsphere.app.data.model.*
 import com.rentsphere.app.ui.common.AppSettingsDialog
+import com.rentsphere.app.ui.common.AppLanguage
+import com.rentsphere.app.ui.common.AppStrings
 import com.rentsphere.app.ui.common.HelpSupportDialog
 import com.rentsphere.app.ui.common.ItemReviewsDialog
+import com.rentsphere.app.ui.common.LocalAppLanguage
 import com.rentsphere.app.ui.common.NotificationHistoryDialog
 import com.rentsphere.app.ui.common.SingleImagePickerButton
+import com.rentsphere.app.ui.common.TopBarLanguageToggle
 import com.rentsphere.app.ui.theme.SuccessGreen
 import com.rentsphere.app.ui.theme.TertiaryLight
 
@@ -58,6 +62,8 @@ fun TakerHomeScreen(
     onClearAllNotifications: () -> Unit = {},
     currentThemeMode: com.rentsphere.app.ui.theme.AppThemeMode = com.rentsphere.app.ui.theme.LocalThemeMode.current,
     onThemeModeChange: (com.rentsphere.app.ui.theme.AppThemeMode) -> Unit = {},
+    currentLanguage: AppLanguage = LocalAppLanguage.current,
+    onLanguageChange: (AppLanguage) -> Unit = {},
     onLogout: () -> Unit
 ) {
     var selectedScope by remember { mutableStateOf(GeoScope.HYPER_LOCAL) }
@@ -191,7 +197,7 @@ fun TakerHomeScreen(
                             Badge(
                                 containerColor = MaterialTheme.colorScheme.primaryContainer,
                                 contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                            ) { Text("Borrower") }
+                            ) { Text(AppStrings.roleBorrower(currentLanguage)) }
                         }
                         Text(
                             "${user.city}, ${user.state} • ${selectedScope.title}",
@@ -201,6 +207,10 @@ fun TakerHomeScreen(
                     }
                 },
                 actions = {
+                    TopBarLanguageToggle(
+                        currentLanguage = currentLanguage,
+                        onLanguageChange = onLanguageChange
+                    )
                     // Notifications Tray Button with Live Count Badge
                     IconButton(onClick = { showNotifications = true }) {
                         BadgedBox(
@@ -398,7 +408,7 @@ fun TakerHomeScreen(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
                     icon = { Icon(Icons.Rounded.Storefront, contentDescription = null, modifier = Modifier.size(20.dp)) },
-                    text = { Text("Available to Rent (${filteredItems.size})") }
+                    text = { Text("${AppStrings.tabAvailableToRent(currentLanguage)} (${filteredItems.size})") }
                 )
                 Tab(
                     selected = selectedTab == 1,
@@ -414,7 +424,7 @@ fun TakerHomeScreen(
                             Icon(Icons.AutoMirrored.Rounded.Assignment, contentDescription = null, modifier = Modifier.size(20.dp))
                         }
                     },
-                    text = { Text("My Bookings (${userBookings.size})") }
+                    text = { Text("${AppStrings.tabMyBookings(currentLanguage)} (${userBookings.size})") }
                 )
             }
 
@@ -582,7 +592,7 @@ fun TakerHomeScreen(
                         onValueChange = { searchQuery = it },
                         placeholder = {
                             Text(
-                                "Search cameras, drones, tools, city...",
+                                AppStrings.searchHint(currentLanguage),
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
                             )

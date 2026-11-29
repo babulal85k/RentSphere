@@ -16,6 +16,8 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
+import com.rentsphere.app.ui.common.AppLanguage
+import com.rentsphere.app.ui.common.LocalAppLanguage
 
 private val LightColorScheme = lightColorScheme(
     primary = PrimaryLight,
@@ -72,6 +74,7 @@ val LocalThemeMode = compositionLocalOf { AppThemeMode.SYSTEM }
 @Composable
 fun RentSphereTheme(
     themeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    language: AppLanguage = AppLanguage.ENGLISH,
     dynamicColor: Boolean = false,
     content: @Composable () -> Unit
 ) {
@@ -99,7 +102,10 @@ fun RentSphereTheme(
         }
     }
 
-    CompositionLocalProvider(LocalThemeMode provides themeMode) {
+    CompositionLocalProvider(
+        LocalThemeMode provides themeMode,
+        LocalAppLanguage provides language
+    ) {
         MaterialTheme(
             colorScheme = colorScheme,
             typography = Typography,

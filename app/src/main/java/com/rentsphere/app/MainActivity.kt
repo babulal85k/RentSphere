@@ -22,6 +22,7 @@ import com.rentsphere.app.data.model.*
 import com.rentsphere.app.data.repository.AuthRepository
 import com.rentsphere.app.data.repository.RentalRepository
 import com.rentsphere.app.ui.auth.AuthScreen
+import com.rentsphere.app.ui.common.AppLanguage
 import com.rentsphere.app.ui.common.RentSphereLogo
 import com.rentsphere.app.ui.roles.AccountSuspendedScreen
 import com.rentsphere.app.ui.roles.AdminCommandScreen
@@ -46,8 +47,9 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             var currentThemeMode by remember { mutableStateOf(AppThemeMode.SYSTEM) }
+            var currentLanguage by remember { mutableStateOf(AppLanguage.ENGLISH) }
 
-            RentSphereTheme(themeMode = currentThemeMode) {
+            RentSphereTheme(themeMode = currentThemeMode, language = currentLanguage) {
                 val scope = rememberCoroutineScope()
                 val snackbarHostState = remember { SnackbarHostState() }
 
@@ -238,6 +240,8 @@ class MainActivity : ComponentActivity() {
                         }
                         activeUser == null -> {
                             AuthScreen(
+                                currentLanguage = currentLanguage,
+                                onLanguageChange = { currentLanguage = it },
                                 isLoading = isAuthLoading,
                                 errorMessage = authError,
                                 superAdminExists = superAdminExists,
@@ -517,6 +521,8 @@ class MainActivity : ComponentActivity() {
                                 },
                                 currentThemeMode = currentThemeMode,
                                 onThemeModeChange = { currentThemeMode = it },
+                                currentLanguage = currentLanguage,
+                                onLanguageChange = { currentLanguage = it },
                                 onUpdateProfile = handleUpdateProfile,
                                 onDeleteAccount = handleDeleteAccount,
                                 onLogout = { authRepository.logout() }
@@ -705,6 +711,8 @@ class MainActivity : ComponentActivity() {
                                 },
                                 currentThemeMode = currentThemeMode,
                                 onThemeModeChange = { currentThemeMode = it },
+                                currentLanguage = currentLanguage,
+                                onLanguageChange = { currentLanguage = it },
                                 onUpdateProfile = handleUpdateProfile,
                                 onDeleteAccount = handleDeleteAccount,
                                 onLogout = { authRepository.logout() }
@@ -823,6 +831,8 @@ class MainActivity : ComponentActivity() {
                                 },
                                 currentThemeMode = currentThemeMode,
                                 onThemeModeChange = { currentThemeMode = it },
+                                currentLanguage = currentLanguage,
+                                onLanguageChange = { currentLanguage = it },
                                 onUpdateProfile = handleUpdateProfile,
                                 onCreateUserAccount = { name, email, pass, phone, role, city, state, address, isKyc ->
                                     scope.launch {
@@ -1218,6 +1228,8 @@ class MainActivity : ComponentActivity() {
                                 },
                                 currentThemeMode = currentThemeMode,
                                 onThemeModeChange = { currentThemeMode = it },
+                                currentLanguage = currentLanguage,
+                                onLanguageChange = { currentLanguage = it },
                                 onUpdateProfile = handleUpdateProfile,
                                 onCreateUserAccount = { name, email, pass, phone, role, city, state, address, isKyc ->
                                     scope.launch {
