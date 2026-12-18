@@ -5,6 +5,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -21,24 +22,30 @@ import androidx.compose.ui.unit.dp
 import com.rentsphere.app.data.model.*
 import com.rentsphere.app.data.repository.AuthRepository
 import com.rentsphere.app.data.repository.RentalRepository
+import com.rentsphere.app.ui.admin.AdminOperatorConsoleScreen
+import com.rentsphere.app.ui.admin.SuperAdminConsoleScreen
 import com.rentsphere.app.ui.auth.AuthScreen
 import com.rentsphere.app.ui.common.AppLanguage
 import com.rentsphere.app.ui.common.RentSphereLogo
 import com.rentsphere.app.ui.roles.AccountSuspendedScreen
-import com.rentsphere.app.ui.roles.AdminCommandScreen
 import com.rentsphere.app.ui.roles.RenterStudioScreen
-import com.rentsphere.app.ui.roles.SuperAdminCommandScreen
 import com.rentsphere.app.ui.taker.TakerHomeScreen
 import com.rentsphere.app.ui.theme.AppThemeMode
 import com.rentsphere.app.ui.theme.RentSphereTheme
+import com.razorpay.PaymentData
+import com.razorpay.PaymentResultWithDataListener
 import com.rentsphere.app.util.DeviceNotificationHelper
+import com.rentsphere.app.util.RazorpayCheckoutManager
+import com.rentsphere.app.util.RentSphereFirebaseMessagingService
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 
-class MainActivity : ComponentActivity() {
+class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         DeviceNotificationHelper.initNotificationChannel(applicationContext)
+        RazorpayCheckoutManager.preload(applicationContext)
 
         val authRepository = AuthRepository(context = applicationContext).apply {
             cachedActivity = this@MainActivity
@@ -46,7 +53,7 @@ class MainActivity : ComponentActivity() {
         val rentalRepository = RentalRepository(context = applicationContext)
 
         setContent {
-            var currentThemeMode by remember { mutableStateOf(AppThemeMode.SYSTEM) }
+            var currentThemeMode by remember { mutableStateOf(AppThemeMode.LIGHT) }
             var currentLanguage by remember { mutableStateOf(AppLanguage.ENGLISH) }
 
             RentSphereTheme(themeMode = currentThemeMode, language = currentLanguage) {
@@ -58,11 +65,27 @@ class MainActivity : ComponentActivity() {
                 val superAdminExists by authRepository.observeSuperAdminExists().collectAsState(initial = false)
                 var isAuthLoading by remember { mutableStateOf(false) }
                 var authError by remember { mutableStateOf<String?>(null) }
+                var showAuthForGuest by remember { mutableStateOf(false) }
+                var guestAuthReason by remember { mutableStateOf<String?>(null) }
 
                 val items by rentalRepository.observeItems().collectAsState(initial = emptyList())
                 val activeUser = (authState as? RentSphereAuthState.Authenticated)?.user ?: currentUserState
+                var isEmailVerified by remember(activeUser?.uid) {
+                    mutableStateOf(authRepository.isCurrentUserEmailVerified())
+                }
 
-                val bookings by remember(activeUser?.uid, activeUser?.role) {
+                LaunchedEffect(activeUser?.uid) {
+                    if (activeUser != null) {
+                        showAuthForGuest = false
+                        guestAuthReason = null
+                        isEmailVerified = authRepository.isCurrentUserEmailVerified()
+                        if (activeUser.uid.isNotBlank()) {
+                            RentSphereFirebaseMessagingService.syncCurrentTokenWithBackend()
+                        }
+                    }
+                }
+
+                val bookings by remember(activeUser?.uid, activeUser?.effectiveRole) {
                     if (activeUser != null) {
                         rentalRepository.observeBookingsForUser(activeUser)
                     } else {
@@ -156,6 +179,67 @@ class MainActivity : ComponentActivity() {
 
                 val allReviews by rentalRepository.observeAllReviews().collectAsState(initial = emptyList())
 
+                val cartItems by remember(activeUser?.uid) {
+                    val uid = activeUser?.uid.orEmpty()
+                    if (uid.isNotBlank()) rentalRepository.observeCartItems(uid) else flowOf(emptyList())
+                }.collectAsState(initial = emptyList())
+
+                val userPayments by remember(activeUser?.uid) {
+                    val uid = activeUser?.uid.orEmpty()
+                    if (uid.isNotBlank()) rentalRepository.observePaymentsForUser(uid) else flowOf(emptyList())
+                }.collectAsState(initial = emptyList())
+
+                val userRefunds by remember(activeUser?.uid) {
+                    val uid = activeUser?.uid.orEmpty()
+                    if (uid.isNotBlank()) rentalRepository.observeRefundsForUser(uid) else flowOf(emptyList())
+                }.collectAsState(initial = emptyList())
+
+                val userCheckouts by remember(activeUser?.uid) {
+                    val uid = activeUser?.uid.orEmpty()
+                    if (uid.isNotBlank()) rentalRepository.observeCheckoutsForUser(uid) else flowOf(emptyList())
+                }.collectAsState(initial = emptyList())
+
+                val ownerSettlements by remember(activeUser?.uid) {
+                    val uid = activeUser?.uid.orEmpty()
+                    if (uid.isNotBlank()) rentalRepository.observeSettlementsForOwner(uid) else flowOf(emptyList())
+                }.collectAsState(initial = emptyList())
+
+                val inventoryAuditLogs by remember(activeUser?.uid) {
+                    val uid = activeUser?.uid.orEmpty()
+                    if (uid.isNotBlank()) rentalRepository.observeInventoryAuditLogsForOwner(uid) else flowOf(emptyList())
+                }.collectAsState(initial = emptyList())
+
+                val ownerDisputes by remember(activeUser?.uid) {
+                    val uid = activeUser?.uid.orEmpty()
+                    if (uid.isNotBlank()) rentalRepository.observeDisputesForOwner(uid) else flowOf(emptyList())
+                }.collectAsState(initial = emptyList())
+
+                val ownerDamageClaims by remember(activeUser?.uid) {
+                    val uid = activeUser?.uid.orEmpty()
+                    if (uid.isNotBlank()) rentalRepository.observeDamageClaimsForOwner(uid) else flowOf(emptyList())
+                }.collectAsState(initial = emptyList())
+
+                val borrowerDisputes by remember(activeUser?.uid) {
+                    val uid = activeUser?.uid.orEmpty()
+                    if (uid.isNotBlank()) rentalRepository.observeDisputesForBorrower(uid) else flowOf(emptyList())
+                }.collectAsState(initial = emptyList())
+
+                val adminDisputes by remember(activeUser?.uid, activeUser?.role) {
+                    if (activeUser?.role == UserRole.ADMIN || activeUser?.role == UserRole.SUPER_ADMIN) {
+                        rentalRepository.observeAllDisputesForAdmin()
+                    } else {
+                        flowOf(emptyList())
+                    }
+                }.collectAsState(initial = emptyList())
+
+                val adminSupportTickets by remember(activeUser?.uid, activeUser?.role) {
+                    if (activeUser?.role == UserRole.ADMIN || activeUser?.role == UserRole.SUPER_ADMIN) {
+                        rentalRepository.observeSupportTicketsForAdmin()
+                    } else {
+                        flowOf(emptyList())
+                    }
+                }.collectAsState(initial = emptyList())
+
                 // Permission Request on Android 13+ (API 33+)
                 val notificationPermissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestPermission()
@@ -202,22 +286,42 @@ class MainActivity : ComponentActivity() {
                 }
 
                 Scaffold(
+                    containerColor = MaterialTheme.colorScheme.background,
                     snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
                 ) { innerPadding ->
-                    Box(modifier = Modifier.padding(innerPadding)) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding)
+                    ) {
                     when {
                         authState is RentSphereAuthState.Loading -> {
                             Box(
-                                modifier = Modifier.fillMaxSize(),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(24.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.Center
+                                com.rentsphere.app.ui.common.RentSphereCard(
+                                    modifier = Modifier.fillMaxWidth().widthIn(max = 360.dp)
                                 ) {
-                                    RentSphereLogo(iconSize = 64.dp, showText = true, showTagline = true)
-                                    Spacer(Modifier.height(20.dp))
-                                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                                    ) {
+                                        RentSphereLogo(iconSize = 72.dp, showText = true, showTagline = true)
+                                        androidx.compose.material3.LinearProgressIndicator(
+                                            color = MaterialTheme.colorScheme.primary,
+                                            trackColor = MaterialTheme.colorScheme.primaryContainer,
+                                            modifier = Modifier.fillMaxWidth(0.65f)
+                                        )
+                                        androidx.compose.material3.Text(
+                                            "Securing your RentSphere session...",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -238,6 +342,69 @@ class MainActivity : ComponentActivity() {
                                 CircularProgressIndicator()
                             }
                         }
+                        authState is RentSphereAuthState.AccountSuspended -> {
+                            val suspended = authState as RentSphereAuthState.AccountSuspended
+                            AccountSuspendedScreen(
+                                user = suspended.user,
+                                onLogout = { authRepository.logout() },
+                                onSubmitTicket = { cat, sub, msg ->
+                                    scope.launch {
+                                        rentalRepository.submitSupportTicket(suspended.user, cat, sub, msg)
+                                            .onSuccess {
+                                                snackbarHostState.showSnackbar("Support appeal submitted.")
+                                            }
+                                    }
+                                }
+                            )
+                        }
+                        activeUser == null && !showAuthForGuest -> {
+                            val guestUser = remember { UserProfile.guest() }
+                            TakerHomeScreen(
+                                user = guestUser,
+                                allItems = items,
+                                userBookings = emptyList(),
+                                notifications = emptyList(),
+                                reviewsForItem = { itemId -> allReviews.filter { it.itemId == itemId } },
+                                onBookItem = { _, _, _, _, _ ->
+                                    guestAuthReason = "Sign in or register to create a rental booking."
+                                    showAuthForGuest = true
+                                },
+                                onBookItemAdv = { _, _, _, _, _, _, _, _, _, _ ->
+                                    guestAuthReason = "Sign in or register to complete booking checkout."
+                                    showAuthForGuest = true
+                                },
+                                onSubmitReview = { _, _, _ ->
+                                    guestAuthReason = "Sign in to submit verified rental reviews."
+                                    showAuthForGuest = true
+                                },
+                                onSubmitTicket = { _, _, _ ->
+                                    guestAuthReason = "Sign in to open a support ticket."
+                                    showAuthForGuest = true
+                                },
+                                onRequireAuth = { reason ->
+                                    guestAuthReason = reason
+                                    showAuthForGuest = true
+                                },
+                                currentThemeMode = currentThemeMode,
+                                onThemeModeChange = { currentThemeMode = it },
+                                currentLanguage = currentLanguage,
+                                onLanguageChange = { currentLanguage = it },
+                                onCalculatePrice = { itemId, mode, startAt, endAt, periods, deliveryFeePaise, qty ->
+                                    rentalRepository.calculateBookingPriceBackend(itemId, mode, startAt, endAt, periods, deliveryFeePaise, qty)
+                                },
+                                onLoadItemsPage = { cursor, useFallback ->
+                                    rentalRepository.fetchApprovedItemsPage(
+                                        pageSize = 16,
+                                        lastDocument = cursor,
+                                        useFallbackCursor = useFallback
+                                    )
+                                },
+                                onLogout = {
+                                    guestAuthReason = null
+                                    showAuthForGuest = true
+                                }
+                            )
+                        }
                         activeUser == null -> {
                             AuthScreen(
                                 currentLanguage = currentLanguage,
@@ -245,6 +412,12 @@ class MainActivity : ComponentActivity() {
                                 isLoading = isAuthLoading,
                                 errorMessage = authError,
                                 superAdminExists = superAdminExists,
+                                onBrowseAsGuest = {
+                                    guestAuthReason = null
+                                    authError = null
+                                    showAuthForGuest = false
+                                },
+                                guestPromptMessage = guestAuthReason,
                                 onLogin = { identifier, password ->
                                     scope.launch {
                                         isAuthLoading = true
@@ -288,11 +461,11 @@ class MainActivity : ComponentActivity() {
                                         isAuthLoading = false
                                     }
                                 },
-                                onGoogleLogin = { email, name, role, city, state ->
+                                onGoogleIdTokenLogin = { idToken, name, role, city, state ->
                                     scope.launch {
                                         isAuthLoading = true
                                         authError = null
-                                        authRepository.signInWithGoogle(email, name, role, city, state)
+                                        authRepository.signInWithGoogleIdToken(idToken, name, role, city, state)
                                             .onFailure { authError = it.localizedMessage ?: "Google sign-in failed" }
                                         isAuthLoading = false
                                     }
@@ -364,18 +537,111 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
 
-                            val handleDeleteAccount: () -> Unit = {
+                            val handleUpdateProfileWithPin: (String, String, String, String, String, String, String, String, String, String) -> Unit = { name, phone, email, city, state, pinCode, district, address, bio, photoUrl ->
                                 scope.launch {
-                                    rentalRepository.deleteOwnAccount(activeUser)
-                                        .onSuccess {
-                                            snackbarHostState.showSnackbar("Your account has been deactivated. Signed out successfully.")
+                                    rentalRepository.updateUserProfile(
+                                        uid = activeUser.uid,
+                                        fullName = name,
+                                        phoneNumber = phone,
+                                        email = email,
+                                        city = city,
+                                        state = state,
+                                        address = address,
+                                        bio = bio,
+                                        photoUrl = photoUrl,
+                                        pinCode = pinCode,
+                                        district = district
+                                    ).onSuccess {
+                                        snackbarHostState.showSnackbar("Profile details updated successfully!")
+                                    }.onFailure {
+                                        snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to update profile")
+                                    }
+                                }
+                            }
+
+                            var isSwitchingRole by remember { mutableStateOf(false) }
+                            val handleSwitchRole: (UserRole) -> Unit = { targetRole ->
+                                if (!isSwitchingRole) {
+                                    scope.launch {
+                                        isSwitchingRole = true
+                                        authRepository.switchActiveRole(targetRole)
+                                            .onSuccess {
+                                                val label = if (targetRole == UserRole.RENTER) "Owner Studio" else "Borrower Mode"
+                                                snackbarHostState.showSnackbar("Switched workspace to $label")
+                                            }.onFailure {
+                                                snackbarHostState.showSnackbar(it.localizedMessage ?: "Could not switch workspace role")
+                                            }
+                                        isSwitchingRole = false
+                                    }
+                                }
+                            }
+                            val handleActivateRoleWithDetails: (UserRole, String, String, String, String) -> Unit = { targetRole, city, state, pinCode, address ->
+                                if (!isSwitchingRole) {
+                                    scope.launch {
+                                        isSwitchingRole = true
+                                        authRepository.switchActiveRole(
+                                            targetRole = targetRole,
+                                            city = city,
+                                            state = state,
+                                            pinCode = pinCode,
+                                            address = address
+                                        ).onSuccess {
+                                            val label = if (targetRole == UserRole.RENTER) "Owner Profile & Studio" else "Borrower Profile"
+                                            snackbarHostState.showSnackbar("$label activated on your account!")
                                         }.onFailure {
-                                            snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to deactivate account")
+                                            snackbarHostState.showSnackbar(it.localizedMessage ?: "Could not activate workspace role")
+                                        }
+                                        isSwitchingRole = false
+                                    }
+                                }
+                            }
+
+                            val handleSaveNotificationPrefs: (Map<String, Boolean>) -> Unit = { prefs ->
+                                scope.launch {
+                                    rentalRepository.updateNotificationPreferences(activeUser, prefs)
+                                        .onFailure {
+                                            snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to save notification settings")
                                         }
                                 }
                             }
 
-                        when (activeUser.role) {
+                            val handleSendEmailVerification: () -> Unit = {
+                                scope.launch {
+                                    authRepository.sendEmailVerification()
+                                        .onSuccess {
+                                            snackbarHostState.showSnackbar("Verification link sent to ${activeUser.effectiveEmail}")
+                                        }.onFailure {
+                                            snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to send verification email")
+                                        }
+                                }
+                            }
+
+                            val handleCheckEmailVerified: () -> Unit = {
+                                scope.launch {
+                                    authRepository.reloadEmailVerification()
+                                        .onSuccess { verified ->
+                                            isEmailVerified = verified
+                                            snackbarHostState.showSnackbar(
+                                                if (verified) "Email address verified!" else "Email not verified yet. Check your inbox."
+                                            )
+                                        }.onFailure {
+                                            snackbarHostState.showSnackbar(it.localizedMessage ?: "Could not check verification status")
+                                        }
+                                }
+                            }
+
+                            val handleDeleteAccount: () -> Unit = {
+                                scope.launch {
+                                    rentalRepository.deleteOwnAccount(activeUser)
+                                        .onSuccess {
+                                            snackbarHostState.showSnackbar("Account closed and Auth credentials removed. Compliance records are lawfully retained.")
+                                        }.onFailure {
+                                            snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to process account deletion")
+                                        }
+                                }
+                            }
+
+                        when (activeUser.effectiveRole) {
                             UserRole.TAKER -> TakerHomeScreen(
                                 user = activeUser,
                                 allItems = items,
@@ -391,9 +657,9 @@ class MainActivity : ComponentActivity() {
                                             durationDays = days,
                                             delayStartDays = delayStart,
                                             deliveryPartner = partner
-                                        ).onSuccess { created ->
+                                        ).onSuccess {
                                             snackbarHostState.showSnackbar(
-                                                "Booking confirmed! Notification alert sent. Handover OTP: ${created.pickupOtp}"
+                                                "Booking request submitted! Awaiting owner approval."
                                             )
                                         }.onFailure {
                                             snackbarHostState.showSnackbar(
@@ -419,9 +685,9 @@ class MainActivity : ComponentActivity() {
                                             paymentMethod = paymentMethod
                                         ).onSuccess { created ->
                                             val message = if (created.isCashOnDelivery) {
-                                                "Booking placed with Cash on Delivery! Handover OTP: ${created.pickupOtp}"
+                                                "Booking reserved (Cash on Delivery)! Status: ${created.status.displayTitle}"
                                             } else {
-                                                "Booking confirmed in escrow! Handover OTP: ${created.pickupOtp}"
+                                                "Booking reserved! Status: ${created.status.displayTitle}"
                                             }
                                             snackbarHostState.showSnackbar(message)
                                         }.onFailure {
@@ -446,10 +712,10 @@ class MainActivity : ComponentActivity() {
                                     scope.launch {
                                         rentalRepository.requestEarlyReturn(booking, notes, proofUrl)
                                             .onSuccess {
-                                                snackbarHostState.showSnackbar("Early return initiated! Return OTP ready: ${booking.returnOtp}")
+                                                snackbarHostState.showSnackbar("Return request submitted to owner! Check Booking Timeline for next steps.")
                                             }
                                             .onFailure {
-                                                snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to initiate early return")
+                                                snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to initiate return request")
                                             }
                                     }
                                 },
@@ -468,7 +734,10 @@ class MainActivity : ComponentActivity() {
                                     scope.launch {
                                         rentalRepository.submitReview(itemId, activeUser, rating, comment)
                                             .onSuccess {
-                                                snackbarHostState.showSnackbar("Thank you! Review published.")
+                                                snackbarHostState.showSnackbar("Thank you! Verified review published.")
+                                            }
+                                            .onFailure {
+                                                snackbarHostState.showSnackbar(it.localizedMessage ?: "Review submission failed")
                                             }
                                     }
                                 },
@@ -524,7 +793,120 @@ class MainActivity : ComponentActivity() {
                                 currentLanguage = currentLanguage,
                                 onLanguageChange = { currentLanguage = it },
                                 onUpdateProfile = handleUpdateProfile,
+                                onUpdateProfileWithPin = handleUpdateProfileWithPin,
+                                onSwitchRole = handleSwitchRole,
+                                onActivateRoleWithDetails = handleActivateRoleWithDetails,
+                                isSwitchingRole = isSwitchingRole,
+                                isEmailVerified = isEmailVerified,
+                                onSendEmailVerification = handleSendEmailVerification,
+                                onCheckEmailVerified = handleCheckEmailVerified,
+                                onSaveNotificationPreferences = handleSaveNotificationPrefs,
                                 onDeleteAccount = handleDeleteAccount,
+                                cartItems = cartItems,
+                                payments = userPayments,
+                                refunds = userRefunds,
+                                checkouts = userCheckouts,
+                                onCalculatePrice = { itemId, mode, startAt, endAt, periods, deliveryFeePaise, qty ->
+                                    rentalRepository.calculateBookingPriceBackend(itemId, mode, startAt, endAt, periods, deliveryFeePaise, qty)
+                                },
+                                onAddToCart = { item, qty, mode, periods, startMs, endMs, delivMethod, retMethod, scopeGeo, partner, pin, addr, instr ->
+                                    scope.launch {
+                                        rentalRepository.addToCart(
+                                            user = activeUser,
+                                            item = item,
+                                            quantity = qty,
+                                            durationMode = mode,
+                                            numberOfPeriods = periods,
+                                            requestedStartAt = startMs,
+                                            requestedEndAt = endMs,
+                                            deliveryMethod = delivMethod,
+                                            returnMethod = retMethod,
+                                            scope = scopeGeo,
+                                            deliveryPartner = partner,
+                                            destinationPinCode = pin,
+                                            deliveryAddress = addr,
+                                            instructions = instr
+                                        ).onSuccess {
+                                            snackbarHostState.showSnackbar("Added \"${item.title}\" to cart")
+                                        }.onFailure {
+                                            snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to add to cart")
+                                        }
+                                    }
+                                },
+                                onUpdateCartQuantity = { cartItem, newQty ->
+                                    scope.launch {
+                                        rentalRepository.updateCartItem(cartItem, quantity = newQty)
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Could not update quantity") }
+                                    }
+                                },
+                                onRemoveCartItem = { cartItemId ->
+                                    scope.launch {
+                                        rentalRepository.removeFromCart(cartItemId)
+                                            .onSuccess { snackbarHostState.showSnackbar("Removed from cart") }
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to remove item") }
+                                    }
+                                },
+                                onValidateCart = { pin -> rentalRepository.validateCartBackend(pin) },
+                                onCreateCheckout = { payMethod, pin, addr, idempKey ->
+                                    rentalRepository.createCheckoutBackend(payMethod, pin, addr, idempKey)
+                                },
+                                onCreateCheckoutPaymentOrder = { chkId, payMethod, channel ->
+                                    rentalRepository.createCheckoutPaymentOrderBackend(chkId, payMethod, channel)
+                                },
+                                onCreatePaymentOrder = { bookingId, payMethod, channel ->
+                                    rentalRepository.createPaymentOrderBackend(bookingId, payMethod, channel)
+                                },
+                                onVerifyPayment = { payId, ordId, gwPayId, sig ->
+                                    rentalRepository.verifyPaymentBackend(payId, ordId, gwPayId, sig)
+                                },
+                                onExpireCheckout = { chkId, reason ->
+                                    rentalRepository.expireCheckoutBackend(chkId, reason)
+                                },
+                                onReconcilePayment = { payId -> rentalRepository.reconcilePaymentBackend(payId) },
+                                onReconcileRefund = { refId -> rentalRepository.reconcileRefundBackend(refId) },
+                                onLoadBookingTimeline = { bId -> rentalRepository.getBookingTimelineRecords(bId) },
+                                onCancelBooking = { bId, reason -> rentalRepository.cancelBooking(bId, reason) },
+                                onReportListing = { item, reason ->
+                                    scope.launch {
+                                        rentalRepository.submitSupportTicket(
+                                            author = activeUser,
+                                            category = "Listing Report",
+                                            subject = "Report Listing: ${item.title} (${item.id})",
+                                            message = "Reported item ${item.id} owned by ${item.ownerId}: $reason"
+                                        ).onSuccess {
+                                            snackbarHostState.showSnackbar("Listing report submitted to moderation team.")
+                                        }.onFailure {
+                                            snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to submit report")
+                                        }
+                                    }
+                                },
+                                observeDepositForBooking = { bId -> rentalRepository.observeDepositForBooking(bId) },
+                                observeReturnRequestsForBooking = { bId -> rentalRepository.observeReturnRequestsForBooking(bId) },
+                                observeInspectionForBooking = { bId -> rentalRepository.observeInspectionForBooking(bId) },
+                                onGenerateHandoverChallenge = { bId -> rentalRepository.generateHandoverChallenge(bId) },
+                                onGenerateReturnChallenge = { rId -> rentalRepository.generateReturnChallenge(rId) },
+                                userDisputes = borrowerDisputes,
+                                onRespondToInspection = { inspId, dec, notes ->
+                                    rentalRepository.respondToReturnInspectionBackend(inspId, dec, notes)
+                                },
+                                onCreateDispute = { bId, cat, reason, desc, amt, imgs ->
+                                    val res = rentalRepository.createDisputeBackend(bId, cat, reason, desc, amt, imgs)
+                                    res.onSuccess { snackbarHostState.showSnackbar("Dispute opened. Security deposit is frozen pending review.") }
+                                    res
+                                },
+                                onSubmitDisputeEvidence = { dId, notes, imgs ->
+                                    rentalRepository.submitDisputeEvidenceBackend(dId, notes, imgs)
+                                },
+                                onRespondToDispute = { dId, resp, imgs ->
+                                    rentalRepository.respondToDisputeBackend(dId, resp, imgs)
+                                },
+                                onLoadItemsPage = { cursor, useFallback ->
+                                    rentalRepository.fetchApprovedItemsPage(
+                                        pageSize = 16,
+                                        lastDocument = cursor,
+                                        useFallbackCursor = useFallback
+                                    )
+                                },
                                 onLogout = { authRepository.logout() }
                             )
 
@@ -546,7 +928,35 @@ class MainActivity : ComponentActivity() {
                                             maxSupportedScope = maxScope,
                                             imageUrls = images
                                         ).onSuccess {
-                                            snackbarHostState.showSnackbar("Published \"$title\" to Moderation Queue")
+                                            snackbarHostState.showSnackbar("Published \"$title\" to Moderation Queue (PENDING_REVIEW)")
+                                        }.onFailure {
+                                            snackbarHostState.showSnackbar(
+                                                it.localizedMessage ?: "Failed to publish item"
+                                            )
+                                        }
+                                    }
+                                },
+                                onPublishItemFull = { draft ->
+                                    scope.launch {
+                                        rentalRepository.publishItem(
+                                            owner = activeUser,
+                                            title = draft.title,
+                                            category = draft.category,
+                                            description = draft.description,
+                                            dailyRateInr = draft.dailyRateInr,
+                                            securityDepositInr = draft.securityDepositInr,
+                                            maxSupportedScope = draft.maxSupportedScope,
+                                            imageUrls = draft.imageUrls,
+                                            totalStock = draft.totalStock,
+                                            brand = draft.brand,
+                                            model = draft.model,
+                                            condition = draft.condition,
+                                            city = draft.city,
+                                            state = draft.state,
+                                            pinCode = draft.pinCode,
+                                            pickupPinCode = draft.pickupPinCode
+                                        ).onSuccess {
+                                            snackbarHostState.showSnackbar("Published \"${draft.title}\" to Moderation Queue (PENDING_REVIEW)")
                                         }.onFailure {
                                             snackbarHostState.showSnackbar(
                                                 it.localizedMessage ?: "Failed to publish item"
@@ -559,6 +969,8 @@ class MainActivity : ComponentActivity() {
                                         rentalRepository.deleteRentalItem(itemId)
                                             .onSuccess {
                                                 snackbarHostState.showSnackbar("Asset deleted successfully.")
+                                            }.onFailure {
+                                                snackbarHostState.showSnackbar(it.localizedMessage ?: "Could not delete listing")
                                             }
                                     }
                                 },
@@ -620,7 +1032,9 @@ class MainActivity : ComponentActivity() {
                                     scope.launch {
                                         rentalRepository.approveBooking(target)
                                             .onSuccess {
-                                                snackbarHostState.showSnackbar("Approved booking for ${target.itemTitle}. Handover OTP notification sent.")
+                                                snackbarHostState.showSnackbar("Approved booking for ${target.itemTitle}. Awaiting handover.")
+                                            }.onFailure {
+                                                snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to approve booking")
                                             }
                                     }
                                 },
@@ -628,7 +1042,9 @@ class MainActivity : ComponentActivity() {
                                     scope.launch {
                                         rentalRepository.declineBooking(target, reason)
                                             .onSuccess {
-                                                snackbarHostState.showSnackbar("Booking declined & 100% escrow refunded.")
+                                                snackbarHostState.showSnackbar("Booking declined & inventory reservation released.")
+                                            }.onFailure {
+                                                snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to decline booking")
                                             }
                                     }
                                 },
@@ -637,9 +1053,11 @@ class MainActivity : ComponentActivity() {
                                         rentalRepository.verifyHandoverOtp(target, enteredOtp)
                                             .onSuccess { matched ->
                                                 snackbarHostState.showSnackbar(
-                                                    if (matched) "OTP verified! Handover status updated & notification sent."
-                                                    else "Invalid 4-digit OTP. Please check with the Borrower."
+                                                    if (matched) "OTP challenge verified on backend!"
+                                                    else "Invalid OTP. Please check with the Borrower."
                                                 )
+                                            }.onFailure {
+                                                snackbarHostState.showSnackbar(it.localizedMessage ?: "OTP verification failed")
                                             }
                                     }
                                 },
@@ -647,7 +1065,9 @@ class MainActivity : ComponentActivity() {
                                     scope.launch {
                                         rentalRepository.assignReturnDeliveryPartner(bookingId, partner)
                                             .onSuccess { tracking ->
-                                                snackbarHostState.showSnackbar("Return assigned: ${partner.displayName} ($tracking)")
+                                                snackbarHostState.showSnackbar("Return pickup scheduled: ${partner.displayName} ($tracking)")
+                                            }.onFailure {
+                                                snackbarHostState.showSnackbar(it.localizedMessage ?: "Could not schedule return")
                                             }
                                     }
                                 },
@@ -714,113 +1134,174 @@ class MainActivity : ComponentActivity() {
                                 currentLanguage = currentLanguage,
                                 onLanguageChange = { currentLanguage = it },
                                 onUpdateProfile = handleUpdateProfile,
+                                onUpdateProfileWithPin = handleUpdateProfileWithPin,
+                                onSwitchRole = handleSwitchRole,
+                                onActivateRoleWithDetails = handleActivateRoleWithDetails,
+                                isSwitchingRole = isSwitchingRole,
+                                isEmailVerified = isEmailVerified,
+                                onSendEmailVerification = handleSendEmailVerification,
+                                onCheckEmailVerified = handleCheckEmailVerified,
+                                onSaveNotificationPreferences = handleSaveNotificationPrefs,
                                 onDeleteAccount = handleDeleteAccount,
+                                ownerSettlements = ownerSettlements,
+                                inventoryAuditLogs = inventoryAuditLogs,
+                                ownerDisputes = ownerDisputes,
+                                ownerDamageClaims = ownerDamageClaims,
+                                onUpdateInventoryBackend = { itemId, total, maint, damaged, status, reason ->
+                                    rentalRepository.updateInventoryBackend(itemId, total, maint, damaged, status, reason)
+                                },
+                                onSubmitListingForReview = { itemId ->
+                                    rentalRepository.submitListingForReview(itemId)
+                                },
+                                onUpdateDeliveryTracking = { bId, status, partnerName, trackingId, failureReason, notes ->
+                                    rentalRepository.updateDeliveryTrackingBackend(
+                                        bookingId = bId,
+                                        deliveryStatus = status,
+                                        assignedPartnerName = partnerName,
+                                        trackingId = trackingId,
+                                        failureReason = failureReason,
+                                        notes = notes
+                                    )
+                                },
+                                onFetchOwnerEarnings = {
+                                    rentalRepository.calculateOwnerEarningsBackend(activeUser.uid)
+                                },
+                                onInitiateOwnerSettlement = { idempKey ->
+                                    rentalRepository.initiateOwnerSettlementBackend(activeUser.uid, idempotencyKey = idempKey)
+                                },
+                                onReconcileOwnerSettlement = { settlementId ->
+                                    rentalRepository.reconcileSettlementBackend(settlementId)
+                                },
+                                onSubmitPayoutOnboarding = { holder, acctNum, ifsc, upi ->
+                                    rentalRepository.submitPayoutOnboardingBackend(holder, acctNum, ifsc, upi)
+                                },
+                                onConfirmHandover = { bId, qr, otp, cond, acc, imgs, serial, notes ->
+                                    val res = rentalRepository.confirmHandoverBackend(bId, qr, otp, cond, acc, imgs, serial, notes)
+                                    res.onSuccess {
+                                        snackbarHostState.showSnackbar("Physical handover confirmed! Rental clock started.")
+                                    }
+                                    res
+                                },
+                                observeReturnRequestsForBooking = { bId -> rentalRepository.observeReturnRequestsForBooking(bId) },
+                                observeInspectionForBooking = { bId -> rentalRepository.observeInspectionForBooking(bId) },
+                                observeDepositForBooking = { bId -> rentalRepository.observeDepositForBooking(bId) },
+                                onApproveReturnRequest = { rId -> rentalRepository.approveReturnRequestBackend(rId) },
+                                onScheduleReturn = { rId, ts -> rentalRepository.scheduleReturnBackend(rId, ts) },
+                                onConfirmReturnReceipt = { rId, qr, otp -> rentalRepository.confirmReturnReceiptBackend(rId, qr, otp) },
+                                onSubmitReturnInspection = { rId, cond, missing, imgs, notes, claim ->
+                                    rentalRepository.submitReturnInspectionBackend(rId, cond, missing, imgs, notes, claim)
+                                },
+                                onSettleSecurityDeposit = { bId -> rentalRepository.settleSecurityDepositBackend(bId) },
+                                onCreateDispute = { bId, cat, reason, desc, amt, imgs ->
+                                    rentalRepository.createDisputeBackend(bId, cat, reason, desc, amt, imgs)
+                                },
+                                onSubmitDisputeEvidence = { dId, notes, imgs ->
+                                    rentalRepository.submitDisputeEvidenceBackend(dId, notes, imgs)
+                                },
+                                onRespondToDispute = { dId, resp, imgs ->
+                                    rentalRepository.respondToDisputeBackend(dId, resp, imgs)
+                                },
                                 onLogout = { authRepository.logout() }
                             )
 
-                            UserRole.ADMIN -> AdminCommandScreen(
+                            UserRole.ADMIN -> AdminOperatorConsoleScreen(
                                 adminUser = activeUser,
-                                allItems = allAdminItems.filter { it.isInAdminArea(activeUser) },
                                 allUsers = allUsers.filter { (it.role == UserRole.RENTER || it.role == UserRole.TAKER) && it.isInAdminArea(activeUser) },
+                                allItems = allAdminItems.filter { it.isInAdminArea(activeUser) },
                                 pendingKycUsers = pendingKycUsers.filter { (it.role == UserRole.RENTER || it.role == UserRole.TAKER) && it.isInAdminArea(activeUser) },
-                                disputedBookings = bookings.filter { it.status == BookingStatus.DISPUTED },
+                                scopedBookings = bookings,
+                                allDisputes = adminDisputes,
+                                supportTickets = adminSupportTickets,
+                                adminLogs = adminLogs,
                                 notifications = notifications,
                                 reviewsForItem = { itemId -> allReviews.filter { it.itemId == itemId } },
+                                onLoadFinancialReport = { startMs, endMs ->
+                                    rentalRepository.getAdminFinancialReportBackend(startMs, endMs)
+                                },
+                                onLoadAuditLogs = { actionFilter, resultFilter ->
+                                    rentalRepository.getAdminAuditLogsBackend(100, actionFilter, resultFilter)
+                                },
                                 onApproveKyc = { verifiedUser ->
                                     scope.launch {
                                         rentalRepository.approveUserKyc(verifiedUser, actor = activeUser)
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("KYC approved for ${verifiedUser.fullName}!")
-                                            }
+                                            .onSuccess { snackbarHostState.showSnackbar("KYC approved for ${verifiedUser.fullName}.") }
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to approve KYC") }
                                     }
                                 },
                                 onRejectKyc = { rejectedUser, reason ->
                                     scope.launch {
                                         rentalRepository.rejectUserKyc(rejectedUser, reason, actor = activeUser)
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("KYC declined for ${rejectedUser.fullName}.")
-                                            }
+                                            .onSuccess { snackbarHostState.showSnackbar("KYC rejected for ${rejectedUser.fullName}.") }
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to reject KYC") }
+                                    }
+                                },
+                                onRequestReKyc = { targetUser, reason ->
+                                    scope.launch {
+                                        rentalRepository.requestUserReKyc(targetUser, reason, actor = activeUser)
+                                            .onSuccess { snackbarHostState.showSnackbar("Triggered Re-KYC for ${targetUser.fullName}.") }
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to trigger Re-KYC") }
+                                    }
+                                },
+                                onSuspendUser = { targetUser, reason ->
+                                    scope.launch {
+                                        rentalRepository.suspendPlatformAccount(targetUser.uid, reason)
+                                            .onSuccess { snackbarHostState.showSnackbar("Suspended ${targetUser.fullName}.") }
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Suspension denied or failed") }
+                                    }
+                                },
+                                onBanUser = { targetUser, reason ->
+                                    scope.launch {
+                                        rentalRepository.banPlatformAccount(targetUser.uid, reason)
+                                            .onSuccess { snackbarHostState.showSnackbar("Banned ${targetUser.fullName}.") }
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Ban denied or failed") }
+                                    }
+                                },
+                                onReactivateUser = { targetUser, reason ->
+                                    scope.launch {
+                                        rentalRepository.reactivatePlatformAccount(targetUser.uid, reason)
+                                            .onSuccess { snackbarHostState.showSnackbar("Reinstated ${targetUser.fullName}.") }
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Reactivation denied or failed") }
                                     }
                                 },
                                 onApproveItem = { item ->
                                     scope.launch {
                                         rentalRepository.approveRentalItem(item.id, actor = activeUser)
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("Approved \"${item.title}\" for public search!")
-                                            }
+                                            .onSuccess { snackbarHostState.showSnackbar("Approved \"${item.title}\" for public catalog.") }
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Approval failed") }
                                     }
                                 },
                                 onRejectItem = { item ->
                                     scope.launch {
                                         rentalRepository.rejectRentalItem(item.id, actor = activeUser)
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("Revoked/Declined listing for \"${item.title}\".")
-                                            }
+                                            .onSuccess { snackbarHostState.showSnackbar("Rejected/suspended \"${item.title}\".") }
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Moderation failed") }
                                     }
                                 },
                                 onDeleteItem = { item ->
                                     scope.launch {
                                         rentalRepository.deleteRentalItem(item.id, actor = activeUser)
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("Permanently deleted \"${item.title}\".")
-                                            }
+                                            .onSuccess { snackbarHostState.showSnackbar("Removed \"${item.title}\".") }
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Delete failed") }
                                     }
                                 },
-                                onBanUser = { targetUser, reason ->
-                                    scope.launch {
-                                        rentalRepository.banUser(targetUser, reason, actor = activeUser)
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("User \"${targetUser.fullName}\" has been suspended.")
+                                onResolveDisputeRecord = { dId, dec, deduct, sum, settleAfter ->
+                                    runCatching {
+                                        val res = rentalRepository.resolveDisputeBackend(dId, dec, deduct, sum).getOrThrow()
+                                        if (settleAfter) {
+                                            val bId = (res["bookingId"] as? String).orEmpty()
+                                            if (bId.isNotBlank()) {
+                                                rentalRepository.settleSecurityDepositBackend(bId).getOrThrow()
                                             }
-                                            .onFailure {
-                                                snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to ban user")
-                                            }
+                                        }
+                                        snackbarHostState.showSnackbar("Dispute resolved & recorded in audit trail.")
+                                        Unit
                                     }
                                 },
-                                onUnbanUser = { targetUser ->
-                                    scope.launch {
-                                        rentalRepository.unbanUser(targetUser, actor = activeUser)
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("Restored access for \"${targetUser.fullName}\".")
-                                            }
-                                            .onFailure {
-                                                snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to unban user")
-                                            }
-                                    }
+                                onUpdateSupportTicket = { tId, st, notes, assignee, internalNote ->
+                                    rentalRepository.updateSupportTicketBackend(tId, st, notes, assignee, internalNote)
                                 },
-                                onReKycUser = { targetUser, reason ->
-                                    scope.launch {
-                                        rentalRepository.requestUserReKyc(targetUser, reason, actor = activeUser)
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("Re-KYC requested for \"${targetUser.fullName}\". Notification alert sent.")
-                                            }
-                                            .onFailure {
-                                                snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to request Re-KYC")
-                                            }
-                                    }
-                                },
-                                onResolveDispute = { target, refundToTaker ->
-                                    scope.launch {
-                                        rentalRepository.resolveDispute(target.id, refundToTaker, actor = activeUser)
-                                            .onSuccess {
-                                                val action = if (refundToTaker) "Refunded deposit to Taker" else "Released deposit to Owner"
-                                                snackbarHostState.showSnackbar(action)
-                                            }
-                                    }
-                                },
-                                onSubmitTicket = { cat, sub, msg ->
-                                    scope.launch {
-                                        rentalRepository.submitSupportTicket(activeUser, cat, sub, msg)
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("Support ticket submitted.")
-                                            }
-                                    }
-                                },
-                                onUploadImage = { uri: Uri, folder: String -> rentalRepository.uploadImage(uri, folder) },
                                 onDeleteNotification = { notificationId ->
-                                    scope.launch {
-                                        rentalRepository.deleteNotification(notificationId)
-                                    }
+                                    scope.launch { rentalRepository.deleteNotification(notificationId) }
                                 },
                                 onClearAllNotifications = {
                                     scope.launch {
@@ -829,338 +1310,147 @@ class MainActivity : ComponentActivity() {
                                         snackbarHostState.showSnackbar("All notifications cleared")
                                     }
                                 },
+                                onUploadImage = { uri: Uri, folder: String -> rentalRepository.uploadImage(uri, folder) },
+                                onUpdateProfile = handleUpdateProfile,
                                 currentThemeMode = currentThemeMode,
                                 onThemeModeChange = { currentThemeMode = it },
-                                currentLanguage = currentLanguage,
-                                onLanguageChange = { currentLanguage = it },
-                                onUpdateProfile = handleUpdateProfile,
-                                onCreateUserAccount = { name, email, pass, phone, role, city, state, address, isKyc ->
-                                    scope.launch {
-                                        rentalRepository.createUserAccount(
-                                            adminActor = activeUser,
-                                            fullName = name,
-                                            email = email,
-                                            password = pass,
-                                            phone = phone,
-                                            role = role,
-                                            city = city,
-                                            state = state,
-                                            address = address,
-                                            isKycVerified = isKyc
-                                        ).onSuccess {
-                                            snackbarHostState.showSnackbar("Provisioned new ${role.label} account for $name ($email)")
-                                        }.onFailure {
-                                            snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to provision user account")
-                                        }
-                                    }
-                                },
-                                onDeleteAccount = handleDeleteAccount,
                                 onLogout = { authRepository.logout() }
                             )
 
-                            UserRole.SUPER_ADMIN -> SuperAdminCommandScreen(
+                            UserRole.SUPER_ADMIN -> SuperAdminConsoleScreen(
                                 superAdminUser = activeUser,
                                 allUsers = allUsers,
                                 allItems = allAdminItems,
                                 pendingKycUsers = pendingKycUsers,
-                                disputedBookings = bookings.filter { it.status == BookingStatus.DISPUTED },
                                 allBookings = bookings,
-                                adminLogs = adminLogs,
+                                allDisputes = adminDisputes,
+                                supportTickets = adminSupportTickets,
                                 adminUserRecords = adminUserRecords,
+                                adminLogs = adminLogs,
                                 dashboardStats = dashboardStats,
-                                onRefreshDashboard = refreshAdminDashboard,
                                 notifications = notifications,
                                 reviewsForItem = { itemId -> allReviews.filter { it.itemId == itemId } },
-                                onUpdateAdminPermissions = { targetAdmin, perms, level, area ->
-                                    scope.launch {
-                                        val roleKey = when (level.lowercase()) {
-                                            "vendor_manager" -> AdminSystemRole.VENDOR_MANAGER
-                                            "booking_manager" -> AdminSystemRole.BOOKING_MANAGER
-                                            "finance_manager" -> AdminSystemRole.FINANCE_MANAGER
-                                            "support_manager" -> AdminSystemRole.SUPPORT_MANAGER
-                                            "trust_safety_manager" -> AdminSystemRole.TRUST_SAFETY_MANAGER
-                                            "inventory_manager" -> AdminSystemRole.INVENTORY_MANAGER
-                                            "support_agent" -> AdminSystemRole.SUPPORT_AGENT
-                                            "verification_officer" -> AdminSystemRole.VERIFICATION_OFFICER
-                                            else -> AdminSystemRole.PLATFORM_ADMIN
-                                        }
-                                        rentalRepository.assignAdminRoleViaCloudFunction(targetAdmin.uid, roleKey, area, perms)
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("Updated authority to [$roleKey] for ${targetAdmin.fullName}")
-                                            }
-                                            .onFailure {
-                                                snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to update permissions")
-                                            }
+                                onRefreshDashboardWithRange = { startMs, endMs ->
+                                    rentalRepository.getAdminDashboardStats(startMs, endMs).onSuccess {
+                                        dashboardStats = it
                                     }
                                 },
-                                onPromoteAdmin = { targetUser, perms, level ->
+                                onLoadFinancialReport = { startMs, endMs ->
+                                    rentalRepository.getAdminFinancialReportBackend(startMs, endMs)
+                                },
+                                onLoadAuditLogs = { actionFilter, resultFilter ->
+                                    rentalRepository.getAdminAuditLogsBackend(120, actionFilter, resultFilter)
+                                },
+                                onRunSecurityHardeningMigration = { dryRun ->
+                                    rentalRepository.runSecurityHardeningMigrationBackend(dryRun)
+                                },
+                                onLoadPlatformConfig = { rentalRepository.getPlatformConfigBackend() },
+                                onSavePlatformConfig = { cfg, reason ->
+                                    rentalRepository.updatePlatformConfigBackend(cfg, reason)
+                                },
+                                onInviteAdmin = { email, fullName, role, perms, area ->
+                                    rentalRepository.inviteAdminBackend(email, fullName, role, perms, area)
+                                },
+                                onUpdateAdminPermissions = { targetUid, role, perms, area, reason, revokeSession ->
+                                    rentalRepository.updateAdminPermissionsBackend(targetUid, role, perms, area, reason, revokeSession)
+                                },
+                                onRevokeAdminSession = { targetUid, reason ->
+                                    rentalRepository.revokeAdminSessionBackend(targetUid, reason)
+                                },
+                                onSuspendAdmin = { targetAdmin, suspend, reason ->
                                     scope.launch {
-                                        rentalRepository.promoteUserToAdmin(activeUser, targetUser, perms, level)
+                                        rentalRepository.suspendAdminViaCloudFunction(targetAdmin.uid, suspend, reason)
                                             .onSuccess {
-                                                snackbarHostState.showSnackbar("Elevated ${targetUser.fullName} to Platform Admin!")
+                                                snackbarHostState.showSnackbar(
+                                                    if (suspend) "Suspended admin ${targetAdmin.email} & revoked sessions."
+                                                    else "Reactivated admin ${targetAdmin.email}."
+                                                )
                                             }
-                                            .onFailure {
-                                                snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to elevate user")
-                                            }
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Admin status update failed") }
                                     }
                                 },
-                                onCreateAdminWithKyc = { name, email, pass, phone, city, state, docType, docNum, docUrl, perms, level, area ->
+                                onDemoteAdmin = { targetAdmin, _ ->
                                     scope.launch {
-                                        val roleKey = when (level.lowercase()) {
-                                            "vendor_manager" -> AdminSystemRole.VENDOR_MANAGER
-                                            "booking_manager" -> AdminSystemRole.BOOKING_MANAGER
-                                            "finance_manager" -> AdminSystemRole.FINANCE_MANAGER
-                                            "support_manager" -> AdminSystemRole.SUPPORT_MANAGER
-                                            "trust_safety_manager" -> AdminSystemRole.TRUST_SAFETY_MANAGER
-                                            "inventory_manager" -> AdminSystemRole.INVENTORY_MANAGER
-                                            "support_agent" -> AdminSystemRole.SUPPORT_AGENT
-                                            "verification_officer" -> AdminSystemRole.VERIFICATION_OFFICER
-                                            else -> AdminSystemRole.PLATFORM_ADMIN
-                                        }
-                                        val dept = when (roleKey) {
-                                            AdminSystemRole.VENDOR_MANAGER -> "Vendor Management"
-                                            AdminSystemRole.FINANCE_MANAGER -> "Finance & Accounts"
-                                            AdminSystemRole.BOOKING_MANAGER -> "Logistics & Bookings"
-                                            AdminSystemRole.SUPPORT_MANAGER, AdminSystemRole.SUPPORT_AGENT -> "Customer Experience"
-                                            AdminSystemRole.TRUST_SAFETY_MANAGER -> "Trust & Safety"
-                                            AdminSystemRole.INVENTORY_MANAGER -> "Catalog Operations"
-                                            AdminSystemRole.VERIFICATION_OFFICER -> "Identity & Compliance"
-                                            else -> "Operations"
-                                        }
-                                        rentalRepository.createAdminViaCloudFunction(
+                                        rentalRepository.demoteAdminToUser(
+                                            adminActor = activeUser,
+                                            targetAdmin = UserProfile(uid = targetAdmin.uid, fullName = targetAdmin.fullName, email = targetAdmin.email)
+                                        ).onSuccess {
+                                            snackbarHostState.showSnackbar("Demoted ${targetAdmin.email} to regular user.")
+                                        }.onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Demotion failed") }
+                                    }
+                                },
+                                onDeleteAdmin = { targetAdmin, reason ->
+                                    scope.launch {
+                                        rentalRepository.deleteUserAccount(
                                             superAdminActor = activeUser,
-                                            email = email,
-                                            password = pass,
-                                            fullName = name,
-                                            role = roleKey,
-                                            department = dept,
-                                            phone = phone,
-                                            city = city,
-                                            state = state,
-                                            assignedArea = area,
-                                            documentType = docType,
-                                            documentNumber = docNum,
-                                            documentImageUrl = docUrl,
-                                            permissions = perms
-                                        )
-                                            .onSuccess { admin ->
-                                                snackbarHostState.showSnackbar("Provisioned Administrator ${admin.fullName} (${admin.role})!")
-                                                refreshAdminDashboard()
-                                            }
-                                            .onFailure {
-                                                snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to provision administrator")
-                                            }
+                                            targetUser = UserProfile(uid = targetAdmin.uid, fullName = targetAdmin.fullName, email = targetAdmin.email),
+                                            reason = reason
+                                        ).onSuccess {
+                                            snackbarHostState.showSnackbar("Deleted admin account ${targetAdmin.email}.")
+                                        }.onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Delete admin failed") }
                                     }
                                 },
-                                onDemoteAdmin = { targetAdmin ->
+                                onApproveKyc = { verifiedUser ->
                                     scope.launch {
-                                        rentalRepository.suspendAdminViaCloudFunction(targetAdmin.uid, suspend = true, "Revoked by Super Admin")
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("Revoked admin credentials for ${targetAdmin.fullName}")
-                                            }
-                                            .onFailure {
-                                                snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to revoke admin")
-                                            }
+                                        rentalRepository.approveUserKyc(verifiedUser, actor = activeUser)
+                                            .onSuccess { snackbarHostState.showSnackbar("KYC approved for ${verifiedUser.fullName}.") }
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "KYC approval failed") }
                                     }
                                 },
-                                onBanAdmin = { targetAdmin, reason ->
+                                onRejectKyc = { rejectedUser, reason ->
                                     scope.launch {
-                                        rentalRepository.suspendAdminViaCloudFunction(targetAdmin.uid, suspend = true, reason)
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("Suspended administrator ${targetAdmin.fullName} via Cloud Function")
-                                            }
-                                            .onFailure {
-                                                snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to suspend admin")
-                                            }
+                                        rentalRepository.rejectUserKyc(rejectedUser, reason, actor = activeUser)
+                                            .onSuccess { snackbarHostState.showSnackbar("KYC rejected for ${rejectedUser.fullName}.") }
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "KYC rejection failed") }
                                     }
                                 },
-                                onUnbanAdmin = { targetAdmin ->
+                                onRequestReKyc = { targetUser, reason ->
                                     scope.launch {
-                                        rentalRepository.suspendAdminViaCloudFunction(targetAdmin.uid, suspend = false, "Reactivated by Super Admin")
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("Restored admin access for ${targetAdmin.fullName} via Cloud Function")
-                                            }
-                                            .onFailure {
-                                                snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to restore admin")
-                                            }
+                                        rentalRepository.requestUserReKyc(targetUser, reason, actor = activeUser)
+                                            .onSuccess { snackbarHostState.showSnackbar("Triggered Re-KYC for ${targetUser.fullName}.") }
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Re-KYC failed") }
                                     }
                                 },
-                                onApproveKyc = { user ->
+                                onSuspendUser = { targetUser, reason ->
                                     scope.launch {
-                                        rentalRepository.approveUserKyc(user, actor = activeUser)
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("KYC approved for ${user.fullName}!")
-                                            }
+                                        rentalRepository.suspendPlatformAccount(targetUser.uid, reason)
+                                            .onSuccess { snackbarHostState.showSnackbar("Suspended ${targetUser.fullName}.") }
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Suspend failed") }
                                     }
                                 },
-                                onRejectKyc = { user, reason ->
+                                onBanUser = { targetUser, reason ->
                                     scope.launch {
-                                        rentalRepository.rejectUserKyc(user, reason, actor = activeUser)
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("KYC declined for ${user.fullName}.")
-                                            }
+                                        rentalRepository.banPlatformAccount(targetUser.uid, reason)
+                                            .onSuccess { snackbarHostState.showSnackbar("Banned ${targetUser.fullName}.") }
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Ban failed") }
                                     }
                                 },
-                                onReKycUser = { user, reason ->
+                                onReactivateUser = { targetUser, reason ->
                                     scope.launch {
-                                        rentalRepository.requestUserReKyc(user, reason, actor = activeUser)
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("Re-KYC requested for ${user.fullName}")
-                                            }
+                                        rentalRepository.reactivatePlatformAccount(targetUser.uid, reason)
+                                            .onSuccess { snackbarHostState.showSnackbar("Reinstated ${targetUser.fullName}.") }
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Reactivation failed") }
                                     }
                                 },
                                 onApproveItem = { item ->
                                     scope.launch {
                                         rentalRepository.approveRentalItem(item.id, actor = activeUser)
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("Approved \"${item.title}\" for public search!")
-                                            }
+                                            .onSuccess { snackbarHostState.showSnackbar("Approved \"${item.title}\".") }
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Approval failed") }
                                     }
                                 },
                                 onRejectItem = { item ->
                                     scope.launch {
                                         rentalRepository.rejectRentalItem(item.id, actor = activeUser)
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("Revoked listing for \"${item.title}\"")
-                                            }
+                                            .onSuccess { snackbarHostState.showSnackbar("Rejected/suspended \"${item.title}\".") }
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Moderation failed") }
                                     }
                                 },
                                 onDeleteItem = { item ->
                                     scope.launch {
                                         rentalRepository.deleteRentalItem(item.id, actor = activeUser)
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("Permanently deleted \"${item.title}\"")
-                                            }
-                                    }
-                                },
-                                onBanUser = { user, reason ->
-                                    scope.launch {
-                                        rentalRepository.banUser(user, reason, actor = activeUser)
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("Suspended user ${user.fullName}")
-                                            }
-                                    }
-                                },
-                                onUnbanUser = { user ->
-                                    scope.launch {
-                                        rentalRepository.unbanUser(user, actor = activeUser)
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("Restored access for ${user.fullName}")
-                                            }
-                                    }
-                                },
-                                onResolveDispute = { booking, refundToTaker ->
-                                    scope.launch {
-                                        rentalRepository.resolveDispute(booking.id, refundToTaker, actor = activeUser)
-                                            .onSuccess {
-                                                val action = if (refundToTaker) "Refunded deposit to Taker" else "Released deposit to Owner"
-                                                snackbarHostState.showSnackbar(action)
-                                            }
-                                    }
-                                },
-                                onEditUserProfile = { targetUid, name, phone, role, city, state, area, kyc, level, perms ->
-                                    scope.launch {
-                                        rentalRepository.editUserProfileSuperAdmin(
-                                            superAdminActor = activeUser,
-                                            targetUid = targetUid,
-                                            fullName = name,
-                                            phoneOrEmail = phone,
-                                            role = role,
-                                            city = city,
-                                            state = state,
-                                            assignedArea = area,
-                                            kycStatus = kyc,
-                                            adminLevel = level,
-                                            adminPermissions = perms
-                                        ).onSuccess {
-                                            snackbarHostState.showSnackbar("Updated profile for $name")
-                                        }.onFailure {
-                                            snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to update profile")
-                                        }
-                                    }
-                                },
-                                onDeleteUserAccount = { targetUser, onResult ->
-                                    scope.launch {
-                                        val result = rentalRepository.deleteUserAccount(
-                                            superAdminActor = activeUser,
-                                            targetUser = targetUser
-                                        )
-                                        result.onSuccess {
-                                            snackbarHostState.showSnackbar("Permanently deleted account ${targetUser.fullName}")
-                                        }.onFailure {
-                                            snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to delete account")
-                                        }
-                                        onResult(result)
-                                    }
-                                },
-                                onSuspendPlatformAccount = { targetUid, reason, onResult ->
-                                    scope.launch {
-                                        val result = rentalRepository.suspendPlatformAccount(targetUid, reason)
-                                        result.onSuccess {
-                                            snackbarHostState.showSnackbar("Suspended account ($targetUid)")
-                                        }.onFailure {
-                                            snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to suspend account")
-                                        }
-                                        onResult(result)
-                                    }
-                                },
-                                onBanPlatformAccount = { targetUid, reason, onResult ->
-                                    scope.launch {
-                                        val result = rentalRepository.banPlatformAccount(targetUid, reason)
-                                        result.onSuccess {
-                                            snackbarHostState.showSnackbar("Banned account ($targetUid)")
-                                        }.onFailure {
-                                            snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to ban account")
-                                        }
-                                        onResult(result)
-                                    }
-                                },
-                                onReactivatePlatformAccount = { targetUid, reason, onResult ->
-                                    scope.launch {
-                                        val result = rentalRepository.reactivatePlatformAccount(targetUid, reason)
-                                        result.onSuccess {
-                                            snackbarHostState.showSnackbar("Reactivated account ($targetUid)")
-                                        }.onFailure {
-                                            snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to reactivate account")
-                                        }
-                                        onResult(result)
-                                    }
-                                },
-                                onViewAccountDetails = { targetUid, onResult ->
-                                    scope.launch {
-                                        val result = rentalRepository.getPlatformAccountDetails(targetUid)
-                                        onResult(result)
-                                    }
-                                },
-                                onForceVerifyKyc = { targetUser ->
-                                    scope.launch {
-                                        rentalRepository.forceVerifyUserKyc(
-                                            superAdminActor = activeUser,
-                                            targetUser = targetUser
-                                        ).onSuccess {
-                                            snackbarHostState.showSnackbar("KYC force-verified for ${targetUser.fullName}")
-                                        }.onFailure {
-                                            snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to verify KYC")
-                                        }
-                                    }
-                                },
-                                onEditRentalItem = { itemId, title, cat, desc, rate, deposit, scopeType, city ->
-                                    scope.launch {
-                                        rentalRepository.editRentalItemSuperAdmin(
-                                            superAdminActor = activeUser,
-                                            itemId = itemId,
-                                            title = title,
-                                            category = cat,
-                                            description = desc,
-                                            dailyRate = rate,
-                                            securityDeposit = deposit,
-                                            maxSupportedScope = scopeType,
-                                            city = city
-                                        ).onSuccess {
-                                            snackbarHostState.showSnackbar("Updated catalog asset \"$title\"")
-                                        }.onFailure {
-                                            snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to update asset")
-                                        }
+                                            .onSuccess { snackbarHostState.showSnackbar("Deleted \"${item.title}\".") }
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Delete failed") }
                                     }
                                 },
                                 onOverrideBookingStatus = { booking, newStatus, notes ->
@@ -1171,53 +1461,30 @@ class MainActivity : ComponentActivity() {
                                             newStatus = newStatus,
                                             notes = notes
                                         ).onSuccess {
-                                            snackbarHostState.showSnackbar("Booking updated to ${newStatus.displayTitle}")
+                                            snackbarHostState.showSnackbar("Booking updated to ${newStatus.displayTitle}.")
                                         }.onFailure {
-                                            snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to override booking")
+                                            snackbarHostState.showSnackbar(it.localizedMessage ?: "Override failed")
                                         }
                                     }
                                 },
-                                onDeleteBooking = { bookingId, title ->
-                                    scope.launch {
-                                        rentalRepository.deleteBookingSuperAdmin(
-                                            superAdminActor = activeUser,
-                                            bookingId = bookingId,
-                                            itemTitle = title
-                                        ).onSuccess {
-                                            snackbarHostState.showSnackbar("Deleted booking record for \"$title\"")
-                                        }.onFailure {
-                                            snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to delete booking")
-                                        }
-                                    }
-                                },
-                                onDispatchBroadcast = { title, message ->
-                                    scope.launch {
-                                        val recipientEmails = allUsers.map { it.phoneOrEmail }.filter { it.isNotBlank() }
-                                        rentalRepository.dispatchPlatformBroadcast(
-                                            superAdminActor = activeUser,
-                                            title = title,
-                                            message = message,
-                                            recipientEmails = recipientEmails
-                                        ).onSuccess {
-                                            snackbarHostState.showSnackbar("Platform broadcast sent to ${recipientEmails.distinct().size} users!")
-                                        }.onFailure {
-                                            snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to dispatch broadcast")
-                                        }
-                                    }
-                                },
-                                onUploadImage = { uri: Uri, folder: String -> rentalRepository.uploadImage(uri, folder) },
-                                onSubmitTicket = { cat, sub, msg ->
-                                    scope.launch {
-                                        rentalRepository.submitSupportTicket(activeUser, cat, sub, msg)
-                                            .onSuccess {
-                                                snackbarHostState.showSnackbar("Support ticket submitted.")
+                                onResolveDisputeRecord = { dId, dec, deduct, sum, settleAfter ->
+                                    runCatching {
+                                        val res = rentalRepository.resolveDisputeBackend(dId, dec, deduct, sum).getOrThrow()
+                                        if (settleAfter) {
+                                            val bId = (res["bookingId"] as? String).orEmpty()
+                                            if (bId.isNotBlank()) {
+                                                rentalRepository.settleSecurityDepositBackend(bId).getOrThrow()
                                             }
+                                        }
+                                        snackbarHostState.showSnackbar("Dispute resolved & logged.")
+                                        Unit
                                     }
+                                },
+                                onUpdateSupportTicket = { tId, st, notes, assignee, internalNote ->
+                                    rentalRepository.updateSupportTicketBackend(tId, st, notes, assignee, internalNote)
                                 },
                                 onDeleteNotification = { notificationId ->
-                                    scope.launch {
-                                        rentalRepository.deleteNotification(notificationId)
-                                    }
+                                    scope.launch { rentalRepository.deleteNotification(notificationId) }
                                 },
                                 onClearAllNotifications = {
                                     scope.launch {
@@ -1226,32 +1493,10 @@ class MainActivity : ComponentActivity() {
                                         snackbarHostState.showSnackbar("All notifications cleared")
                                     }
                                 },
+                                onUploadImage = { uri: Uri, folder: String -> rentalRepository.uploadImage(uri, folder) },
+                                onUpdateProfile = handleUpdateProfile,
                                 currentThemeMode = currentThemeMode,
                                 onThemeModeChange = { currentThemeMode = it },
-                                currentLanguage = currentLanguage,
-                                onLanguageChange = { currentLanguage = it },
-                                onUpdateProfile = handleUpdateProfile,
-                                onCreateUserAccount = { name, email, pass, phone, role, city, state, address, isKyc ->
-                                    scope.launch {
-                                        rentalRepository.createUserAccount(
-                                            adminActor = activeUser,
-                                            fullName = name,
-                                            email = email,
-                                            password = pass,
-                                            phone = phone,
-                                            role = role,
-                                            city = city,
-                                            state = state,
-                                            address = address,
-                                            isKycVerified = isKyc
-                                        ).onSuccess {
-                                            snackbarHostState.showSnackbar("Provisioned new ${role.label} account for $name ($email)")
-                                        }.onFailure {
-                                            snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to provision user account")
-                                        }
-                                    }
-                                },
-                                onDeleteAccount = handleDeleteAccount,
                                 onLogout = { authRepository.logout() }
                             )
                         }
@@ -1261,5 +1506,13 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onPaymentSuccess(razorpayPaymentId: String?, paymentData: PaymentData?) {
+        RazorpayCheckoutManager.dispatchPaymentSuccess(razorpayPaymentId, paymentData)
+    }
+
+    override fun onPaymentError(code: Int, response: String?, paymentData: PaymentData?) {
+        RazorpayCheckoutManager.dispatchPaymentError(code, response, paymentData)
     }
 }

@@ -1,0 +1,392 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // AUTHENTICATION & AUTHORIZATION HELPERS
+    // =========================================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() &&
+        (!exists(/databases/$(database)/documents/adminUsers/$(request.auth.uid)) ||
+          get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data.status == 'ACTIVE') && (
+        request.auth.token.get('admin', false) == true ||
+        request.auth.token.get('superAdmin', false) == true ||
+        (
+          exists(/databases/$(database)/documents/adminUsers/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data.status == 'ACTIVE'
+        )
+      );
+    }
+
+    function isSuperAdmin() {
+      return isAuthenticated() &&
+        (!exists(/databases/$(database)/documents/adminUsers/$(request.auth.uid)) ||
+          get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data.status == 'ACTIVE') && (
+        request.auth.token.get('superAdmin', false) == true ||
+        (
+          exists(/databases/$(database)/documents/adminUsers/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data.status == 'ACTIVE' &&
+          get(/databases/$(database)/documents/adminUsers/$(request.auth.uid)).data.role == 'super_admin'
+        )
+      );
+    }
+
+    function isItemPubliclyVisible(data) {
+      return data.approvedByAdmin == true &&
+        data.get('moderationStatus', 'APPROVED') == 'APPROVED' &&
+        data.get('isAvailable', data.get('available', true)) == true &&
+        data.get('inventoryStatus', 'ACTIVE') == 'ACTIVE';
+    }
+
+    function isBookingParticipant(data) {
+      return isAuthenticated() && (
+        data.takerId == request.auth.uid ||
+        data.ownerId == request.auth.uid
+      );
+    }
+
+    function isPartyRecordParticipant(data) {
+      return isAuthenticated() && (
+        data.get('customerId', '') == request.auth.uid ||
+        data.get('takerId', '') == request.auth.uid ||
+        data.get('vendorId', '') == request.auth.uid ||
+        data.get('ownerId', '') == request.auth.uid
+      );
+    }
+
+    // =========================================================================
+    // 1. ADMIN DIRECTORY, ROLES, SETTINGS & IMMUTABLE AUDIT LOGS (BACKEND-WRITTEN)
+    // =========================================================================
+
+    match /adminUsers/{adminId} {
+      allow read: if isAdmin() || isOwner(adminId);
+      allow write: if false; // Managed strictly via Cloud Functions (createAdmin, inviteAdmin, updateAdminPermissions, suspendAdmin, deleteAdminAccount)
+    }
+
+    match /adminInvitations/{inviteId} {
+      allow read: if isSuperAdmin();
+      allow write: if false; // Strictly Super Admin Cloud Functions only
+    }
+
+    match /roles/{roleId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /departments/{deptId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /platformSettings/{settingId} {
+      allow read: if isAdmin();
+      allow write: if false; // Managed strictly via bootstrap & Admin Cloud Functions
+    }
+
+    match /adminConfigurations/{configKey} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /adminAuditLogs/{logId} {
+      allow read: if isAdmin();
+      allow write: if false; // Immutable backend audit trail
+    }
+
+    match /auditLogs/{logId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /admin_audit_logs/{logId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /admin_activity_logs/{logId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /system_config/{configId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // =========================================================================
+    // 2. USERS COLLECTION (PRIVATE PROFILE & KYC PROTECTION)
+    // =========================================================================
+
+    match /users/{userId} {
+      // Only the profile owner or an active admin may read private profile & KYC fields.
+      allow read: if isOwner(userId) || isAdmin();
+
+      // New user profile creation must be self-owned, non-admin, unverified, and active.
+      allow create: if isOwner(userId)
+        && request.resource.data.get('role', 'TAKER') in ['TAKER', 'RENTER']
+        && request.resource.data.get('activeRole', request.resource.data.get('role', 'TAKER')) in ['TAKER', 'RENTER']
+        && request.resource.data.get('accountType', 'customer') in ['customer', 'vendor']
+        && request.resource.data.get('kycVerified', false) == false
+        && request.resource.data.get('kycStatus', 'NOT_SUBMITTED') in ['NOT_SUBMITTED', 'PENDING']
+        && request.resource.data.get('isBanned', false) == false
+        && request.resource.data.get('status', 'ACTIVE') == 'ACTIVE'
+        && !('adminPermissions' in request.resource.data && request.resource.data.adminPermissions.size() > 0)
+        && (!('adminLevel' in request.resource.data) || request.resource.data.adminLevel == 'LEVEL_1');
+
+      // Self-updates may only modify safe personal profile fields; suspended/banned users and privileged fields are blocked.
+      allow update: if isOwner(userId)
+        && resource.data.get('status', 'ACTIVE') == 'ACTIVE'
+        && resource.data.get('isBanned', false) == false
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'fullName', 'city', 'district', 'state', 'pinCode', 'address',
+          'bio', 'photoUrl', 'latitude', 'longitude', 'preferredLanguage',
+          'fcmTokens', 'updatedAt'
+        ])
+        && request.resource.data.get('role', resource.data.get('role', 'TAKER')) == resource.data.get('role', 'TAKER')
+        && request.resource.data.get('kycVerified', false) == resource.data.get('kycVerified', false)
+        && request.resource.data.get('kycStatus', 'NOT_SUBMITTED') == resource.data.get('kycStatus', 'NOT_SUBMITTED')
+        && request.resource.data.get('isBanned', false) == resource.data.get('isBanned', false)
+        && request.resource.data.get('status', 'ACTIVE') == resource.data.get('status', 'ACTIVE');
+
+      // Account deletions must go through backend Cloud Functions.
+      allow delete: if false;
+    }
+
+    // =========================================================================
+    // 3. ITEMS COLLECTION (PUBLIC APPROVED CATALOG; BACKEND-CONTROLLED WRITES)
+    // =========================================================================
+
+    match /items/{itemId} {
+      // Single-document reads enforce all moderation & availability guards.
+      allow get: if isItemPubliclyVisible(resource.data)
+        || (isAuthenticated() && (resource.data.ownerId == request.auth.uid || isAdmin()));
+
+      // Collection queries statically match whereEqualTo("approvedByAdmin", true) for public catalog
+      // or whereEqualTo("ownerId", request.auth.uid) for owners. All backend moderation actions
+      // (createRentalItem, rejectListing, suspendListing) set approvedByAdmin = false.
+      allow list: if resource.data.approvedByAdmin == true
+        || (isAuthenticated() && (resource.data.ownerId == request.auth.uid || isAdmin()));
+
+      // Listings, moderation approval, and stock fields are managed strictly via Cloud Functions.
+      allow create, update, delete: if false;
+    }
+
+    // =========================================================================
+    // 4. CART ITEMS & CHECKOUTS
+    // =========================================================================
+
+    match /cartItems/{cartItemId} {
+      allow read: if isAuthenticated() && resource.data.uid == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.itemId is string
+        && request.resource.data.quantity is int
+        && request.resource.data.quantity >= 1
+        && request.resource.data.quantity <= 50;
+      allow update: if isAuthenticated()
+        && resource.data.uid == request.auth.uid
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.itemId == resource.data.itemId
+        && request.resource.data.quantity is int
+        && request.resource.data.quantity >= 1
+        && request.resource.data.quantity <= 50;
+      allow delete: if isAuthenticated() && resource.data.uid == request.auth.uid;
+    }
+
+    match /checkouts/{checkoutId} {
+      allow read: if isAuthenticated() && (resource.data.takerId == request.auth.uid || isAdmin());
+      allow write: if false;
+    }
+
+    // =========================================================================
+    // 5. BOOKINGS & INVENTORY RESERVATIONS (ZERO CLIENT WRITES)
+    // =========================================================================
+
+    match /bookings/{bookingId} {
+      allow read: if isBookingParticipant(resource.data) || isAdmin();
+      allow write: if false; // Created & transitioned strictly via Cloud Functions
+    }
+
+    match /bookingEvents/{eventId} {
+      allow read: if isBookingParticipant(resource.data) || isAdmin();
+      allow write: if false; // Immutable backend timeline events
+    }
+
+    match /inventoryReservations/{reservationId} {
+      allow read: if isBookingParticipant(resource.data) || isAdmin();
+      allow write: if false;
+    }
+
+    // =========================================================================
+    // 6. HANDOVER & RETURN CHALLENGES (PRIVATE OTP HASHES — ZERO CLIENT ACCESS)
+    // =========================================================================
+
+    match /handoverChallenges/{bookingId} {
+      allow read, write: if false; // OTPs and salts are strictly server-only
+    }
+
+    match /returnChallenges/{returnRequestId} {
+      allow read, write: if false; // OTPs and salts are strictly server-only
+    }
+
+    // =========================================================================
+    // 7. HANDOVER RECORDS, RETURNS, INSPECTIONS, CLAIMS & DISPUTES
+    // =========================================================================
+
+    match /handoverRecords/{handoverId} {
+      allow read: if isPartyRecordParticipant(resource.data) || isAdmin();
+      allow write: if false;
+    }
+
+    match /returnRequests/{requestId} {
+      allow read: if isPartyRecordParticipant(resource.data) || isAdmin();
+      allow write: if false;
+    }
+
+    match /returnInspections/{inspectionId} {
+      allow read: if isPartyRecordParticipant(resource.data) || isAdmin();
+      allow write: if false;
+    }
+
+    match /damageClaims/{claimId} {
+      allow read: if isPartyRecordParticipant(resource.data) || isAdmin();
+      allow write: if false;
+    }
+
+    match /disputes/{disputeId} {
+      allow read: if isPartyRecordParticipant(resource.data) || isAdmin();
+      allow write: if false;
+    }
+
+    // =========================================================================
+    // 8. PAYMENTS, WEBHOOK EVENTS, REFUNDS, DEPOSITS, LEDGER & SETTLEMENTS
+    // =========================================================================
+
+    match /payments/{paymentId} {
+      allow read: if isAuthenticated() && (
+        resource.data.takerId == request.auth.uid ||
+        resource.data.get('ownerId', '') == request.auth.uid ||
+        isAdmin()
+      );
+      allow write: if false;
+    }
+
+    match /paymentEvents/{eventId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    match /refunds/{refundId} {
+      allow read: if isAuthenticated() && (
+        resource.data.takerId == request.auth.uid ||
+        resource.data.get('ownerId', '') == request.auth.uid ||
+        isAdmin()
+      );
+      allow write: if false;
+    }
+
+    match /securityDeposits/{depositId} {
+      allow read: if isPartyRecordParticipant(resource.data) || isAdmin();
+      allow write: if false;
+    }
+
+    match /ledgerEntries/{entryId} {
+      allow read: if isAuthenticated() && (
+        resource.data.get('actorUid', '') == request.auth.uid ||
+        resource.data.get('sourceUid', '') == request.auth.uid ||
+        resource.data.get('destinationUid', '') == request.auth.uid ||
+        isAdmin()
+      );
+      allow write: if false;
+    }
+
+    match /ownerSettlements/{settlementId} {
+      allow read: if isAuthenticated() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow write: if false;
+    }
+
+    match /codCollections/{collectionId} {
+      allow read: if isPartyRecordParticipant(resource.data) || isAdmin();
+      allow write: if false;
+    }
+
+    // =========================================================================
+    // 9. NOTIFICATIONS, REVIEWS & SUPPORT TICKETS
+    // =========================================================================
+
+    match /notifications/{notificationId} {
+      allow read: if isAuthenticated() && (
+        resource.data.get('recipientUid', '') == request.auth.uid ||
+        (request.auth.token.email != null && resource.data.get('recipientEmail', '') == request.auth.token.email) ||
+        isAdmin()
+      );
+      allow create, delete: if false;
+      allow update: if isAuthenticated() && (
+        resource.data.get('recipientUid', '') == request.auth.uid ||
+        (request.auth.token.email != null && resource.data.get('recipientEmail', '') == request.auth.token.email)
+      )
+      && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead'])
+      && request.resource.data.isRead is bool;
+    }
+
+    match /reviews/{reviewId} {
+      allow read: if true;
+      allow write: if false; // Created strictly via backend after completed booking verification
+    }
+
+    match /support_tickets/{ticketId} {
+      allow read: if isAuthenticated() && (resource.data.authorId == request.auth.uid || isAdmin());
+      allow create: if isAuthenticated()
+        && request.resource.data.authorId == request.auth.uid
+        && request.resource.data.get('status', 'OPEN') == 'OPEN'
+        && request.resource.data.subject is string
+        && request.resource.data.subject.size() > 0
+        && request.resource.data.message is string
+        && request.resource.data.message.size() > 0
+        && !('assignedAdminUid' in request.resource.data)
+        && !('resolutionNotes' in request.resource.data);
+      allow update, delete: if false;
+    }
+
+    match /supportTicketInternalNotes/{noteId} {
+      allow read: if isAdmin();
+      allow write: if false; // Admin-only internal ticket notes; strictly written via Cloud Functions
+    }
+
+    match /kycSubmissions/{submissionId} {
+      allow read: if isAuthenticated() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow write: if false; // Managed strictly via submitKyc & reviewKyc Cloud Functions
+    }
+
+    match /accountDeletionRequests/{requestId} {
+      allow read: if isAuthenticated() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow write: if false; // Managed strictly via requestAccountDeletion & processAccountDeletion Cloud Functions
+    }
+
+    match /inventoryAuditLogs/{logId} {
+      allow read: if isAuthenticated() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow write: if false; // Immutable backend stock adjustment log
+    }
+
+    match /fcmTokens/{tokenId} {
+      allow read: if isAuthenticated() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow write: if false; // Strictly managed via registerFcmToken & unregisterFcmToken callables
+    }
+
+    // =========================================================================
+    // 10. DEFAULT DENY
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

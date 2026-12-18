@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -32,6 +33,14 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.credentials.CredentialManager
+import androidx.credentials.CustomCredential
+import androidx.credentials.GetCredentialRequest
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.NoCredentialException
+import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import com.rentsphere.app.R
 import com.rentsphere.app.data.model.UserRole
 import com.rentsphere.app.data.repository.AuthRepository
 import com.rentsphere.app.ui.common.AppLanguage
@@ -63,11 +72,14 @@ fun AuthScreen(
     onVerifyEmailOtp: suspend (email: String, otp: String) -> Result<Boolean> = { _, _ -> Result.failure(Exception("Not implemented")) },
     onSendPhoneOtp: suspend (phone: String) -> Result<String> = { Result.failure(Exception("Not implemented")) },
     onPhoneLogin: (phone: String, enteredOtp: String, name: String, role: UserRole, city: String, state: String) -> Unit = { _, _, _, _, _, _ -> },
-    onGoogleLogin: (email: String, displayName: String, role: UserRole, city: String, state: String) -> Unit = { _, _, _, _, _ -> },
+    onGoogleIdTokenLogin: (idToken: String, displayName: String, role: UserRole, city: String, state: String) -> Unit = { _, _, _, _, _ -> },
+    onBrowseAsGuest: (() -> Unit)? = null,
+    guestPromptMessage: String? = null,
     onSuperAdminRegister: (name: String, email: String, password: String, securityPin: String) -> Unit = { _, _, _, _ -> },
     onSuperAdminLogin: (email: String, password: String, securityPin: String) -> Unit = { _, _, _ -> },
     onForgotPassword: (email: String) -> Unit = {}
 ) {
+    val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
 
@@ -86,8 +98,8 @@ fun AuthScreen(
     var regConfirmPassword by remember { mutableStateOf("") }
     var isRegPasswordVisible by remember { mutableStateOf(false) }
     var isRegConfirmVisible by remember { mutableStateOf(false) }
-    var regCity by remember { mutableStateOf("Bengaluru") }
-    var regState by remember { mutableStateOf("Karnataka") }
+    var regCity by remember { mutableStateOf("") }
+    var regState by remember { mutableStateOf("") }
     var regRole by remember { mutableStateOf(UserRole.TAKER) }
     var regAcceptedTerms by remember { mutableStateOf(false) }
     var regPhoneOnlyMode by remember { mutableStateOf(false) }
@@ -108,11 +120,9 @@ fun AuthScreen(
     var isSendingEmailOtp by remember { mutableStateOf(false) }
     var emailResendCountdown by remember { mutableIntStateOf(0) }
 
-    // Google Sign-In Dialog State
-    var showGoogleAuthDialog by remember { mutableStateOf(false) }
-    var googleEmailInput by remember { mutableStateOf("") }
-    var googleNameInput by remember { mutableStateOf("") }
-    var googleRole by remember { mutableStateOf(UserRole.TAKER) }
+    // Google Credential Manager State
+    var isGoogleSignInRunning by remember { mutableStateOf(false) }
+    var socialAuthError by remember { mutableStateOf<String?>(null) }
 
     // Dialog States
     var showForgotPasswordDialog by remember { mutableStateOf(false) }
@@ -153,10 +163,21 @@ fun AuthScreen(
         }
     }
 
-    Scaffold { padding ->
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background
+    ) { padding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .background(
+                    androidx.compose.ui.graphics.Brush.verticalGradient(
+                        colors = listOf(
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                            MaterialTheme.colorScheme.background,
+                            MaterialTheme.colorScheme.background
+                        )
+                    )
+                )
                 .padding(padding)
                 .imePadding(),
             contentAlignment = Alignment.Center
@@ -164,6 +185,7 @@ fun AuthScreen(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
+                    .widthIn(max = 460.dp)
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -202,14 +224,15 @@ fun AuthScreen(
                     showTagline = true
                 )
 
-                Spacer(Modifier.height(20.dp))
+                Spacer(Modifier.height(18.dp))
 
-                // Elevated Authentication Container
+                // Elevated Premium White Authentication Card with Hairline Border
                 Card(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(24.dp),
+                    shape = RoundedCornerShape(22.dp),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 3.dp)
+                    elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
                 ) {
                     Column(
                         modifier = Modifier
@@ -240,7 +263,52 @@ fun AuthScreen(
                             }
                         }
 
-                        Spacer(Modifier.height(18.dp))
+                        Spacer(Modifier.height(14.dp))
+
+                        if (!guestPromptMessage.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 12.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Info,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        guestPromptMessage,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+                                }
+                            }
+                        }
+
+                        if (!socialAuthError.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 12.dp)
+                            ) {
+                                Text(
+                                    socialAuthError ?: "",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.padding(12.dp)
+                                )
+                            }
+                        }
 
                         // ==========================================
                         // 1. LOGIN SCREEN CONTENT
@@ -257,7 +325,7 @@ fun AuthScreen(
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    "Sign in to access your rentals, catalog and escrow wallet.".tr(currentLanguage),
+                                    "Sign in to access your rentals, listings and security deposits.".tr(currentLanguage),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -409,18 +477,63 @@ fun AuthScreen(
                                 ) {
                                     OutlinedButton(
                                         onClick = {
-                                            googleEmailInput = if (loginIdentifier.contains("@")) loginIdentifier else ""
-                                            showGoogleAuthDialog = true
+                                            coroutineScope.launch {
+                                                isGoogleSignInRunning = true
+                                                socialAuthError = null
+                                                try {
+                                                    val credentialManager = CredentialManager.create(context)
+                                                    val googleIdOption = GetGoogleIdOption.Builder()
+                                                        .setFilterByAuthorizedAccounts(false)
+                                                        .setServerClientId(context.getString(R.string.default_web_client_id))
+                                                        .setAutoSelectEnabled(false)
+                                                        .build()
+                                                    val request = GetCredentialRequest.Builder()
+                                                        .addCredentialOption(googleIdOption)
+                                                        .build()
+                                                    val response = credentialManager.getCredential(
+                                                        context = context,
+                                                        request = request
+                                                    )
+                                                    val cred = response.credential
+                                                    if (cred is CustomCredential &&
+                                                        cred.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+                                                    ) {
+                                                        val googleCred = GoogleIdTokenCredential.createFrom(cred.data)
+                                                        onGoogleIdTokenLogin(
+                                                            googleCred.idToken,
+                                                            googleCred.displayName ?: "",
+                                                            UserRole.TAKER,
+                                                            "",
+                                                            ""
+                                                        )
+                                                    } else {
+                                                        socialAuthError = "Unsupported credential type returned by Google."
+                                                    }
+                                                } catch (_: GetCredentialCancellationException) {
+                                                    socialAuthError = "Google sign-in was cancelled."
+                                                } catch (_: NoCredentialException) {
+                                                    socialAuthError = "No Google account available on this device. Add a Google account or use Email / Phone OTP."
+                                                } catch (e: Exception) {
+                                                    socialAuthError = e.localizedMessage ?: "Google sign-in failed."
+                                                } finally {
+                                                    isGoogleSignInRunning = false
+                                                }
+                                            }
                                         },
+                                        enabled = !isLoading && !isGoogleSignInRunning,
                                         shape = RoundedCornerShape(12.dp),
                                         modifier = Modifier.weight(1f)
                                     ) {
-                                        Icon(
-                                            Icons.Rounded.AccountCircle,
-                                            contentDescription = "Google",
-                                            tint = Color(0xFF4285F4),
-                                            modifier = Modifier.size(20.dp)
-                                        )
+                                        if (isGoogleSignInRunning) {
+                                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                        } else {
+                                            Icon(
+                                                Icons.Rounded.AccountCircle,
+                                                contentDescription = "Google",
+                                                tint = Color(0xFF4285F4),
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
                                         Spacer(Modifier.width(6.dp))
                                         Text("Google", fontWeight = FontWeight.SemiBold)
                                     }
@@ -566,7 +679,7 @@ fun AuthScreen(
 
                                     Button(
                                         onClick = {
-                                            onPhoneLogin(phoneInput, phoneOtpInput, phoneNameInput, UserRole.TAKER, "Bengaluru", "Karnataka")
+                                            onPhoneLogin(phoneInput, phoneOtpInput, phoneNameInput, UserRole.TAKER, "", "")
                                         },
                                         enabled = phoneOtpInput.length == 6 && !isLoading,
                                         shape = RoundedCornerShape(14.dp),
@@ -728,15 +841,19 @@ fun AuthScreen(
                                     )
                                 }
 
-                                // Role Selection
-                                Text("Select Account Type:", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                                // Role Selection (Single UID enables both Borrower & Owner)
+                                Text(
+                                    "Starting Workspace Mode (One account unlocks both):",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
                                     RoleCard(
                                         title = "Borrower",
-                                        subtitle = "Rent Gear with Escrow",
+                                        subtitle = "Rent Gear • Switch Anytime",
                                         icon = Icons.Rounded.ShoppingBag,
                                         selected = regRole == UserRole.TAKER,
                                         onClick = { regRole = UserRole.TAKER },
@@ -744,7 +861,7 @@ fun AuthScreen(
                                     )
                                     RoleCard(
                                         title = "Owner",
-                                        subtitle = "List Assets & Earn",
+                                        subtitle = "List Assets • Switch Anytime",
                                         icon = Icons.Rounded.Storefront,
                                         selected = regRole == UserRole.RENTER,
                                         onClick = { regRole = UserRole.RENTER },
@@ -852,7 +969,20 @@ fun AuthScreen(
                     }
                 }
 
-                Spacer(Modifier.height(16.dp))
+                if (onBrowseAsGuest != null) {
+                    Spacer(Modifier.height(14.dp))
+                    OutlinedButton(
+                        onClick = onBrowseAsGuest,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth().height(48.dp)
+                    ) {
+                        Icon(Icons.Rounded.Explore, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Browse Approved Listings as Guest", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
 
                 // Footer Links: Terms of Service & Privacy Policy
                 Row(
@@ -993,82 +1123,7 @@ fun AuthScreen(
     }
 
     // =========================================================================
-    // 2. GOOGLE SIGN-IN DIALOG
-    // =========================================================================
-    if (showGoogleAuthDialog) {
-        AlertDialog(
-            onDismissRequest = { showGoogleAuthDialog = false },
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.AccountCircle, contentDescription = null, tint = Color(0xFF4285F4))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Continue with Google", fontWeight = FontWeight.Bold)
-                }
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "Sign in or register seamlessly with your Google Account:",
-                        style = MaterialTheme.typography.bodySmall
-                    )
-
-                    OutlinedTextField(
-                        value = googleEmailInput,
-                        onValueChange = { googleEmailInput = it },
-                        label = { Text("Google Account Email") },
-                        placeholder = { Text("e.g. yourname@gmail.com") },
-                        leadingIcon = { Icon(Icons.Rounded.Email, null) },
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    OutlinedTextField(
-                        value = googleNameInput,
-                        onValueChange = { googleNameInput = it },
-                        label = { Text("Display Name") },
-                        placeholder = { Text("e.g. John Doe") },
-                        leadingIcon = { Icon(Icons.Rounded.Person, null) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    Text("Select Initial Account Type:", style = MaterialTheme.typography.labelSmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(
-                            selected = googleRole == UserRole.TAKER,
-                            onClick = { googleRole = UserRole.TAKER },
-                            label = { Text("Borrower") }
-                        )
-                        FilterChip(
-                            selected = googleRole == UserRole.RENTER,
-                            onClick = { googleRole = UserRole.RENTER },
-                            label = { Text("Owner") }
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showGoogleAuthDialog = false
-                        onGoogleLogin(googleEmailInput, googleNameInput, googleRole, "Bengaluru", "Karnataka")
-                    },
-                    enabled = AuthRepository.isValidEmail(googleEmailInput)
-                ) {
-                    Text("Authorize with Google")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showGoogleAuthDialog = false }) { Text("Cancel") }
-            }
-        )
-    }
-
-    // =========================================================================
-    // 3. TERMS & PRIVACY POLICY DIALOG
+    // 2. TERMS & PRIVACY POLICY DIALOG
     // =========================================================================
     if (showTermsDialog) {
         AlertDialog(

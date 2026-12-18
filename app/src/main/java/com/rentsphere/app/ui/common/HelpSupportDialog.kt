@@ -28,6 +28,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.rentsphere.app.data.model.UserProfile
 import com.rentsphere.app.data.model.UserRole
+import com.rentsphere.app.ui.theme.SuccessGreen
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -65,6 +66,7 @@ fun HelpSupportDialog(
             modifier = Modifier
                 .fillMaxWidth()
                 .fillMaxHeight(0.90f)
+                .navigationBarsPadding()
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 16.dp)
         ) {
@@ -104,13 +106,13 @@ fun HelpSupportDialog(
                                 modifier = Modifier
                                     .size(8.dp)
                                     .clip(CircleShape)
-                                    .background(Color(0xFF4CAF50))
+                                    .background(SuccessGreen)
                             )
                             Spacer(Modifier.width(4.dp))
                             Text(
                                 "Online 24/7",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = Color(0xFF4CAF50),
+                                color = SuccessGreen,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }

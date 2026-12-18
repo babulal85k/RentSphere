@@ -1,6 +1,7 @@
 package com.rentsphere.app.ui.roles
 
 import android.net.Uri
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -25,6 +26,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -34,18 +36,28 @@ import com.rentsphere.app.data.model.*
 import com.rentsphere.app.ui.common.AppLanguage
 import com.rentsphere.app.ui.common.AppSettingsDialog
 import com.rentsphere.app.ui.common.AppStrings
+import com.rentsphere.app.ui.common.BookingLifecycleMapper
+import com.rentsphere.app.ui.common.BookingLifecycleStepper
 import com.rentsphere.app.ui.common.HelpSupportDialog
 import com.rentsphere.app.ui.common.LocalAppLanguage
 import com.rentsphere.app.ui.common.MultipleImagePickerButton
 import com.rentsphere.app.ui.common.NotificationHistoryDialog
+import com.rentsphere.app.ui.common.RentSphereStatusPill
 import com.rentsphere.app.ui.common.SingleImagePickerButton
+import com.rentsphere.app.ui.common.StatusTone
 import com.rentsphere.app.ui.common.TopBarLanguageToggle
 import com.rentsphere.app.ui.common.tr
 import com.rentsphere.app.ui.common.getLocalizedTitle
 import com.rentsphere.app.ui.common.getLocalizedLabel
 import com.rentsphere.app.ui.taker.ItemDetailScreen
+import com.rentsphere.app.ui.common.AdminDisputeArbitrationDialog
+import com.rentsphere.app.ui.common.DisputeCentreDialog
+import com.rentsphere.app.ui.common.OwnerReturnWorkflowDialog
 import com.rentsphere.app.ui.theme.SuccessGreen
 import com.rentsphere.app.ui.theme.TertiaryLight
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -56,6 +68,7 @@ fun RenterStudioScreen(
     notifications: List<EmailNotification> = emptyList(),
     reviewsForItem: (String) -> List<ItemReview> = { emptyList() },
     onPublishItem: (title: String, category: String, desc: String, rate: Int, deposit: Int, maxScope: GeoScope, images: List<String>) -> Unit,
+    onPublishItemFull: ((RentalItem) -> Unit)? = null,
     onEditItem: (itemId: String, title: String, category: String, desc: String, rate: Int, deposit: Int, maxScope: GeoScope, images: List<String>) -> Unit = { _, _, _, _, _, _, _, _ -> },
     onEditItemFull: ((RentalItem) -> Unit)? = null,
     onDeleteItem: (String) -> Unit = {},
@@ -69,6 +82,14 @@ fun RenterStudioScreen(
     onSubmitKyc: (String, String, String) -> Unit = { _, _, _ -> },
     onUpdateLocation: (String, String, Double, Double) -> Unit = { _, _, _, _ -> },
     onUpdateProfile: (name: String, phone: String, email: String, city: String, state: String, address: String, bio: String, photoUrl: String) -> Unit = { _, _, _, _, _, _, _, _ -> },
+    onUpdateProfileWithPin: ((name: String, phone: String, email: String, city: String, state: String, pinCode: String, district: String, address: String, bio: String, photoUrl: String) -> Unit)? = null,
+    onSwitchRole: ((UserRole) -> Unit)? = null,
+    onActivateRoleWithDetails: ((UserRole, String, String, String, String) -> Unit)? = null,
+    isSwitchingRole: Boolean = false,
+    isEmailVerified: Boolean = true,
+    onSendEmailVerification: (() -> Unit)? = null,
+    onCheckEmailVerified: (() -> Unit)? = null,
+    onSaveNotificationPreferences: ((Map<String, Boolean>) -> Unit)? = null,
     onDeleteAccount: () -> Unit = {},
     onDeleteNotification: (String) -> Unit = {},
     onClearAllNotifications: () -> Unit = {},
@@ -76,9 +97,32 @@ fun RenterStudioScreen(
     onThemeModeChange: (com.rentsphere.app.ui.theme.AppThemeMode) -> Unit = {},
     currentLanguage: AppLanguage = LocalAppLanguage.current,
     onLanguageChange: (AppLanguage) -> Unit = {},
+    ownerSettlements: List<OwnerSettlementRecord> = emptyList(),
+    inventoryAuditLogs: List<InventoryAuditLogRecord> = emptyList(),
+    ownerDisputes: List<DisputeRecord> = emptyList(),
+    ownerDamageClaims: List<DamageClaim> = emptyList(),
+    onUpdateInventoryBackend: (suspend (itemId: String, total: Int, maint: Int, damaged: Int, status: String, reason: String) -> Result<Map<String, Any>>)? = null,
+    onSubmitListingForReview: (suspend (itemId: String) -> Result<Unit>)? = null,
+    onUpdateDeliveryTracking: (suspend (bookingId: String, status: String, partnerName: String, trackingId: String, failureReason: String, notes: String) -> Result<Map<String, Any>>)? = null,
+    onFetchOwnerEarnings: (suspend () -> Result<OwnerEarningsSummary>)? = null,
+    onInitiateOwnerSettlement: (suspend (idempotencyKey: String) -> Result<Map<String, Any>>)? = null,
+    onReconcileOwnerSettlement: (suspend (settlementId: String) -> Result<Map<String, Any>>)? = null,
+    onSubmitPayoutOnboarding: (suspend (holder: String, acctNum: String, ifsc: String, upiId: String) -> Result<Map<String, Any>>)? = null,
+    onConfirmHandover: (suspend (bookingId: String, qrToken: String, enteredOtp: String, condition: String, accessories: List<String>, evidenceImages: List<String>, serialNumber: String, notes: String) -> Result<Map<String, Any>>)? = null,
+    observeReturnRequestsForBooking: (String) -> Flow<List<ReturnRequestRecord>> = { flowOf(emptyList()) },
+    observeInspectionForBooking: (String) -> Flow<ReturnInspectionRecord?> = { flowOf(null) },
+    observeDepositForBooking: (String) -> Flow<SecurityDepositRecord?> = { flowOf(null) },
+    onApproveReturnRequest: (suspend (returnRequestId: String) -> Result<Map<String, Any>>)? = null,
+    onScheduleReturn: (suspend (returnRequestId: String, scheduledTimestamp: Long) -> Result<Map<String, Any>>)? = null,
+    onConfirmReturnReceipt: (suspend (returnRequestId: String, qrToken: String, enteredOtp: String) -> Result<Map<String, Any>>)? = null,
+    onSubmitReturnInspection: (suspend (returnRequestId: String, condition: String, missingAccessories: List<String>, evidenceImages: List<String>, vendorNotes: String, claimAmountPaise: Long) -> Result<Map<String, Any>>)? = null,
+    onSettleSecurityDeposit: (suspend (bookingId: String) -> Result<Map<String, Any>>)? = null,
+    onCreateDispute: (suspend (bookingId: String, category: String, reason: String, description: String, disputedAmountPaise: Long, evidenceImages: List<String>) -> Result<Map<String, Any>>)? = null,
+    onSubmitDisputeEvidence: (suspend (disputeId: String, notes: String, evidenceImages: List<String>) -> Result<Map<String, Any>>)? = null,
+    onRespondToDispute: (suspend (disputeId: String, response: String, evidenceImages: List<String>) -> Result<Map<String, Any>>)? = null,
     onLogout: () -> Unit
 ) {
-    var selectedTab by remember { mutableIntStateOf(0) } // 0: My Listed Assets (First), 1: Bookings & OTP (Last)
+    var selectedTab by remember { mutableIntStateOf(0) } // 0: Dashboard & Calendar, 1: My Assets & Stock, 2: Bookings & Delivery, 3: Earnings & Payouts
     var isAddingItem by remember { mutableStateOf(false) }
 
     // Booking queue sorting: "FIRST_IN_FIRST" (FIFO - Earliest created first, latest in last) vs "LAST_IN_FIRST" (LIFO)
@@ -88,9 +132,16 @@ fun RenterStudioScreen(
     // New Item Form State
     var title by remember { mutableStateOf("") }
     var category by remember { mutableStateOf("Cameras") }
+    var brand by remember { mutableStateOf("") }
+    var model by remember { mutableStateOf("") }
+    var condition by remember { mutableStateOf("GOOD") }
     var description by remember { mutableStateOf("") }
     var rate by remember { mutableStateOf("1200") }
     var deposit by remember { mutableStateOf("5000") }
+    var newTotalStock by remember { mutableStateOf("1") }
+    var newItemCity by remember(user.uid, user.city) { mutableStateOf(user.city) }
+    var newItemState by remember(user.uid, user.state) { mutableStateOf(user.state) }
+    var newItemPinCode by remember(user.uid, user.pinCode) { mutableStateOf(user.pinCode) }
     var maxScope by remember { mutableStateOf(GeoScope.NATIONAL) }
     var imageUrlInput by remember { mutableStateOf("") }
     val imageUrlList = remember { mutableStateListOf<String>() }
@@ -100,6 +151,11 @@ fun RenterStudioScreen(
     var showHelp by remember { mutableStateOf(false) }
     var showNotifications by remember { mutableStateOf(false) }
     var showOptionsMenu by remember { mutableStateOf(false) }
+    var stockManageItem by remember { mutableStateOf<RentalItem?>(null) }
+    var trackingUpdateBooking by remember { mutableStateOf<BookingRequest?>(null) }
+    var returnWorkflowBooking by remember { mutableStateOf<BookingRequest?>(null) }
+    var showOwnerDisputeCentre by remember { mutableStateOf(false) }
+    var ownerDisputeTarget by remember { mutableStateOf<BookingRequest?>(null) }
 
     // Upload Recent Photo Dialog State (itemId, bookingId?)
     var photoUploadTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
@@ -133,8 +189,13 @@ fun RenterStudioScreen(
     val categories = listOf("Cameras", "Drones", "Electronics", "Audio & Sound", "Tools", "Mobility", "Camping")
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface
+                ),
                 title = {
                     Column {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -236,6 +297,19 @@ fun RenterStudioScreen(
                                     Icon(Icons.Rounded.AddCircleOutline, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                                 }
                             )
+
+                            if (!user.isAdminOrSuper && onSwitchRole != null) {
+                                DropdownMenuItem(
+                                    text = { Text("Switch to Borrower Mode", fontWeight = FontWeight.SemiBold) },
+                                    onClick = {
+                                        showOptionsMenu = false
+                                        onSwitchRole(UserRole.TAKER)
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Rounded.ShoppingBag, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
+                                    }
+                                )
+                            }
 
                             DropdownMenuItem(
                                 text = { Text("Account & Settings") },
@@ -344,26 +418,69 @@ fun RenterStudioScreen(
                 }
             }
 
-            PrimaryTabRow(selectedTabIndex = selectedTab) {
+            // Prominent Borrower <-> Owner Switcher (Single UID unlocks both roles after login)
+            if (!user.isGuest && !user.isAdminOrSuper && onSwitchRole != null) {
+                com.rentsphere.app.ui.common.WorkspaceRoleSwitcherBar(
+                    user = user,
+                    onSwitchRole = onSwitchRole,
+                    onActivateRoleWithDetails = onActivateRoleWithDetails,
+                    isSwitching = isSwitchingRole
+                )
+            }
+
+            PrimaryScrollableTabRow(
+                selectedTabIndex = selectedTab,
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.primary,
+                edgePadding = 12.dp
+            ) {
                 Tab(
                     selected = selectedTab == 0,
                     onClick = {
                         selectedTab = 0
+                        isAddingItem = false
                     },
-                    text = { Text("${"My Listed Assets".tr()} (${ownerItems.size})") }
+                    text = { Text("Dashboard & Calendar") }
                 )
                 Tab(
                     selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    text = { Text("${"My Assets".tr()} (${ownerItems.size})") }
+                )
+                Tab(
+                    selected = selectedTab == 2,
                     onClick = {
-                        selectedTab = 1
+                        selectedTab = 2
                         isAddingItem = false
                     },
-                    text = { Text("${"Bookings & OTP".tr()} (${incomingBookings.size})") }
+                    text = { Text("${"Bookings & Delivery".tr()} (${incomingBookings.size})") }
+                )
+                Tab(
+                    selected = selectedTab == 3,
+                    onClick = {
+                        selectedTab = 3
+                        isAddingItem = false
+                    },
+                    text = { Text("Earnings & Payouts") }
                 )
             }
 
             when (selectedTab) {
-                0 -> {
+                0 -> OwnerDashboardAndCalendarTab(
+                    user = user,
+                    ownerItems = ownerItems,
+                    incomingBookings = incomingBookings,
+                    disputes = ownerDisputes,
+                    damageClaims = ownerDamageClaims,
+                    onGoToAssets = { selectedTab = 1 },
+                    onGoToBookings = { statusFilter ->
+                        bookingStatusFilter = statusFilter
+                        selectedTab = 2
+                    },
+                    onGoToEarnings = { selectedTab = 3 },
+                    onOpenSettings = { showSettings = true }
+                )
+                1 -> {
                     // Listed Assets Tab (Add & Delete)
                     if (isAddingItem) {
                         // FILL UP PAGE TO ADD NEW ITEM
@@ -441,6 +558,53 @@ fun RenterStudioScreen(
                                             }
                                         }
 
+                                        if (!user.isActuallyVerified) {
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text(
+                                                    "KYC verification is required before publishing listings. Complete KYC in Account & Settings first.",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                                    modifier = Modifier.padding(10.dp)
+                                                )
+                                            }
+                                        }
+
+                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            OutlinedTextField(
+                                                value = brand,
+                                                onValueChange = { brand = it },
+                                                label = { Text("Brand") },
+                                                placeholder = { Text("e.g. Sony") },
+                                                singleLine = true,
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            OutlinedTextField(
+                                                value = model,
+                                                onValueChange = { model = it },
+                                                label = { Text("Model") },
+                                                placeholder = { Text("e.g. A7 IV") },
+                                                singleLine = true,
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+
+                                        Text("Item Condition", style = MaterialTheme.typography.labelMedium)
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            listOf("NEW" to "New", "LIKE_NEW" to "Like New", "GOOD" to "Good", "FAIR" to "Fair").forEach { (code, lbl) ->
+                                                FilterChip(
+                                                    selected = condition == code,
+                                                    onClick = { condition = code },
+                                                    label = { Text(lbl, style = MaterialTheme.typography.labelSmall) }
+                                                )
+                                            }
+                                        }
+
                                         OutlinedTextField(
                                             value = description,
                                             onValueChange = { description = it },
@@ -449,6 +613,55 @@ fun RenterStudioScreen(
                                             shape = RoundedCornerShape(12.dp),
                                             modifier = Modifier.fillMaxWidth()
                                         )
+
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            OutlinedTextField(
+                                                value = newItemPinCode,
+                                                onValueChange = {
+                                                    if (it.length <= 6 && it.all { ch -> ch.isDigit() }) {
+                                                        newItemPinCode = it
+                                                        if (it.length == 6) {
+                                                            IndianPinCodeDirectory.lookup(it)?.let { info ->
+                                                                newItemCity = info.city
+                                                                newItemState = info.state
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                                label = { Text("Pickup PIN") },
+                                                placeholder = { Text("6-digit PIN") },
+                                                singleLine = true,
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            OutlinedTextField(
+                                                value = newTotalStock,
+                                                onValueChange = { if (it.all { ch -> ch.isDigit() }) newTotalStock = it },
+                                                label = { Text("Stock Qty") },
+                                                singleLine = true,
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier.weight(0.75f)
+                                            )
+                                        }
+
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            OutlinedTextField(
+                                                value = newItemCity,
+                                                onValueChange = { newItemCity = it },
+                                                label = { Text("City *") },
+                                                singleLine = true,
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            OutlinedTextField(
+                                                value = newItemState,
+                                                onValueChange = { newItemState = it },
+                                                label = { Text("State *") },
+                                                singleLine = true,
+                                                shape = RoundedCornerShape(12.dp),
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
 
                                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                             OutlinedTextField(
@@ -575,27 +788,56 @@ fun RenterStudioScreen(
                                             Button(
                                                 onClick = {
                                                     if (title.isNotBlank()) {
-                                                        val allImages = imageUrlList.toList() +
-                                                                imageUrlInput.split(",").map { it.trim() }.filter { it.isNotBlank() }
-                                                        onPublishItem(
-                                                            title,
-                                                            category,
-                                                            description,
-                                                            rate.toIntOrNull() ?: 500,
-                                                            deposit.toIntOrNull() ?: 2000,
-                                                            maxScope,
-                                                            allImages.distinct()
-                                                        )
+                                                        val allImages = (imageUrlList.toList() +
+                                                                imageUrlInput.split(",").map { it.trim() }.filter { it.isNotBlank() }).distinct()
+                                                        val parsedRate = rate.toIntOrNull() ?: 500
+                                                        val parsedDeposit = deposit.toIntOrNull() ?: 2000
+                                                        val parsedStock = (newTotalStock.toIntOrNull() ?: 1).coerceAtLeast(1)
+                                                        if (onPublishItemFull != null) {
+                                                            onPublishItemFull(
+                                                                RentalItem(
+                                                                    title = title.trim(),
+                                                                    category = category.trim(),
+                                                                    brand = brand.trim(),
+                                                                    model = model.trim(),
+                                                                    condition = condition,
+                                                                    description = description.trim(),
+                                                                    dailyRateInr = parsedRate,
+                                                                    securityDepositInr = parsedDeposit,
+                                                                    city = newItemCity.trim(),
+                                                                    state = newItemState.trim(),
+                                                                    pinCode = newItemPinCode.trim(),
+                                                                    pickupPinCode = newItemPinCode.trim(),
+                                                                    totalStock = parsedStock,
+                                                                    maxSupportedScope = maxScope,
+                                                                    imageUrls = allImages,
+                                                                    imageUrl = allImages.firstOrNull().orEmpty()
+                                                                )
+                                                            )
+                                                        } else {
+                                                            onPublishItem(
+                                                                title,
+                                                                category,
+                                                                description,
+                                                                parsedRate,
+                                                                parsedDeposit,
+                                                                maxScope,
+                                                                allImages
+                                                            )
+                                                        }
                                                         title = ""
+                                                        brand = ""
+                                                        model = ""
                                                         description = ""
                                                         imageUrlInput = ""
                                                         imageUrlList.clear()
                                                         rate = "1200"
                                                         deposit = "5000"
-                                                        isAddingItem = false // Return back to item list after adding
+                                                        newTotalStock = "1"
+                                                        isAddingItem = false
                                                     }
                                                 },
-                                                enabled = title.isNotBlank(),
+                                                enabled = title.isNotBlank() && (newItemCity.isNotBlank() || newItemPinCode.length == 6),
                                                 shape = RoundedCornerShape(12.dp),
                                                 modifier = Modifier.weight(2f).height(48.dp)
                                             ) {
@@ -670,6 +912,7 @@ fun RenterStudioScreen(
                                         item = item,
                                         onClick = { selectedDetailItem = item },
                                         onEdit = { itemToEdit = item },
+                                        onManageStock = { stockManageItem = item },
                                         onDelete = { onDeleteItem(item.id) },
                                         onUpdateRecentPhoto = {
                                             photoUploadTarget = item.id to null
@@ -681,8 +924,8 @@ fun RenterStudioScreen(
                     }
                 }
 
-                1 -> {
-                    // Bookings & OTP Tab (Comes in last - FIFO / First In First: earliest first, latest in last)
+                2 -> {
+                    // Bookings & Delivery Tab (FIFO / LIFO + Filters + Manual/Provider Tracking)
                     val filteredBookings = remember(incomingBookings, bookingStatusFilter, bookingSortOrder) {
                         val baseList = if (bookingStatusFilter == null) {
                             incomingBookings
@@ -830,6 +1073,14 @@ fun RenterStudioScreen(
                                     onDecline = { bookingToDecline = booking },
                                     onVerifyOtp = { otp -> onVerifyOtp(booking, otp) },
                                     onAssignReturnPartner = { partner -> onAssignReturnPartner(booking.id, partner) },
+                                    onUpdateDeliveryTracking = { trackingUpdateBooking = booking },
+                                    onUploadImage = onUploadImage,
+                                    onConfirmHandover = onConfirmHandover,
+                                    onManageReturnWorkflow = { returnWorkflowBooking = booking },
+                                    onOpenDispute = {
+                                        ownerDisputeTarget = booking
+                                        showOwnerDisputeCentre = true
+                                    },
                                     onRequestUploadPhoto = {
                                         photoUploadTarget = booking.itemId to booking.id
                                     }
@@ -838,6 +1089,21 @@ fun RenterStudioScreen(
                         }
                     }
                 }
+
+                else -> OwnerEarningsAndPayoutsTab(
+                    user = user,
+                    settlements = ownerSettlements,
+                    disputes = ownerDisputes,
+                    damageClaims = ownerDamageClaims,
+                    onFetchEarnings = onFetchOwnerEarnings ?: { Result.success(OwnerEarningsSummary(ownerId = user.uid)) },
+                    onInitiateSettlement = onInitiateOwnerSettlement ?: { _ -> Result.failure(IllegalStateException("Settlement engine unavailable")) },
+                    onReconcileSettlement = onReconcileOwnerSettlement ?: { _ -> Result.success(emptyMap()) },
+                    onSubmitPayoutOnboarding = onSubmitPayoutOnboarding ?: { _, _, _, _ -> Result.failure(IllegalStateException("Onboarding unavailable")) },
+                    onOpenDisputeCentre = {
+                        ownerDisputeTarget = null
+                        showOwnerDisputeCentre = true
+                    }
+                )
             }
         }
     }
@@ -849,7 +1115,7 @@ fun RenterStudioScreen(
             title = { Text("Decline Booking Request") },
             text = {
                 Column {
-                    Text("Decline booking for \"${booking.itemTitle}\"? The borrower will receive an email and their full escrow hold of ₹${booking.grandTotalInr} will be released immediately.")
+                    Text("Decline booking for \"${booking.itemTitle}\"? The borrower will be notified and inventory reservation will be released.")
                     Spacer(Modifier.height(12.dp))
                     OutlinedTextField(
                         value = declineReason,
@@ -870,7 +1136,7 @@ fun RenterStudioScreen(
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
                 ) {
-                    Text("Decline & Release Escrow")
+                    Text("Decline & Release Reservation")
                 }
             },
             dismissButton = {
@@ -972,6 +1238,12 @@ fun RenterStudioScreen(
             onUploadImage = onUploadImage,
             onUpdateLocation = onUpdateLocation,
             onUpdateProfile = onUpdateProfile,
+            onUpdateProfileWithPin = onUpdateProfileWithPin,
+            onSwitchRole = onSwitchRole,
+            isEmailVerified = isEmailVerified,
+            onSendEmailVerification = onSendEmailVerification,
+            onCheckEmailVerified = onCheckEmailVerified,
+            onSaveNotificationPreferences = onSaveNotificationPreferences,
             onDeleteAccount = onDeleteAccount,
             onDismiss = { showSettings = false },
             onLogout = onLogout
@@ -1241,7 +1513,7 @@ fun RenterStudioScreen(
                                     }
                                 },
                                 label = { Text("Pickup PIN") },
-                                placeholder = { Text("e.g. 560001") },
+                                placeholder = { Text("6-digit PIN") },
                                 singleLine = true,
                                 shape = RoundedCornerShape(10.dp),
                                 modifier = Modifier.weight(1f)
@@ -1480,6 +1752,68 @@ fun RenterStudioScreen(
             }
         )
     }
+
+    stockManageItem?.let { targetStockItem ->
+        OwnerInventoryAdjustmentDialog(
+            item = targetStockItem,
+            auditLogs = inventoryAuditLogs,
+            onUpdateInventory = onUpdateInventoryBackend ?: { _, _, _, _, _, _ ->
+                Result.failure(IllegalStateException("Backend inventory engine unavailable"))
+            },
+            onSubmitForReview = onSubmitListingForReview ?: { _ ->
+                Result.failure(IllegalStateException("Review submission unavailable"))
+            },
+            onDismiss = { stockManageItem = null }
+        )
+    }
+
+    trackingUpdateBooking?.let { targetTrackBooking ->
+        OwnerDeliveryTrackingDialog(
+            booking = targetTrackBooking,
+            onSaveTracking = onUpdateDeliveryTracking ?: { _, _, _, _, _, _ ->
+                Result.failure(IllegalStateException("Tracking endpoint unavailable"))
+            },
+            onDismiss = { trackingUpdateBooking = null }
+        )
+    }
+
+    returnWorkflowBooking?.let { targetReturnBooking ->
+        OwnerReturnWorkflowDialog(
+            booking = targetReturnBooking,
+            observeReturnRequests = observeReturnRequestsForBooking,
+            observeInspection = observeInspectionForBooking,
+            observeDeposit = observeDepositForBooking,
+            onUploadImage = onUploadImage,
+            onApproveReturnRequest = onApproveReturnRequest ?: { Result.failure(IllegalStateException("Unavailable")) },
+            onScheduleReturn = onScheduleReturn ?: { _, _ -> Result.failure(IllegalStateException("Unavailable")) },
+            onConfirmReturnReceipt = onConfirmReturnReceipt ?: { _, _, _ -> Result.failure(IllegalStateException("Unavailable")) },
+            onSubmitReturnInspection = onSubmitReturnInspection ?: { _, _, _, _, _, _ -> Result.failure(IllegalStateException("Unavailable")) },
+            onSettleSecurityDeposit = onSettleSecurityDeposit ?: { Result.failure(IllegalStateException("Unavailable")) },
+            onOpenDispute = {
+                returnWorkflowBooking = null
+                ownerDisputeTarget = targetReturnBooking
+                showOwnerDisputeCentre = true
+            },
+            onDismiss = { returnWorkflowBooking = null }
+        )
+    }
+
+    if (showOwnerDisputeCentre) {
+        DisputeCentreDialog(
+            currentUid = user.uid,
+            disputes = ownerDisputes,
+            bookings = incomingBookings,
+            onUploadImage = onUploadImage,
+            onCreateDispute = onCreateDispute ?: { _, _, _, _, _, _ -> Result.failure(IllegalStateException("Disputes unavailable")) },
+            onSubmitEvidence = onSubmitDisputeEvidence ?: { _, _, _ -> Result.failure(IllegalStateException("Evidence unavailable")) },
+            onRespondToDispute = onRespondToDispute ?: { _, _, _ -> Result.failure(IllegalStateException("Response unavailable")) },
+            initialBookingForNewDispute = ownerDisputeTarget,
+            onDismiss = {
+                showOwnerDisputeCentre = false
+                ownerDisputeTarget = null
+            }
+        )
+    }
 }
 
 @Composable
@@ -1489,37 +1823,52 @@ private fun RenterBookingCard(
     onDecline: () -> Unit,
     onVerifyOtp: (String) -> Unit,
     onAssignReturnPartner: (DeliveryPartner) -> Unit,
+    onUpdateDeliveryTracking: () -> Unit = {},
+    onUploadImage: (suspend (Uri, String) -> Result<String>)? = null,
+    onConfirmHandover: (suspend (bookingId: String, qrToken: String, enteredOtp: String, condition: String, accessories: List<String>, evidenceImages: List<String>, serialNumber: String, notes: String) -> Result<Map<String, Any>>)? = null,
+    onManageReturnWorkflow: () -> Unit = {},
+    onOpenDispute: () -> Unit = {},
     onRequestUploadPhoto: () -> Unit = {}
 ) {
-    var otpInput by remember { mutableStateOf("") }
+    val coroutineScope = rememberCoroutineScope()
+    var otpInput by remember(booking.id) { mutableStateOf("") }
+    var qrTokenInput by remember(booking.id) { mutableStateOf("") }
+    var handoverSubmitting by remember(booking.id) { mutableStateOf(false) }
+    var handoverError by remember(booking.id) { mutableStateOf<String?>(null) }
     var selectedPartner by remember { mutableStateOf(DeliveryPartner.BLUEDART_AIR) }
 
     Card(
         shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(booking.itemTitle, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.weight(1f))
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    booking.itemTitle,
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
                 if (booking.isEarlyReturnRequested) {
-                    AssistChip(
-                        onClick = {},
-                        label = { Text("Early Return") },
-                        colors = AssistChipDefaults.assistChipColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)
-                    )
-                    Spacer(Modifier.width(6.dp))
+                    RentSphereStatusPill(text = "Early Return", tone = StatusTone.WARNING)
                 }
-                AssistChip(
-                    onClick = {},
-                    label = { Text(booking.status.displayTitle) }
+                RentSphereStatusPill(
+                    text = booking.status.displayTitle,
+                    tone = BookingLifecycleMapper.statusTone(booking.status)
                 )
             }
 
-            Text("Borrower: ${booking.takerName} (${booking.takerEmail}) • ${booking.totalEffectiveDays} Days (${booking.selectedScope.title})")
-            Text("Escrow Total: ₹${booking.grandTotalInr} (Subtotal ₹${booking.rentalSubtotalInr} + Deposit ₹${booking.refundableDepositInr})", style = MaterialTheme.typography.bodySmall)
+            // Authoritative backend-driven booking lifecycle stepper
+            BookingLifecycleStepper(status = booking.status)
+
+            Text("Borrower: ${booking.takerName} (${booking.takerEmail}) • ${booking.totalEffectiveDays} Days (${booking.selectedScope.title}) • Qty: ${booking.quantity}")
+            Text("Booking Total: ₹${booking.grandTotalInr} (Rental ₹${booking.rentalSubtotalInr} + Deposit ₹${booking.refundableDepositInr})", style = MaterialTheme.typography.bodySmall)
 
             if (booking.isCashOnDelivery) {
                 Surface(
@@ -1590,8 +1939,24 @@ private fun RenterBookingCard(
                 }
             }
 
-            booking.deliveryPartner?.let { partner ->
-                Text("Logistics: ${partner.displayName} • Tracking: ${booking.trackingNumber ?: "Pending"}", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelSmall)
+            val trackingSummary = when {
+                booking.deliveryTrackingStatus.isNotBlank() && !booking.trackingNumber.isNullOrBlank() ->
+                    "Logistics: ${booking.deliveryTrackingStatus} • Ref: ${booking.trackingNumber} (${booking.trackingSource.ifBlank { "Manual" }})"
+                booking.deliveryTrackingStatus.isNotBlank() ->
+                    "Logistics Stage: ${booking.deliveryTrackingStatus} (Manual status tracking)"
+                booking.deliveryPartner != null ->
+                    "Logistics Partner: ${booking.deliveryPartner.displayName} • ${booking.trackingNumber ?: "Manual dispatch status pending"}"
+                else -> "Logistics: Not scheduled yet (Tap Update Tracking below)"
+            }
+            Text(trackingSummary, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelSmall)
+            OutlinedButton(
+                onClick = onUpdateDeliveryTracking,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Rounded.LocalShipping, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Update Delivery / Pickup Tracking", style = MaterialTheme.typography.labelMedium)
             }
 
             // Early Return Request Alert from Borrower
@@ -1696,10 +2061,16 @@ private fun RenterBookingCard(
                         }
                     }
                 }
-                BookingStatus.APPROVED_AWAITING_PICKUP -> {
-                    var showHandoverInspection by remember { mutableStateOf(false) }
-                    var conditionNotes by remember { mutableStateOf("Item in good working condition") }
-                    var accessoriesChecked by remember { mutableStateOf(true) }
+                BookingStatus.APPROVED_AWAITING_PICKUP,
+                BookingStatus.READY_FOR_HANDOVER -> {
+                    var showHandoverInspection by remember(booking.id) { mutableStateOf(true) }
+                    var handoverCondition by remember(booking.id) { mutableStateOf("GOOD") }
+                    var serialNumberInput by remember(booking.id) { mutableStateOf("") }
+                    var accessoriesText by remember(booking.id) { mutableStateOf("Primary item, Charger/Case") }
+                    var conditionNotes by remember(booking.id) { mutableStateOf("Item inspected and in working condition") }
+                    var accessoriesChecked by remember(booking.id) { mutableStateOf(true) }
+                    val evidencePhotos = remember(booking.id) { mutableStateListOf<String>() }
+
                     if (booking.isCashOnDelivery) {
                         Surface(
                             shape = RoundedCornerShape(8.dp),
@@ -1726,23 +2097,35 @@ private fun RenterBookingCard(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                         OutlinedTextField(
                             value = otpInput,
-                            onValueChange = { if (it.length <= 6) otpInput = it },
-                            placeholder = { Text("4 or 6-digit OTP") },
+                            onValueChange = { if (it.length <= 6 && it.all(Char::isDigit)) otpInput = it },
+                            placeholder = { Text("6-digit Borrower OTP") },
                             singleLine = true,
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.weight(1f)
                         )
-                        Button(
-                            onClick = {
-                                onVerifyOtp(otpInput)
-                                otpInput = ""
-                            },
-                            enabled = otpInput.length in 4..6,
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Text("Verify Pickup")
+                        if (onConfirmHandover == null) {
+                            Button(
+                                onClick = {
+                                    onVerifyOtp(otpInput)
+                                    otpInput = ""
+                                },
+                                enabled = otpInput.length == 6,
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("Verify Pickup")
+                            }
                         }
                     }
+
+                    OutlinedTextField(
+                        value = qrTokenInput,
+                        onValueChange = { qrTokenInput = it.trim() },
+                        label = { Text("QR Challenge Token") },
+                        placeholder = { Text("Enter QR token shown by borrower") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
 
                     OutlinedButton(
                         onClick = { showHandoverInspection = !showHandoverInspection },
@@ -1751,7 +2134,7 @@ private fun RenterBookingCard(
                     ) {
                         Icon(Icons.Rounded.VerifiedUser, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(if (showHandoverInspection) "Hide Checklist" else "Physical Handover & Accessories Checklist")
+                        Text(if (showHandoverInspection) "Hide Handover Inspection" else "Physical Handover Inspection & Photos")
                     }
 
                     if (showHandoverInspection) {
@@ -1760,10 +2143,36 @@ private fun RenterBookingCard(
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("Item Condition Grade:", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    listOf("EXCELLENT", "GOOD", "FAIR").forEach { grade ->
+                                        FilterChip(
+                                            selected = handoverCondition == grade,
+                                            onClick = { handoverCondition = grade },
+                                            label = { Text(grade, style = MaterialTheme.typography.labelSmall) }
+                                        )
+                                    }
+                                }
+                                OutlinedTextField(
+                                    value = serialNumberInput,
+                                    onValueChange = { serialNumberInput = it },
+                                    label = { Text("Serial / Identifying Number (optional)") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Checkbox(checked = accessoriesChecked, onCheckedChange = { accessoriesChecked = it })
                                     Text("All included accessories verified & present", style = MaterialTheme.typography.bodySmall)
+                                }
+                                if (accessoriesChecked) {
+                                    OutlinedTextField(
+                                        value = accessoriesText,
+                                        onValueChange = { accessoriesText = it },
+                                        label = { Text("Verified Accessories (comma-separated)") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
                                 }
                                 OutlinedTextField(
                                     value = conditionNotes,
@@ -1772,12 +2181,67 @@ private fun RenterBookingCard(
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth()
                                 )
+                                MultipleImagePickerButton(
+                                    buttonText = "Add Handover Evidence Photos (${evidencePhotos.size})",
+                                    folder = "handover",
+                                    onUploadImage = onUploadImage,
+                                    onImagesUploaded = { urls ->
+                                        urls.forEach { url ->
+                                            if (!evidencePhotos.contains(url)) evidencePhotos.add(url)
+                                        }
+                                    }
+                                )
                                 Text(
-                                    "Physical handover verification activates the rental clock on server.",
+                                    "Physical handover verification records this inspection permanently and starts the server rental clock.",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
+                        }
+                    }
+
+                    handoverError?.let { err ->
+                        Text(err, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                    }
+
+                    if (onConfirmHandover != null) {
+                        Button(
+                            onClick = {
+                                if (!handoverSubmitting) {
+                                    handoverSubmitting = true
+                                    handoverError = null
+                                    val accList = if (accessoriesChecked) {
+                                        accessoriesText.split(",").map { it.trim() }.filter { it.isNotBlank() }
+                                    } else emptyList()
+                                    coroutineScope.launch {
+                                        onConfirmHandover(
+                                            booking.id,
+                                            qrTokenInput,
+                                            otpInput,
+                                            handoverCondition,
+                                            accList,
+                                            evidencePhotos.toList(),
+                                            serialNumberInput.trim(),
+                                            conditionNotes.trim()
+                                        ).onSuccess {
+                                            otpInput = ""
+                                            qrTokenInput = ""
+                                        }.onFailure { e ->
+                                            handoverError = e.localizedMessage ?: "Handover verification failed."
+                                        }
+                                        handoverSubmitting = false
+                                    }
+                                }
+                            },
+                            enabled = otpInput.length == 6 && qrTokenInput.isNotBlank() && !handoverSubmitting,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            if (handoverSubmitting) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                                Spacer(Modifier.width(8.dp))
+                            }
+                            Text("Confirm Physical Handover & Start Rental")
                         }
                     }
                 }
@@ -1869,8 +2333,37 @@ private fun RenterBookingCard(
                         }
                     }
                 }
-                BookingStatus.COMPLETED_RETURNED -> {
-                    Text("Rental safely returned & deposit released.", color = SuccessGreen, style = MaterialTheme.typography.labelSmall)
+                BookingStatus.RETURN_REQUESTED,
+                BookingStatus.RETURN_SCHEDULED,
+                BookingStatus.RETURN_IN_TRANSIT,
+                BookingStatus.RETURN_RECEIVED,
+                BookingStatus.RETURN_INSPECTION_PENDING,
+                BookingStatus.RETURN_INSPECTED,
+                BookingStatus.DEPOSIT_SETTLEMENT_PENDING,
+                BookingStatus.DISPUTED -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = onManageReturnWorkflow,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Rounded.FactCheck, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Manage Return, Inspection & Deposit")
+                        }
+                        if (booking.status == BookingStatus.DISPUTED) {
+                            OutlinedButton(
+                                onClick = onOpenDispute,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Open Dispute Centre")
+                            }
+                        }
+                    }
+                }
+                BookingStatus.COMPLETED, BookingStatus.COMPLETED_RETURNED -> {
+                    Text("Rental safely returned & settlement recorded.", color = SuccessGreen, style = MaterialTheme.typography.labelSmall)
                 }
                 BookingStatus.DECLINED -> {
                     Text("Declined: ${booking.declineReason}", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
@@ -1886,6 +2379,7 @@ private fun OwnerItemRow(
     item: RentalItem,
     onClick: () -> Unit = {},
     onEdit: () -> Unit = {},
+    onManageStock: () -> Unit = {},
     onDelete: () -> Unit,
     onUpdateRecentPhoto: () -> Unit = {}
 ) {
@@ -1917,8 +2411,17 @@ private fun OwnerItemRow(
             Column(modifier = Modifier.weight(1f)) {
                 Text(item.title, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
                 Text("₹${item.dailyRateInr}/day • Deposit: ₹${item.securityDepositInr} • ${item.category}", style = MaterialTheme.typography.bodySmall)
+                Text(
+                    "Stock: Avail ${item.availableStock}/${item.totalStock} • Res ${item.reservedStock} • Active ${item.activeRentalStock} • Maint ${item.underMaintenanceStock}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    val statusColor = if (item.isApprovedByAdmin) SuccessGreen else TertiaryLight
+                    val statusColor = when {
+                        item.effectiveModerationStatus.equals("APPROVED", true) && item.isApprovedByAdmin -> SuccessGreen
+                        item.effectiveModerationStatus.equals("REJECTED", true) || item.effectiveModerationStatus.equals("SUSPENDED", true) -> MaterialTheme.colorScheme.error
+                        else -> TertiaryLight
+                    }
                     Icon(
                         imageVector = if (item.isApprovedByAdmin) Icons.Rounded.CheckCircle else Icons.Rounded.HourglassTop,
                         contentDescription = null,
@@ -1927,7 +2430,7 @@ private fun OwnerItemRow(
                     )
                     Spacer(Modifier.width(4.dp))
                     Text(
-                        text = if (item.isApprovedByAdmin) "Live in Search" else "Pending Admin Approval",
+                        text = "${item.effectiveModerationStatus} • ${item.inventoryStatus}",
                         style = MaterialTheme.typography.labelSmall,
                         color = statusColor
                     )
@@ -1943,14 +2446,23 @@ private fun OwnerItemRow(
                 }
             }
 
-            IconButton(onClick = onEdit) {
-                Icon(Icons.Rounded.Edit, contentDescription = "Edit Asset", tint = MaterialTheme.colorScheme.primary)
-            }
-            IconButton(onClick = onUpdateRecentPhoto) {
-                Icon(Icons.Rounded.AddPhotoAlternate, contentDescription = "Update Condition Photo", tint = MaterialTheme.colorScheme.secondary)
-            }
-            IconButton(onClick = { showDeleteConfirm = true }) {
-                Icon(Icons.Rounded.Delete, contentDescription = "Delete Asset", tint = MaterialTheme.colorScheme.error)
+            Column(horizontalAlignment = Alignment.End) {
+                Row {
+                    IconButton(onClick = onManageStock) {
+                        Icon(Icons.Rounded.Inventory, contentDescription = "Manage Stock", tint = MaterialTheme.colorScheme.tertiary)
+                    }
+                    IconButton(onClick = onEdit) {
+                        Icon(Icons.Rounded.Edit, contentDescription = "Edit Asset", tint = MaterialTheme.colorScheme.primary)
+                    }
+                }
+                Row {
+                    IconButton(onClick = onUpdateRecentPhoto) {
+                        Icon(Icons.Rounded.AddPhotoAlternate, contentDescription = "Update Condition Photo", tint = MaterialTheme.colorScheme.secondary)
+                    }
+                    IconButton(onClick = { showDeleteConfirm = true }) {
+                        Icon(Icons.Rounded.Delete, contentDescription = "Delete Asset", tint = MaterialTheme.colorScheme.error)
+                    }
+                }
             }
         }
     }
@@ -1985,6 +2497,8 @@ fun AdminCommandScreen(
     pendingKycUsers: List<UserProfile> = emptyList(),
     disputedBookings: List<BookingRequest> = emptyList(),
     pendingApprovalItems: List<RentalItem> = emptyList(),
+    allDisputes: List<DisputeRecord> = emptyList(),
+    onResolveDisputeRecord: (suspend (disputeId: String, decision: String, approvedDeductionPaise: Long, resolutionSummary: String, settleAfter: Boolean) -> Result<Unit>)? = null,
     notifications: List<EmailNotification> = emptyList(),
     reviewsForItem: (String) -> List<ItemReview> = { emptyList() },
     onApproveKyc: (UserProfile) -> Unit,
@@ -2007,6 +2521,9 @@ fun AdminCommandScreen(
     onThemeModeChange: (com.rentsphere.app.ui.theme.AppThemeMode) -> Unit = {},
     currentLanguage: AppLanguage = LocalAppLanguage.current,
     onLanguageChange: (AppLanguage) -> Unit = {},
+    supportTickets: List<SupportTicket> = emptyList(),
+    onUpdateSupportTicket: (suspend (ticketId: String, status: String, resolutionNotes: String) -> Result<Map<String, Any>>)? = null,
+    onLoadFinancialReport: (suspend () -> Result<AdminFinancialReport>)? = null,
     onLogout: () -> Unit
 ) {
     val effectiveItems = if (allItems.isNotEmpty()) allItems else pendingApprovalItems
@@ -2020,8 +2537,11 @@ fun AdminCommandScreen(
     var selectedTab by remember { mutableIntStateOf(0) } // 0: Products, 1: Users, 2: KYC, 3: Disputes
     var showSettings by remember { mutableStateOf(false) }
     var showHelp by remember { mutableStateOf(false) }
+    var showSupportTicketsDialog by remember { mutableStateOf(false) }
+    var showFinancialReportDialog by remember { mutableStateOf(false) }
     var showNotifications by remember { mutableStateOf(false) }
     var showCreateUserDialog by remember { mutableStateOf(false) }
+    var arbitratingDispute by remember { mutableStateOf<DisputeRecord?>(null) }
 
     // KYC Rejection Dialog State
     var kycUserToReject by remember { mutableStateOf<UserProfile?>(null) }
@@ -2106,8 +2626,13 @@ fun AdminCommandScreen(
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface
+                ),
                 title = {
                     Column {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2145,8 +2670,24 @@ fun AdminCommandScreen(
                             Icon(Icons.Rounded.Notifications, contentDescription = "Notifications")
                         }
                     }
-                    IconButton(onClick = { showHelp = true }) {
-                        Icon(Icons.Rounded.SupportAgent, contentDescription = "Help & Support")
+                    if (onLoadFinancialReport != null) {
+                        IconButton(onClick = { showFinancialReportDialog = true }) {
+                            Icon(Icons.Rounded.Assessment, contentDescription = "Financial Report")
+                        }
+                    }
+                    IconButton(onClick = {
+                        if (onUpdateSupportTicket != null) showSupportTicketsDialog = true else showHelp = true
+                    }) {
+                        BadgedBox(
+                            badge = {
+                                val openCount = supportTickets.count { it.status == "OPEN" || it.status == "IN_PROGRESS" }
+                                if (openCount > 0) {
+                                    Badge { Text(openCount.coerceAtMost(99).toString()) }
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Rounded.SupportAgent, contentDescription = "Support Tickets")
+                        }
                     }
                     IconButton(onClick = { showSettings = true }) {
                         Icon(Icons.Rounded.Settings, contentDescription = "Settings")
@@ -2158,6 +2699,8 @@ fun AdminCommandScreen(
         Column(modifier = Modifier.padding(padding).fillMaxSize()) {
             ScrollableTabRow(
                 selectedTabIndex = selectedTab,
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.primary,
                 edgePadding = 12.dp
             ) {
                 Tab(
@@ -2712,7 +3255,7 @@ fun AdminCommandScreen(
                                                     Spacer(Modifier.width(8.dp))
                                                     Column(modifier = Modifier.weight(1f)) {
                                                         Text(
-                                                            "${user.kycDocumentType.ifBlank { "Government ID" }}: ${user.kycDocumentNumber}",
+                                                            "${user.kycDocumentType.ifBlank { "Government ID" }}: ${user.maskedKycNumber}",
                                                             fontWeight = FontWeight.Bold,
                                                             style = MaterialTheme.typography.bodyMedium
                                                         )
@@ -2794,8 +3337,34 @@ fun AdminCommandScreen(
                     }
 
                     3 -> {
-                        // Disputes
-                        if (disputedBookings.isEmpty()) {
+                        // Disputes (Structured Dispute Arbitration + Legacy Booking Disputes)
+                        if (allDisputes.isNotEmpty()) {
+                            items(allDisputes, key = { "adm_dsp_${it.id}" }) { dsp ->
+                                Card(modifier = Modifier.fillMaxWidth()) {
+                                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text("Dispute #${dsp.id.take(8)}: ${dsp.itemTitle.ifBlank { dsp.bookingId }}", fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                                            AssistChip(onClick = {}, label = { Text(dsp.status) })
+                                        }
+                                        Text("Category: ${dsp.category} • Claimed: ₹${dsp.claimedAmountPaise / 100}", style = MaterialTheme.typography.bodySmall)
+                                        Text("Reason: ${dsp.reason}", style = MaterialTheme.typography.bodySmall)
+                                        if (dsp.borrowerResponse.isNotBlank()) Text("Borrower: ${dsp.borrowerResponse}", style = MaterialTheme.typography.labelSmall)
+                                        if (dsp.ownerResponse.isNotBlank()) Text("Owner: ${dsp.ownerResponse}", style = MaterialTheme.typography.labelSmall)
+                                        if (dsp.status != "RESOLVED" && canResolveDisputes && onResolveDisputeRecord != null) {
+                                            Button(
+                                                onClick = { arbitratingDispute = dsp },
+                                                shape = RoundedCornerShape(10.dp),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) { Text("Arbitrate & Resolve Dispute") }
+                                        } else if (dsp.status == "RESOLVED") {
+                                            Text("Verdict: ${dsp.resolutionDecision} (${dsp.resolutionSummary})", style = MaterialTheme.typography.labelSmall, color = SuccessGreen)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (disputedBookings.isEmpty() && allDisputes.isEmpty()) {
                             item {
                                 Card(
                                     modifier = Modifier.fillMaxWidth(),
@@ -2809,7 +3378,7 @@ fun AdminCommandScreen(
                                     }
                                 }
                             }
-                        } else {
+                        } else if (allDisputes.isEmpty()) {
                             items(disputedBookings, key = { it.id }) { booking ->
                                 Card(modifier = Modifier.fillMaxWidth()) {
                                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2846,6 +3415,17 @@ fun AdminCommandScreen(
         }
     }
 
+    arbitratingDispute?.let { targetDsp ->
+        AdminDisputeArbitrationDialog(
+            dispute = targetDsp,
+            onResolve = { dId, dec, deduct, sum, settle ->
+                onResolveDisputeRecord?.invoke(dId, dec, deduct, sum, settle)
+                    ?: Result.failure(IllegalStateException("Arbitration handler unavailable"))
+            },
+            onDismiss = { arbitratingDispute = null }
+        )
+    }
+
     if (showSettings) {
         AppSettingsDialog(
             user = adminUser,
@@ -2860,6 +3440,19 @@ fun AdminCommandScreen(
     }
     if (showHelp) {
         HelpSupportDialog(user = adminUser, onDismiss = { showHelp = false }, onSubmitTicket = onSubmitTicket)
+    }
+    if (showSupportTicketsDialog && onUpdateSupportTicket != null) {
+        AdminSupportTicketsDialog(
+            tickets = supportTickets,
+            onUpdateTicket = onUpdateSupportTicket,
+            onDismiss = { showSupportTicketsDialog = false }
+        )
+    }
+    if (showFinancialReportDialog && onLoadFinancialReport != null) {
+        AdminFinancialReportDialog(
+            onLoadReport = onLoadFinancialReport,
+            onDismiss = { showFinancialReportDialog = false }
+        )
     }
     if (showNotifications) {
         NotificationHistoryDialog(
@@ -3178,26 +3771,40 @@ fun DashboardMetricCard(
     modifier: Modifier = Modifier
 ) {
     Card(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
         modifier = modifier
     ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(
                     modifier = Modifier
-                        .size(32.dp)
+                        .size(34.dp)
                         .clip(CircleShape)
-                        .background(tint.copy(alpha = 0.15f)),
+                        .background(tint.copy(alpha = 0.14f)),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(18.dp))
                 }
                 Spacer(Modifier.width(8.dp))
-                Text(title, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                Text(
+                    title,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
-            Text(value, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.ExtraBold, color = MaterialTheme.colorScheme.onSurface)
+            Text(
+                value,
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.ExtraBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }
@@ -3254,11 +3861,19 @@ fun SuperAdminCommandScreen(
     onThemeModeChange: (com.rentsphere.app.ui.theme.AppThemeMode) -> Unit = {},
     currentLanguage: AppLanguage = LocalAppLanguage.current,
     onLanguageChange: (AppLanguage) -> Unit = {},
+    supportTickets: List<SupportTicket> = emptyList(),
+    onUpdateSupportTicket: (suspend (ticketId: String, status: String, resolutionNotes: String) -> Result<Map<String, Any>>)? = null,
+    onLoadFinancialReport: (suspend () -> Result<AdminFinancialReport>)? = null,
+    onLoadPlatformConfig: (suspend () -> Result<PlatformConfigRecord>)? = null,
+    onUpdatePlatformConfig: (suspend (config: PlatformConfigRecord, reason: String) -> Result<PlatformConfigRecord>)? = null,
     onLogout: () -> Unit
 ) {
     var selectedTab by remember { mutableIntStateOf(0) } // 0: Admins, 1: Audit Tracker, 2: Master KYC, 3: Catalog, 4: Disputes
     var showSettings by remember { mutableStateOf(false) }
     var showHelp by remember { mutableStateOf(false) }
+    var showSupportTicketsDialog by remember { mutableStateOf(false) }
+    var showFinancialReportDialog by remember { mutableStateOf(false) }
+    var showPlatformConfigDialog by remember { mutableStateOf(false) }
     var showNotifications by remember { mutableStateOf(false) }
 
     // User Creation Dialog State
@@ -3393,7 +4008,7 @@ fun SuperAdminCommandScreen(
     var editItemRate by remember { mutableStateOf("1200") }
     var editItemDeposit by remember { mutableStateOf("5000") }
     var editItemScope by remember { mutableStateOf(GeoScope.NATIONAL) }
-    var editItemCity by remember { mutableStateOf("Bengaluru") }
+    var editItemCity by remember { mutableStateOf("") }
 
     // Root Booking Override & Delete States
     var bookingToOverride by remember { mutableStateOf<BookingRequest?>(null) }
@@ -3598,8 +4213,13 @@ fun SuperAdminCommandScreen(
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface
+                ),
                 title = {
                     Column {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -3619,6 +4239,16 @@ fun SuperAdminCommandScreen(
                         currentLanguage = currentLanguage,
                         onLanguageChange = onLanguageChange
                     )
+                    if (onLoadPlatformConfig != null && onUpdatePlatformConfig != null) {
+                        IconButton(onClick = { showPlatformConfigDialog = true }) {
+                            Icon(Icons.Rounded.Tune, contentDescription = "Platform Configuration", tint = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                    if (onLoadFinancialReport != null) {
+                        IconButton(onClick = { showFinancialReportDialog = true }) {
+                            Icon(Icons.Rounded.Assessment, contentDescription = "Financial Report")
+                        }
+                    }
                     IconButton(onClick = { showBroadcastDialog = true }) {
                         Icon(Icons.Rounded.Campaign, contentDescription = "Platform Broadcast Announcement", tint = MaterialTheme.colorScheme.tertiary)
                     }
@@ -3633,8 +4263,19 @@ fun SuperAdminCommandScreen(
                             Icon(Icons.Rounded.Notifications, contentDescription = "Notifications")
                         }
                     }
-                    IconButton(onClick = { showHelp = true }) {
-                        Icon(Icons.Rounded.SupportAgent, contentDescription = "Help & Support")
+                    IconButton(onClick = {
+                        if (onUpdateSupportTicket != null) showSupportTicketsDialog = true else showHelp = true
+                    }) {
+                        BadgedBox(
+                            badge = {
+                                val openCount = supportTickets.count { it.status == "OPEN" || it.status == "IN_PROGRESS" }
+                                if (openCount > 0) {
+                                    Badge { Text(openCount.coerceAtMost(99).toString()) }
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Rounded.SupportAgent, contentDescription = "Support Tickets")
+                        }
                     }
                     IconButton(onClick = { showSettings = true }) {
                         Icon(Icons.Rounded.Settings, contentDescription = "Settings")
@@ -3646,6 +4287,8 @@ fun SuperAdminCommandScreen(
         Column(modifier = Modifier.padding(padding).fillMaxSize()) {
             ScrollableTabRow(
                 selectedTabIndex = selectedTab,
+                containerColor = MaterialTheme.colorScheme.surface,
+                contentColor = MaterialTheme.colorScheme.primary,
                 edgePadding = 12.dp
             ) {
                 Tab(
@@ -4593,7 +5236,7 @@ fun SuperAdminCommandScreen(
                                                     Icon(Icons.Rounded.Badge, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                                                     Spacer(Modifier.width(8.dp))
                                                     Column(modifier = Modifier.weight(1f)) {
-                                                        Text("${user.kycDocumentType.ifBlank { "ID" }}: ${user.kycDocumentNumber}", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
+                                                        Text("${user.kycDocumentType.ifBlank { "ID" }}: ${user.maskedKycNumber}", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodyMedium)
                                                         Text("Submitted proof", style = MaterialTheme.typography.labelSmall)
                                                     }
                                                     if (user.kycDocumentImageUrl.isNotBlank()) {
@@ -5094,7 +5737,7 @@ fun SuperAdminCommandScreen(
                                             }
                                         }
 
-                                        // Revealed Root Handover OTPs
+                                        // Server-Hashed Challenge Notice (Never stored in plaintext)
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -5107,8 +5750,13 @@ fun SuperAdminCommandScreen(
                                                 Row(modifier = Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                                     Icon(Icons.Rounded.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(14.dp))
                                                     Spacer(Modifier.width(6.dp))
-                                                    Text("Pickup OTP: ", style = MaterialTheme.typography.labelSmall)
-                                                    Text(booking.pickupOtp, fontWeight = FontWeight.ExtraBold, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                                    Text(
+                                                        if (booking.actualHandoverAt > 0L) "Pickup: Verified"
+                                                        else "Pickup: Server-Hashed OTP",
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.primary
+                                                    )
                                                 }
                                             }
                                             Card(
@@ -5119,8 +5767,13 @@ fun SuperAdminCommandScreen(
                                                 Row(modifier = Modifier.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                                     Icon(Icons.Rounded.LockReset, contentDescription = null, tint = MaterialTheme.colorScheme.secondary, modifier = Modifier.size(14.dp))
                                                     Spacer(Modifier.width(6.dp))
-                                                    Text("Return OTP: ", style = MaterialTheme.typography.labelSmall)
-                                                    Text(booking.returnOtp, fontWeight = FontWeight.ExtraBold, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
+                                                    Text(
+                                                        if (booking.returnReceivedAt > 0L) "Return: Verified"
+                                                        else "Return: Server-Hashed OTP",
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.secondary
+                                                    )
                                                 }
                                             }
                                         }
@@ -6207,7 +6860,7 @@ fun SuperAdminCommandScreen(
                                 }
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                     Text("Document Number:", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                    Text(profileUser.kycDocumentNumber.ifBlank { "Not Submitted" }, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
+                                    Text(profileUser.maskedKycNumber.ifBlank { "Not Submitted" }, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
                                 }
                                 if (profileUser.kycRejectionReason.isNotBlank()) {
                                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -7302,7 +7955,7 @@ fun SuperAdminCommandScreen(
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Asset: ${booking.itemTitle}", fontWeight = FontWeight.Bold)
                     Text("Current Status: ${booking.status.displayTitle}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text("Pickup OTP: ${booking.pickupOtp} • Return OTP: ${booking.returnOtp}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+                    Text("Handover Verification: Server-hashed single-use challenge (OTPs are never stored in plaintext)", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
 
                     Text("Select Target State Override:", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelSmall)
                     val overrideStatuses = listOf(
@@ -7459,6 +8112,26 @@ fun SuperAdminCommandScreen(
     }
     if (showHelp) {
         HelpSupportDialog(user = superAdminUser, onDismiss = { showHelp = false }, onSubmitTicket = onSubmitTicket)
+    }
+    if (showSupportTicketsDialog && onUpdateSupportTicket != null) {
+        AdminSupportTicketsDialog(
+            tickets = supportTickets,
+            onUpdateTicket = onUpdateSupportTicket,
+            onDismiss = { showSupportTicketsDialog = false }
+        )
+    }
+    if (showFinancialReportDialog && onLoadFinancialReport != null) {
+        AdminFinancialReportDialog(
+            onLoadReport = onLoadFinancialReport,
+            onDismiss = { showFinancialReportDialog = false }
+        )
+    }
+    if (showPlatformConfigDialog && onLoadPlatformConfig != null && onUpdatePlatformConfig != null) {
+        SuperAdminPlatformConfigDialog(
+            onLoadConfig = onLoadPlatformConfig,
+            onSaveConfig = onUpdatePlatformConfig,
+            onDismiss = { showPlatformConfigDialog = false }
+        )
     }
     if (showNotifications) {
         NotificationHistoryDialog(
@@ -7638,8 +8311,8 @@ fun CreateUserAccountDialog(
     var isPasswordVisible by remember { mutableStateOf(false) }
     var phone by remember { mutableStateOf("") }
     var selectedRole by remember { mutableStateOf(UserRole.TAKER) }
-    var city by remember { mutableStateOf("Bengaluru") }
-    var state by remember { mutableStateOf("Karnataka") }
+    var city by remember { mutableStateOf("") }
+    var state by remember { mutableStateOf("") }
     var postalPinCode by remember { mutableStateOf("") }
     var detectedPinLocation by remember { mutableStateOf<String?>(null) }
     var address by remember { mutableStateOf("") }

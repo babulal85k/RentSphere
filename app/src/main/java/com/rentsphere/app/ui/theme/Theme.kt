@@ -12,7 +12,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.compositionLocalOf
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
@@ -38,7 +37,17 @@ private val LightColorScheme = lightColorScheme(
     onSurface = OnSurfaceLight,
     surfaceVariant = SurfaceVariantLight,
     onSurfaceVariant = OnSurfaceVariantLight,
-    outline = OutlineLight
+    surfaceContainerLowest = SurfaceLight,
+    surfaceContainerLow = SurfaceLight,
+    surfaceContainer = BackgroundLight,
+    surfaceContainerHigh = SurfaceVariantLight,
+    surfaceContainerHighest = SurfaceVariantLight,
+    outline = OutlineLight,
+    outlineVariant = OutlineVariantLight,
+    error = ErrorRed,
+    onError = OnPrimaryLight,
+    errorContainer = ErrorContainerLight,
+    onErrorContainer = OnErrorContainerLight
 )
 
 private val DarkColorScheme = darkColorScheme(
@@ -60,7 +69,15 @@ private val DarkColorScheme = darkColorScheme(
     onSurface = OnSurfaceDark,
     surfaceVariant = SurfaceVariantDark,
     onSurfaceVariant = OnSurfaceVariantDark,
-    outline = OutlineDark
+    surfaceContainerLowest = BackgroundDark,
+    surfaceContainerLow = SurfaceDark,
+    surfaceContainer = SurfaceDark,
+    surfaceContainerHigh = SurfaceVariantDark,
+    surfaceContainerHighest = SurfaceVariantDark,
+    outline = OutlineDark,
+    outlineVariant = OutlineVariantDark,
+    error = ErrorRed,
+    onError = OnPrimaryLight
 )
 
 enum class AppThemeMode(val title: String) {
@@ -69,11 +86,11 @@ enum class AppThemeMode(val title: String) {
     DARK("Dark Mode")
 }
 
-val LocalThemeMode = compositionLocalOf { AppThemeMode.SYSTEM }
+val LocalThemeMode = compositionLocalOf { AppThemeMode.LIGHT }
 
 @Composable
 fun RentSphereTheme(
-    themeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    themeMode: AppThemeMode = AppThemeMode.LIGHT,
     language: AppLanguage = AppLanguage.ENGLISH,
     dynamicColor: Boolean = false,
     content: @Composable () -> Unit
@@ -97,8 +114,9 @@ fun RentSphereTheme(
     if (!view.isInEditMode) {
         SideEffect {
             val window = (view.context as? Activity)?.window ?: return@SideEffect
-            window.statusBarColor = colorScheme.background.toArgb()
-            WindowCompat.getInsetsController(window, view).isAppearanceLightStatusBars = !darkTheme
+            val controller = WindowCompat.getInsetsController(window, view)
+            controller.isAppearanceLightStatusBars = !darkTheme
+            controller.isAppearanceLightNavigationBars = !darkTheme
         }
     }
 
@@ -109,6 +127,7 @@ fun RentSphereTheme(
         MaterialTheme(
             colorScheme = colorScheme,
             typography = Typography,
+            shapes = RentSphereShapes,
             content = content
         )
     }

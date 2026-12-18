@@ -38,13 +38,15 @@ fun NotificationHistoryDialog(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 32.dp)
+                .padding(bottom = 24.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -78,8 +80,8 @@ fun NotificationHistoryDialog(
             }
             Spacer(Modifier.height(4.dp))
             Text(
-                if (onNotificationClick != null) "Tap any alert to jump directly to its page, or copy OTPs"
-                else "Tap any alert to view full details, copy OTPs, or dismiss",
+                if (onNotificationClick != null) "Tap any alert to jump directly to its booking or update"
+                else "Tap any alert to view full details or dismiss",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -87,33 +89,11 @@ fun NotificationHistoryDialog(
             Spacer(Modifier.height(16.dp))
 
             if (notifications.isEmpty()) {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(28.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Icon(
-                            Icons.Rounded.NotificationsNone,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(44.dp)
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        Text("No Notifications", fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            "When you book, approve, decline, or return items, real-time alerts will appear here.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
+                RentSphereEmptyState(
+                    icon = Icons.Rounded.NotificationsNone,
+                    title = "No Notifications",
+                    description = "When you book, approve, decline, or return items, real-time alerts will appear here."
+                )
             } else {
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(10.dp),

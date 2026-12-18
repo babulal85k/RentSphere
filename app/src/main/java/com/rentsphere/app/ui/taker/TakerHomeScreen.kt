@@ -1,7 +1,8 @@
-package com.rentsphere.app.ui.taker
+﻿package com.rentsphere.app.ui.taker
 
 import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -29,1196 +30,93 @@ import com.rentsphere.app.data.model.*
 import com.rentsphere.app.ui.common.AppSettingsDialog
 import com.rentsphere.app.ui.common.AppLanguage
 import com.rentsphere.app.ui.common.AppStrings
+import com.rentsphere.app.ui.common.BookingLifecycleMapper
+import com.rentsphere.app.ui.common.BookingLifecycleStepper
+import com.rentsphere.app.ui.common.DisputeCentreDialog
 import com.rentsphere.app.ui.common.HelpSupportDialog
 import com.rentsphere.app.ui.common.ItemReviewsDialog
 import com.rentsphere.app.ui.common.LocalAppLanguage
 import com.rentsphere.app.ui.common.NotificationHistoryDialog
+import com.rentsphere.app.ui.common.RentSphereEmptyState
+import com.rentsphere.app.ui.common.RentSphereStatusPill
 import com.rentsphere.app.ui.common.SingleImagePickerButton
+import com.rentsphere.app.ui.common.StatusTone
 import com.rentsphere.app.ui.common.TopBarLanguageToggle
 import com.rentsphere.app.ui.common.getLocalizedName
 import com.rentsphere.app.ui.common.getLocalizedTitle
 import com.rentsphere.app.ui.common.tr
+import com.rentsphere.app.ui.theme.RentSphereSpacing
 import com.rentsphere.app.ui.theme.SuccessGreen
 import com.rentsphere.app.ui.theme.TertiaryLight
-
-@OptIn(ExperimentalMaterial3Api::class)
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 @Composable
-fun TakerHomeScreen(
-    user: UserProfile,
-    allItems: List<RentalItem>,
-    userBookings: List<BookingRequest> = emptyList(),
-    notifications: List<EmailNotification> = emptyList(),
-    reviewsForItem: (String) -> List<ItemReview> = { emptyList() },
-    onBookItem: (RentalItem, GeoScope, Int, Int, DeliveryPartner?) -> Unit,
-    onBookItemAdv: ((RentalItem, GeoScope, Int, Int, DeliveryPartner?, String, Long, Long, String, String) -> Unit)? = null,
-    onExtendRental: (BookingRequest, Int, Int) -> Unit = { _, _, _ -> },
-    onRequestEarlyReturn: (BookingRequest, String, String?) -> Unit = { _, _, _ -> },
-    onRequestRecentPhoto: (BookingRequest) -> Unit = {},
-    onUploadImage: (suspend (Uri, String) -> Result<String>)? = null,
-    onSubmitReview: (String, Int, String) -> Unit = { _, _, _ -> },
-    onSubmitTicket: (String, String, String) -> Unit = { _, _, _ -> },
-    onSubmitKyc: (String, String, String) -> Unit = { _, _, _ -> },
-    onUpdateLocation: (String, String, Double, Double) -> Unit = { _, _, _, _ -> },
-    onUpdateProfile: (name: String, phone: String, email: String, city: String, state: String, address: String, bio: String, photoUrl: String) -> Unit = { _, _, _, _, _, _, _, _ -> },
-    onDeleteAccount: () -> Unit = {},
-    onDeleteNotification: (String) -> Unit = {},
-    onClearAllNotifications: () -> Unit = {},
-    currentThemeMode: com.rentsphere.app.ui.theme.AppThemeMode = com.rentsphere.app.ui.theme.LocalThemeMode.current,
-    onThemeModeChange: (com.rentsphere.app.ui.theme.AppThemeMode) -> Unit = {},
-    currentLanguage: AppLanguage = LocalAppLanguage.current,
-    onLanguageChange: (AppLanguage) -> Unit = {},
-    onLogout: () -> Unit
-) {
-    var selectedScope by remember { mutableStateOf(GeoScope.HYPER_LOCAL) }
-    var searchQuery by remember { mutableStateOf("") }
-    var selectedCategory by remember { mutableStateOf("All") }
-    var sortByPriceAsc by remember { mutableStateOf<Boolean?>(null) } // null: default, true: low to high, false: high to low
-    var selectedDetailItem by remember { mutableStateOf<RentalItem?>(null) }
-    var itemToBook by remember { mutableStateOf<RentalItem?>(null) }
-    var reviewItemTarget by remember { mutableStateOf<RentalItem?>(null) }
-    var openReviewInWriteMode by remember { mutableStateOf(false) }
-
-    // Dialog sheets
-    var showSettings by remember { mutableStateOf(false) }
-    var showHelp by remember { mutableStateOf(false) }
-    var showNotifications by remember { mutableStateOf(false) }
-    var showOptionsMenu by remember { mutableStateOf(false) }
-
-    // Delivery Location PIN Selection
-    var customerPinCode by remember { mutableStateOf("560001") }
-    var showPinSelectorDialog by remember { mutableStateOf(false) }
-
-    val categories = listOf("All", "Cameras", "Drones", "Electronics", "Audio & Sound", "Tools", "Mobility", "Camping")
-
-    val filteredItems = remember(allItems, user, selectedScope, searchQuery, selectedCategory, sortByPriceAsc) {
-        val tokens = searchQuery.trim().split("\\s+".toRegex()).filter { it.isNotBlank() }
-
-        val list = allItems.filter { item ->
-            val scopeMatch = GeoAvailabilityEngine.isEligibleForScope(item, user, selectedScope)
-            val categoryMatch = selectedCategory == "All" || item.category.equals(selectedCategory, ignoreCase = true)
-
-            val searchMatch = if (tokens.isEmpty()) {
-                true
-            } else {
-                tokens.all { token ->
-                    item.title.contains(token, ignoreCase = true) ||
-                            item.category.contains(token, ignoreCase = true) ||
-                            item.description.contains(token, ignoreCase = true) ||
-                            item.city.contains(token, ignoreCase = true) ||
-                            item.state.contains(token, ignoreCase = true) ||
-                            item.ownerName.contains(token, ignoreCase = true)
-                }
-            }
-
-            scopeMatch && categoryMatch && searchMatch
-        }
-
-        when (sortByPriceAsc) {
-            true -> list.sortedBy { it.dailyRateInr }
-            false -> list.sortedByDescending { it.dailyRateInr }
-            null -> list
-        }
-    }
-
-    val serviceabilityMap = remember(filteredItems, customerPinCode, user) {
-        filteredItems.associate { item ->
-            item.id to ProductServiceabilityEngine.evaluate(
-                item = item,
-                customerPin = customerPinCode,
-                customerLat = user.latitude,
-                customerLon = user.longitude,
-                customerDistrict = user.city,
-                customerState = user.state
-            )
-        }
-    }
-
-    val groupedProducts = remember(filteredItems, serviceabilityMap) {
-        ProductServiceabilityEngine.sortAndGroupProducts(filteredItems, serviceabilityMap)
-    }
-
-    var selectedTab by remember { mutableIntStateOf(0) } // 0: Available to Rent, 1: My Bookings
-    var selectedBookingFilter by remember { mutableStateOf("All") }
-    val bookingFilters = listOf("All", "Active", "Pending", "Completed", "Disputed")
-
-    val activeBookingsCount = remember(userBookings) {
-        userBookings.count {
-            it.status == BookingStatus.ACTIVE_IN_USE ||
-            it.status == BookingStatus.APPROVED_AWAITING_PICKUP ||
-            it.status == BookingStatus.PENDING_APPROVAL
-        }
-    }
-
-    val displayedBookings = remember(userBookings, selectedBookingFilter) {
-        when (selectedBookingFilter) {
-            "Active" -> userBookings.filter {
-                it.status == BookingStatus.ACTIVE_IN_USE ||
-                it.status == BookingStatus.APPROVED_AWAITING_PICKUP
-            }
-            "Pending" -> userBookings.filter { it.status == BookingStatus.PENDING_APPROVAL }
-            "Completed" -> userBookings.filter { it.status == BookingStatus.COMPLETED_RETURNED }
-            "Disputed" -> userBookings.filter { it.status == BookingStatus.DISPUTED }
-            else -> userBookings
-        }
-    }
-
-    val detailItem = selectedDetailItem
-    if (detailItem != null) {
-        ItemDetailScreen(
-            item = detailItem,
-            user = user,
-            initialScope = selectedScope,
-            reviews = reviewsForItem(detailItem.id),
-            onDismiss = { selectedDetailItem = null },
-            onConfirmBooking = { days, delayStart, partner, scope ->
-                onBookItem(detailItem, scope, days, delayStart, partner)
-                selectedDetailItem = null
-            },
-            onConfirmBookingAdv = { mode, periods, startMs, endMs, partner, scope, returnMethod, paymentMethod ->
-                if (onBookItemAdv != null) {
-                    onBookItemAdv(detailItem, scope, periods, 0, partner, mode, startMs, endMs, returnMethod, paymentMethod)
-                } else {
-                    onBookItem(detailItem, scope, periods, 0, partner)
-                }
-                selectedDetailItem = null
-            },
-            onSubmitReview = { rating, comment ->
-                onSubmitReview(detailItem.id, rating, comment)
-            }
-        )
-        return
-    }
-
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("RentSphere".tr(currentLanguage), fontWeight = FontWeight.ExtraBold)
-                            Spacer(Modifier.width(6.dp))
-                            Badge(
-                                containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                            ) { Text(AppStrings.roleBorrower(currentLanguage)) }
-                        }
-                        Text(
-                            "${user.city}, ${user.state} • ${selectedScope.getLocalizedTitle(currentLanguage)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                },
-                actions = {
-                    TopBarLanguageToggle(
-                        currentLanguage = currentLanguage,
-                        onLanguageChange = onLanguageChange
-                    )
-                    // Notifications Tray Button with Live Count Badge
-                    IconButton(onClick = { showNotifications = true }) {
-                        BadgedBox(
-                            badge = {
-                                if (notifications.isNotEmpty()) {
-                                    Badge(
-                                        containerColor = MaterialTheme.colorScheme.error,
-                                        contentColor = MaterialTheme.colorScheme.onError
-                                    ) { Text(notifications.size.coerceAtMost(99).toString()) }
-                                }
-                            }
-                        ) {
-                            Icon(Icons.Rounded.Notifications, contentDescription = "Notifications")
-                        }
-                    }
-
-                    // SphereBot 24/7 AI Assistant Shortcut
-                    IconButton(onClick = { showHelp = true }) {
-                        Icon(Icons.Rounded.SmartToy, contentDescription = "SphereBot AI Help", tint = MaterialTheme.colorScheme.primary)
-                    }
-
-                    // Upgraded Action Overflow Menu
-                    Box {
-                        IconButton(onClick = { showOptionsMenu = true }) {
-                            Icon(Icons.Rounded.MoreVert, contentDescription = "More Options")
-                        }
-
-                        DropdownMenu(
-                            expanded = showOptionsMenu,
-                            onDismissRequest = { showOptionsMenu = false },
-                            shape = RoundedCornerShape(16.dp),
-                            modifier = Modifier.widthIn(min = 220.dp)
-                        ) {
-                            // User Info Card Header
-                            DropdownMenuItem(
-                                text = {
-                                    Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                                        Text(
-                                            user.fullName.ifBlank { "User Account" },
-                                            style = MaterialTheme.typography.titleSmall,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        Text(
-                                            user.effectiveEmail.ifBlank { user.effectivePhone }.ifBlank { "Borrower Member" },
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                },
-                                onClick = {
-                                    showOptionsMenu = false
-                                    showSettings = true
-                                },
-                                leadingIcon = {
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = MaterialTheme.colorScheme.primaryContainer,
-                                        modifier = Modifier.size(36.dp)
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Text(
-                                                user.fullName.take(1).uppercase().ifBlank { "U" },
-                                                fontWeight = FontWeight.Bold,
-                                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                                            )
-                                        }
-                                    }
-                                }
-                            )
-
-                            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-
-                            // Delivery Location / PIN Selector
-                            DropdownMenuItem(
-                                text = { Text(if (currentLanguage == AppLanguage.HINDI) "डिलीवरी पिन ($customerPinCode)" else "Delivery PIN ($customerPinCode)") },
-                                onClick = {
-                                    showOptionsMenu = false
-                                    showPinSelectorDialog = true
-                                },
-                                leadingIcon = {
-                                    Icon(Icons.Rounded.PinDrop, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                                }
-                            )
-
-                            // Profile & App Settings
-                            DropdownMenuItem(
-                                text = { Text("Account & Settings".tr(currentLanguage)) },
-                                onClick = {
-                                    showOptionsMenu = false
-                                    showSettings = true
-                                },
-                                leadingIcon = {
-                                    Icon(Icons.Rounded.Settings, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                                }
-                            )
-
-                            // SphereBot AI & FAQ
-                            DropdownMenuItem(
-                                text = { Text("SphereBot AI Help & FAQ".tr(currentLanguage)) },
-                                onClick = {
-                                    showOptionsMenu = false
-                                    showHelp = true
-                                },
-                                leadingIcon = {
-                                    Icon(Icons.Rounded.SupportAgent, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
-                                }
-                            )
-
-                            // Theme Toggle Menu item
-                            val isDark = currentThemeMode == com.rentsphere.app.ui.theme.AppThemeMode.DARK
-                            DropdownMenuItem(
-                                text = {
-                                    Text(if (isDark) (if (currentLanguage == AppLanguage.HINDI) "लाइट मोड में बदलें" else "Switch to Light Mode") else (if (currentLanguage == AppLanguage.HINDI) "डार्क मोड में बदलें" else "Switch to Dark Mode"))
-                                },
-                                onClick = {
-                                    showOptionsMenu = false
-                                    onThemeModeChange(
-                                        if (isDark) com.rentsphere.app.ui.theme.AppThemeMode.LIGHT
-                                        else com.rentsphere.app.ui.theme.AppThemeMode.DARK
-                                    )
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        if (isDark) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.tertiary
-                                    )
-                                }
-                            )
-
-                            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
-
-                            // Sign Out
-                            DropdownMenuItem(
-                                text = {
-                                    Text("Sign Out".tr(currentLanguage), color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
-                                },
-                                onClick = {
-                                    showOptionsMenu = false
-                                    onLogout()
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        Icons.AutoMirrored.Rounded.Logout,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.error
-                                    )
-                                }
-                            )
-                        }
-                    }
-                }
-            )
-        }
-    ) { padding ->
-        Column(
-            modifier = Modifier
-                .padding(padding)
-                .fillMaxSize()
-        ) {
-            if (user.isReKycRequired) {
-                Card(
-                    shape = RoundedCornerShape(12.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp)
-                        .clickable { showSettings = true }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Rounded.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error)
-                        Spacer(Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Re-KYC Verification Required", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onErrorContainer)
-                            Text(
-                                user.kycRejectionReason.ifBlank { "Admin has requested updated identity documents. Tap to complete Re-KYC." },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onErrorContainer
-                            )
-                        }
-                        Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = MaterialTheme.colorScheme.onErrorContainer)
-                    }
-                }
-            }
-
-            // Primary Tabs: Available to Rent vs My Bookings
-            PrimaryTabRow(
-                selectedTabIndex = selectedTab,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Tab(
-                    selected = selectedTab == 0,
-                    onClick = { selectedTab = 0 },
-                    icon = { Icon(Icons.Rounded.Storefront, contentDescription = null, modifier = Modifier.size(20.dp)) },
-                    text = { Text("${AppStrings.tabAvailableToRent(currentLanguage)} (${filteredItems.size})") }
-                )
-                Tab(
-                    selected = selectedTab == 1,
-                    onClick = { selectedTab = 1 },
-                    icon = {
-                        BadgedBox(
-                            badge = {
-                                if (activeBookingsCount > 0) {
-                                    Badge { Text("$activeBookingsCount") }
-                                }
-                            }
-                        ) {
-                            Icon(Icons.AutoMirrored.Rounded.Assignment, contentDescription = null, modifier = Modifier.size(20.dp))
-                        }
-                    },
-                    text = { Text("${AppStrings.tabMyBookings(currentLanguage)} (${userBookings.size})") }
-                )
-            }
-
-            when (selectedTab) {
-                0 -> {
-                    // Delivery Location Banner ("Delivering to [PIN CODE]")
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { showPinSelectorDialog = true },
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                Icons.Rounded.LocationOn,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                if (currentLanguage == AppLanguage.HINDI) "डिलीवरी स्थान: $customerPinCode" else "Delivering to $customerPinCode",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            val pinLookup = IndianPinCodeDirectory.lookup(customerPinCode)
-                            if (pinLookup != null) {
-                                Text(
-                                    " • ${pinLookup.city}, ${pinLookup.state}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false)
-                                )
-                            }
-                            Spacer(Modifier.weight(1f))
-                            Text(
-                                "Change",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-
-                    // Delivery Location PIN Selection Dialog
-                    if (showPinSelectorDialog) {
-                        var tempPin by remember { mutableStateOf(customerPinCode) }
-                        var pinSuggestions by remember { mutableStateOf(IndianPinCodeDirectory.search(customerPinCode, 5)) }
-
-                        AlertDialog(
-                            onDismissRequest = { showPinSelectorDialog = false },
-                            icon = { Icon(Icons.Rounded.PinDrop, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
-                            title = { Text("Select Delivery Location") },
-                            text = {
-                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    Text(
-                                        "Enter your 6-digit Indian PIN code to evaluate real-time delivery coverage and store pickup options.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    OutlinedTextField(
-                                        value = tempPin,
-                                        onValueChange = {
-                                            if (it.length <= 6 && it.all { char -> char.isDigit() }) {
-                                                tempPin = it
-                                                pinSuggestions = IndianPinCodeDirectory.search(it, 5)
-                                            }
-                                        },
-                                        label = { Text("6-Digit Indian PIN Code") },
-                                        placeholder = { Text("e.g. 560001, 110001, 400001") },
-                                        singleLine = true,
-                                        shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-
-                                    val lookup = IndianPinCodeDirectory.lookup(tempPin)
-                                    if (lookup != null) {
-                                        Surface(
-                                            shape = RoundedCornerShape(10.dp),
-                                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
-                                            modifier = Modifier.fillMaxWidth()
-                                        ) {
-                                            Row(
-                                                modifier = Modifier.padding(12.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Icon(
-                                                    Icons.Rounded.LocationCity,
-                                                    contentDescription = null,
-                                                    tint = MaterialTheme.colorScheme.primary,
-                                                    modifier = Modifier.size(24.dp)
-                                                )
-                                                Spacer(Modifier.width(10.dp))
-                                                Column {
-                                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                                        Text(
-                                                            "City: ",
-                                                            style = MaterialTheme.typography.labelMedium,
-                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                        )
-                                                        Text(
-                                                            lookup.city,
-                                                            fontWeight = FontWeight.Bold,
-                                                            style = MaterialTheme.typography.titleMedium,
-                                                            color = MaterialTheme.colorScheme.primary
-                                                        )
-                                                    }
-                                                    Text(
-                                                        "${lookup.district}, ${lookup.state} (${lookup.hubName})",
-                                                        style = MaterialTheme.typography.bodySmall,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    if (pinSuggestions.isNotEmpty()) {
-                                        Text("Quick Select Area:", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            items(pinSuggestions) { pinInfo ->
-                                                SuggestionChip(
-                                                    onClick = {
-                                                        tempPin = pinInfo.pinCode
-                                                        customerPinCode = pinInfo.pinCode
-                                                        showPinSelectorDialog = false
-                                                    },
-                                                    label = { Text("${pinInfo.pinCode} (${pinInfo.city})", style = MaterialTheme.typography.labelSmall) }
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            },
-                            confirmButton = {
-                                Button(
-                                    onClick = {
-                                        if (IndianPinCodeDirectory.isValid(tempPin)) {
-                                            customerPinCode = tempPin
-                                            showPinSelectorDialog = false
-                                        }
-                                    },
-                                    enabled = IndianPinCodeDirectory.isValid(tempPin)
-                                ) {
-                                    Text("Apply PIN")
-                                }
-                            },
-                            dismissButton = {
-                                TextButton(onClick = { showPinSelectorDialog = false }) {
-                                    Text("Cancel")
-                                }
-                            }
-                        )
-                    }
-
-                    // Search Bar with Clean Pill Shape & TravelExplore Icon
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        placeholder = {
-                            Text(
-                                AppStrings.searchHint(currentLanguage),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
-                            )
-                        },
-                        leadingIcon = {
-                            Box(
-                                modifier = Modifier
-                                    .padding(start = 6.dp)
-                                    .size(36.dp)
-                                    .clip(CircleShape)
-                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    Icons.Rounded.TravelExplore,
-                                    contentDescription = "Search & Explore",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        },
-                        trailingIcon = {
-                            if (searchQuery.isNotBlank()) {
-                                IconButton(onClick = { searchQuery = "" }) {
-                                    Icon(
-                                        Icons.Rounded.Cancel,
-                                        contentDescription = "Clear search",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                            }
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(24.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = MaterialTheme.colorScheme.surface,
-                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
-                            focusedBorderColor = MaterialTheme.colorScheme.primary,
-                            unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 8.dp)
-                    )
-
-                    // Category & Sort Controls Row with Improved Spacing
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        LazyRow(
-                            modifier = Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            items(items = categories) { cat: String ->
-                                FilterChip(
-                                    selected = selectedCategory == cat,
-                                    onClick = { selectedCategory = cat },
-                                    label = { Text(cat.tr(currentLanguage), style = MaterialTheme.typography.labelMedium) },
-                                    shape = RoundedCornerShape(12.dp),
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                        selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                                    )
-                                )
-                            }
-                        }
-
-                        Spacer(Modifier.width(8.dp))
-
-                        // Price Sorting Chip
-                        AssistChip(
-                            onClick = {
-                                sortByPriceAsc = when (sortByPriceAsc) {
-                                    null -> true
-                                    true -> false
-                                    false -> null
-                                }
-                            },
-                            label = {
-                                Text(
-                                    when (sortByPriceAsc) {
-                                        true -> "₹ Low-High"
-                                        false -> "₹ High-Low"
-                                        null -> "Sort: Default"
-                                    },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = if (sortByPriceAsc != null) FontWeight.Bold else FontWeight.Normal
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = when (sortByPriceAsc) {
-                                        true -> Icons.Rounded.ArrowUpward
-                                        false -> Icons.Rounded.ArrowDownward
-                                        null -> Icons.Rounded.SwapVert
-                                    },
-                                    contentDescription = "Sort by price",
-                                    tint = if (sortByPriceAsc != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            },
-                            shape = RoundedCornerShape(12.dp),
-                            colors = AssistChipDefaults.assistChipColors(
-                                containerColor = if (sortByPriceAsc != null) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f) else MaterialTheme.colorScheme.surface
-                            )
-                        )
-                    }
-
-                    // Geographic Scope Delivery Reach Section Header
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            "Delivery Radius",
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            "• ${selectedScope.subtitle}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-
-                    // Geographic Scope Selector
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        items(items = GeoScope.entries.toList()) { scope: GeoScope ->
-                            FilterChip(
-                                selected = selectedScope == scope,
-                                onClick = { selectedScope = scope },
-                                label = { Text(scope.getLocalizedTitle(currentLanguage), style = MaterialTheme.typography.labelMedium) },
-                                shape = RoundedCornerShape(12.dp),
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                                ),
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = when (scope) {
-                                            GeoScope.HYPER_LOCAL -> Icons.Rounded.NearMe
-                                            GeoScope.CITY_WIDE -> Icons.Rounded.LocationCity
-                                            GeoScope.STATE_LEVEL -> Icons.Rounded.LocalShipping
-                                            GeoScope.NATIONAL -> Icons.Rounded.FlightTakeoff
-                                        },
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                            )
-                        }
-                    }
-
-                    LazyColumn(
-                        contentPadding = PaddingValues(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
-                        modifier = Modifier.fillMaxSize()
-                    ) {
-                        // If scope has no items, recommend expanding
-                        if (filteredItems.isEmpty()) {
-                            item {
-                                if (selectedScope != GeoScope.NATIONAL) {
-                                    val nextScope = GeoScope.entries[selectedScope.ordinal + 1]
-                                    Card(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        shape = RoundedCornerShape(16.dp),
-                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f))
-                                    ) {
-                                        Column(modifier = Modifier.padding(16.dp)) {
-                                            Text(
-                                                "No items found in ${selectedScope.title}",
-                                                style = MaterialTheme.typography.titleMedium,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                            Spacer(Modifier.height(4.dp))
-                                            Text(
-                                                "Expand to ${nextScope.title} (${nextScope.subtitle}) to find items with courier delivery.",
-                                                style = MaterialTheme.typography.bodyMedium
-                                            )
-                                            Spacer(Modifier.height(12.dp))
-                                            Button(
-                                                onClick = { selectedScope = nextScope },
-                                                shape = RoundedCornerShape(10.dp)
-                                            ) {
-                                                Text("Expand to ${nextScope.title}")
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    Card(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        shape = RoundedCornerShape(16.dp),
-                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
-                                    ) {
-                                        Column(
-                                            modifier = Modifier.fillMaxWidth().padding(24.dp),
-                                            horizontalAlignment = Alignment.CenterHorizontally
-                                        ) {
-                                            Icon(Icons.Rounded.SearchOff, contentDescription = null, modifier = Modifier.size(36.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                                            Spacer(Modifier.height(8.dp))
-                                            Text(
-                                                if (searchQuery.isNotBlank()) "No items match \"$searchQuery\""
-                                                else "No items found in this category",
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                            Text("Try adjusting your keywords, switching categories, or clearing filters.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                            if (searchQuery.isNotBlank() || selectedCategory != "All") {
-                                                Spacer(Modifier.height(12.dp))
-                                                OutlinedButton(
-                                                    onClick = {
-                                                        searchQuery = ""
-                                                        selectedCategory = "All"
-                                                    },
-                                                    shape = RoundedCornerShape(10.dp)
-                                                ) {
-                                                    Text("Clear All Filters")
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            // Section A: Deliverable to Customer Location (Nearest Vendor straight-line first)
-                            if (groupedProducts.deliverable.isNotEmpty()) {
-                                item {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(Icons.Rounded.LocalShipping, contentDescription = null, tint = SuccessGreen, modifier = Modifier.size(20.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(
-                                            "Deliverable to $customerPinCode",
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        Spacer(Modifier.width(8.dp))
-                                        Badge(containerColor = SuccessGreen.copy(alpha = 0.2f), contentColor = SuccessGreen) {
-                                            Text("${groupedProducts.deliverable.size}")
-                                        }
-                                    }
-                                }
-                                items(items = groupedProducts.deliverable, key = { "deliv_${it.id}" }) { item: RentalItem ->
-                                    RentalItemCard(
-                                        item = item,
-                                        activeScope = selectedScope,
-                                        serviceability = serviceabilityMap[item.id] ?: ProductServiceability(),
-                                        onItemClick = { selectedDetailItem = item },
-                                        onRentClick = { selectedDetailItem = item },
-                                        onReviewsClick = { selectedDetailItem = item }
-                                    )
-                                }
-                            }
-
-                            // Section B: Available for Customer Store Pickup
-                            if (groupedProducts.pickupOnly.isNotEmpty()) {
-                                item {
-                                    Spacer(Modifier.height(8.dp))
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(Icons.Rounded.Storefront, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary, modifier = Modifier.size(20.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(
-                                            "Available for Customer Store Pickup",
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        Spacer(Modifier.width(8.dp))
-                                        Badge(containerColor = MaterialTheme.colorScheme.tertiaryContainer, contentColor = MaterialTheme.colorScheme.onTertiaryContainer) {
-                                            Text("${groupedProducts.pickupOnly.size}")
-                                        }
-                                    }
-                                }
-                                items(items = groupedProducts.pickupOnly, key = { "pickup_${it.id}" }) { item: RentalItem ->
-                                    RentalItemCard(
-                                        item = item,
-                                        activeScope = selectedScope,
-                                        serviceability = serviceabilityMap[item.id] ?: ProductServiceability(),
-                                        onItemClick = { selectedDetailItem = item },
-                                        onRentClick = { selectedDetailItem = item },
-                                        onReviewsClick = { selectedDetailItem = item }
-                                    )
-                                }
-                            }
-
-                            // Section C: Not Serviceable for Delivery to your PIN
-                            if (groupedProducts.unavailable.isNotEmpty()) {
-                                item {
-                                    Spacer(Modifier.height(8.dp))
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(Icons.Rounded.LocationOff, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(
-                                            "Other Items (Not Deliverable to $customerPinCode)",
-                                            style = MaterialTheme.typography.titleMedium,
-                                            fontWeight = FontWeight.Bold,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                        Spacer(Modifier.width(8.dp))
-                                        Badge(containerColor = MaterialTheme.colorScheme.surfaceVariant, contentColor = MaterialTheme.colorScheme.onSurfaceVariant) {
-                                            Text("${groupedProducts.unavailable.size}")
-                                        }
-                                    }
-                                }
-                                items(items = groupedProducts.unavailable, key = { "unavail_${it.id}" }) { item: RentalItem ->
-                                    RentalItemCard(
-                                        item = item,
-                                        activeScope = selectedScope,
-                                        serviceability = serviceabilityMap[item.id] ?: ProductServiceability(),
-                                        onItemClick = { selectedDetailItem = item },
-                                        onRentClick = { selectedDetailItem = item },
-                                        onReviewsClick = { selectedDetailItem = item }
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                1 -> {
-                    // My Bookings Tab
-                    // Booking Filter Chips
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        items(items = bookingFilters) { filter ->
-                            val count = when (filter) {
-                                "All" -> userBookings.size
-                                "Active" -> userBookings.count {
-                                    it.status == BookingStatus.ACTIVE_IN_USE ||
-                                    it.status == BookingStatus.APPROVED_AWAITING_PICKUP
-                                }
-                                "Pending" -> userBookings.count { it.status == BookingStatus.PENDING_APPROVAL }
-                                "Completed" -> userBookings.count { it.status == BookingStatus.COMPLETED_RETURNED }
-                                "Disputed" -> userBookings.count { it.status == BookingStatus.DISPUTED }
-                                else -> 0
-                            }
-                            FilterChip(
-                                selected = selectedBookingFilter == filter,
-                                onClick = { selectedBookingFilter = filter },
-                                label = { Text("$filter ($count)", style = MaterialTheme.typography.labelMedium) },
-                                shape = RoundedCornerShape(12.dp),
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer
-                                )
-                            )
-                        }
-                    }
-
-                    LazyColumn(
-                        contentPadding = PaddingValues(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
-                        modifier = Modifier.fillMaxSize()
-                    ) {
-                        if (displayedBookings.isEmpty()) {
-                            item {
-                                if (userBookings.isEmpty()) {
-                                    Card(
-                                        modifier = Modifier.fillMaxWidth().padding(top = 24.dp),
-                                        shape = RoundedCornerShape(20.dp),
-                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f))
-                                    ) {
-                                        Column(
-                                            modifier = Modifier.fillMaxWidth().padding(28.dp),
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(72.dp)
-                                                    .clip(CircleShape)
-                                                    .background(MaterialTheme.colorScheme.primaryContainer),
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Icon(
-                                                    Icons.Rounded.ShoppingBag,
-                                                    contentDescription = null,
-                                                    tint = MaterialTheme.colorScheme.primary,
-                                                    modifier = Modifier.size(36.dp)
-                                                )
-                                            }
-                                            Text(
-                                                "No Bookings Yet",
-                                                style = MaterialTheme.typography.titleMedium,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                            Text(
-                                                "You haven't rented any equipment or assets yet. Browse available cameras, drones, tools, and electronics in your area.",
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                            Spacer(Modifier.height(4.dp))
-                                            Button(
-                                                onClick = { selectedTab = 0 },
-                                                shape = RoundedCornerShape(12.dp)
-                                            ) {
-                                                Icon(Icons.Rounded.Storefront, contentDescription = null, modifier = Modifier.size(18.dp))
-                                                Spacer(Modifier.width(8.dp))
-                                                Text("Explore Available to Rent")
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    Card(
-                                        modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
-                                        shape = RoundedCornerShape(16.dp),
-                                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
-                                    ) {
-                                        Column(
-                                            modifier = Modifier.fillMaxWidth().padding(24.dp),
-                                            horizontalAlignment = Alignment.CenterHorizontally,
-                                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            Icon(Icons.Rounded.SearchOff, contentDescription = null, modifier = Modifier.size(36.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                                            Text("No $selectedBookingFilter Bookings", fontWeight = FontWeight.Bold)
-                                            Text("There are no bookings matching the \"$selectedBookingFilter\" filter.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                            OutlinedButton(
-                                                onClick = { selectedBookingFilter = "All" },
-                                                shape = RoundedCornerShape(10.dp)
-                                            ) {
-                                                Text("View All Bookings")
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            item {
-                                Card(
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(14.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Icon(Icons.Rounded.Key, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
-                                        Spacer(Modifier.width(12.dp))
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text("Escrow Protection & Handover OTP", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelLarge)
-                                            Text(
-                                                "Provide your 4-digit Pickup OTP to the owner or courier only after physical handover inspection.",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            items(items = displayedBookings, key = { it.id }) { booking: BookingRequest ->
-                                TakerBookingCard(
-                                    booking = booking,
-                                    onExtend = { days ->
-                                        onExtendRental(booking, days, booking.rentalSubtotalInr / booking.durationDays.coerceAtLeast(1))
-                                    },
-                                    onRequestEarlyReturn = { notes, proofUrl ->
-                                        onRequestEarlyReturn(booking, notes, proofUrl)
-                                    },
-                                    onRequestRecentPhoto = {
-                                        onRequestRecentPhoto(booking)
-                                    },
-                                    onUploadImage = onUploadImage,
-                                    onWriteReview = {
-                                        val target = allItems.find { it.id == booking.itemId } ?: RentalItem(
-                                            id = booking.itemId,
-                                            title = booking.itemTitle,
-                                            ownerId = booking.ownerId
-                                        )
-                                        openReviewInWriteMode = true
-                                        reviewItemTarget = target
-                                    }
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Checkout Modal with Delay Start & Multi-Delivery Partner
-    itemToBook?.let { item ->
-        BookingEscrowBottomSheet(
-            item = item,
-            scope = selectedScope,
-            onDismiss = { itemToBook = null },
-            onConfirmBooking = { days, delayStart, partner ->
-                onBookItem(item, selectedScope, days, delayStart, partner)
-                itemToBook = null
-            }
-        )
-    }
-
-    // Reviews Dialog
-    reviewItemTarget?.let { item ->
-        ItemReviewsDialog(
-            item = item,
-            user = user,
-            reviews = reviewsForItem(item.id),
-            initialWriteMode = openReviewInWriteMode,
-            onDismiss = {
-                reviewItemTarget = null
-                openReviewInWriteMode = false
-            },
-            onSubmitReview = { rating, comment ->
-                onSubmitReview(item.id, rating, comment)
-            }
-        )
-    }
-
-    // Settings Sheet
-    if (showSettings) {
-        AppSettingsDialog(
-            user = user,
-            currentThemeMode = currentThemeMode,
-            onThemeModeChange = onThemeModeChange,
-            onSubmitKyc = onSubmitKyc,
-            onUploadImage = onUploadImage,
-            onUpdateLocation = onUpdateLocation,
-            onUpdateProfile = onUpdateProfile,
-            onDeleteAccount = onDeleteAccount,
-            onDismiss = { showSettings = false },
-            onLogout = onLogout
-        )
-    }
-
-    // Help & Support Sheet
-    if (showHelp) {
-        HelpSupportDialog(
-            user = user,
-            onDismiss = { showHelp = false },
-            onSubmitTicket = onSubmitTicket
-        )
-    }
-
-    // Notifications Tray
-    if (showNotifications) {
-        NotificationHistoryDialog(
-            notifications = notifications,
-            onDismiss = { showNotifications = false },
-            onDeleteNotification = onDeleteNotification,
-            onClearAllNotifications = onClearAllNotifications,
-            onNotificationClick = { notification ->
-                showNotifications = false
-                val text = "${notification.eventType} ${notification.subject} ${notification.body}".lowercase()
-                when {
-                    "kyc" in text || "verification" in text || "document" in text -> {
-                        showSettings = true
-                    }
-                    "ticket" in text || "support" in text || "help" in text -> {
-                        showHelp = true
-                    }
-                    "dispute" in text || "arbitration" in text -> {
-                        selectedTab = 1
-                        selectedBookingFilter = "Disputed"
-                    }
-                    else -> {
-                        selectedTab = 1
-                        selectedBookingFilter = when {
-                            "completed" in text || "return" in text -> "Completed"
-                            "pending" in text -> "Pending"
-                            else -> "Active"
-                        }
-                    }
-                }
-            }
-        )
-    }
-}
-
-@Composable
-private fun TakerBookingCard(
+internal fun TakerBookingCard(
     booking: BookingRequest,
+    onOpenDetails: () -> Unit = {},
     onExtend: (extraDays: Int) -> Unit,
     onRequestEarlyReturn: (notes: String, proofUrl: String?) -> Unit,
     onRequestRecentPhoto: () -> Unit,
     onUploadImage: (suspend (Uri, String) -> Result<String>)? = null,
+    observeReturnRequestsForBooking: (String) -> kotlinx.coroutines.flow.Flow<List<ReturnRequestRecord>> = { kotlinx.coroutines.flow.flowOf(emptyList()) },
+    onGenerateHandoverChallenge: (suspend (bookingId: String) -> Result<Map<String, Any>>)? = null,
+    onGenerateReturnChallenge: (suspend (returnRequestId: String) -> Result<Map<String, Any>>)? = null,
     onWriteReview: () -> Unit = {}
 ) {
+    val coroutineScope = rememberCoroutineScope()
     var showExtendDialog by remember { mutableStateOf(false) }
     var showEarlyReturnDialog by remember { mutableStateOf(false) }
     var previewImageUrl by remember { mutableStateOf<String?>(null) }
 
+    var pickupChallengeData by remember(booking.id) { mutableStateOf<Map<String, Any>?>(null) }
+    var pickupChallengeLoading by remember(booking.id) { mutableStateOf(false) }
+    var pickupChallengeError by remember(booking.id) { mutableStateOf<String?>(null) }
+
+    var returnChallengeData by remember(booking.id) { mutableStateOf<Map<String, Any>?>(null) }
+    var returnChallengeLoading by remember(booking.id) { mutableStateOf(false) }
+    var returnChallengeError by remember(booking.id) { mutableStateOf<String?>(null) }
+
+    val returnRequests by remember(booking.id) {
+        observeReturnRequestsForBooking(booking.id)
+    }.collectAsState(initial = emptyList())
+
     Card(
         shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
-        modifier = Modifier.fillMaxWidth()
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onOpenDetails)
     ) {
         val curLang = LocalAppLanguage.current
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(booking.itemTitle, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium)
-                Spacer(Modifier.weight(1f))
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    booking.itemTitle,
+                    fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
                 if (booking.isEarlyReturnRequested) {
-                    AssistChip(
-                        onClick = {},
-                        label = { Text("Early Return".tr()) },
-                        colors = AssistChipDefaults.assistChipColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)
-                    )
-                    Spacer(Modifier.width(6.dp))
+                    RentSphereStatusPill(text = "Early Return".tr(), tone = StatusTone.WARNING)
                 }
-                AssistChip(
-                    onClick = {},
-                    label = { Text(booking.status.getLocalizedTitle(curLang)) }
+                RentSphereStatusPill(
+                    text = booking.status.getLocalizedTitle(curLang),
+                    tone = BookingLifecycleMapper.statusTone(booking.status)
                 )
             }
 
+            // Authoritative backend-driven booking lifecycle stepper
+            BookingLifecycleStepper(status = booking.status)
+
             Text(
-                "${"Duration".tr()}: ${booking.totalEffectiveDays} ${"days".tr()} (${booking.selectedScope.getLocalizedTitle(curLang)})" +
+                "${"Duration".tr()}: ${booking.totalEffectiveDays} ${"days".tr()} (${booking.selectedScope.getLocalizedTitle(curLang)}) • Qty: ${booking.quantity}" +
                         if (booking.startDateDelayDays > 0) " • +${booking.startDateDelayDays}d" else "",
                 style = MaterialTheme.typography.bodySmall
             )
@@ -1257,7 +155,7 @@ private fun TakerBookingCard(
                         Icon(Icons.Rounded.Shield, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            "${"Escrow Protection Active".tr()} • ₹${booking.grandTotalInr} ${"Secured".tr()}",
+                            "Online Payment (${booking.paymentStatus}) • Total ₹${booking.grandTotalInr} (Deposit tracked separately)",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.onPrimaryContainer
@@ -1398,46 +296,109 @@ private fun TakerBookingCard(
                 }
             }
 
-            // OTP Display & Actions
+            // Handover Challenge & Actions
             when (booking.status) {
-                BookingStatus.APPROVED_AWAITING_PICKUP -> {
+                BookingStatus.APPROVED_AWAITING_PICKUP,
+                BookingStatus.READY_FOR_HANDOVER -> {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Icons.Rounded.Key, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                                 Spacer(Modifier.width(8.dp))
-                                Column {
-                                    Text("${"Pickup Handover OTP".tr()}: ${booking.pickupOtp}", fontWeight = FontWeight.ExtraBold, fontSize = 16.sp)
-                                    Text("Share with owner or delivery driver at physical handover".tr(), style = MaterialTheme.typography.bodySmall)
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        "Secure Pickup Verification".tr(),
+                                        fontWeight = FontWeight.ExtraBold,
+                                        fontSize = 15.sp
+                                    )
+                                    Text(
+                                        "Generate a 15-minute one-time OTP & QR challenge at physical handover. Never stored in readable documents.".tr(),
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
                                 }
                             }
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.7f),
+
+                            pickupChallengeData?.let { challenge ->
+                                val otp = challenge["customerOtp"]?.toString().orEmpty()
+                                val qrToken = challenge["qrToken"]?.toString().orEmpty()
+                                val expiresAt = (challenge["expiresAt"] as? Number)?.toLong() ?: 0L
+                                val expLabel = if (expiresAt > 0L) {
+                                    SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(expiresAt))
+                                } else ""
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            "${"Pickup Handover OTP".tr()}: $otp",
+                                            fontWeight = FontWeight.ExtraBold,
+                                            fontSize = 18.sp,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        if (qrToken.isNotBlank()) {
+                                            Text(
+                                                "QR Token: $qrToken",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                        if (expLabel.isNotBlank()) {
+                                            Text(
+                                                "Valid until $expLabel (single-use, attempt-limited)".tr(),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            pickupChallengeError?.let { err ->
+                                Text(
+                                    err,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+
+                            Button(
+                                onClick = {
+                                    if (onGenerateHandoverChallenge != null && !pickupChallengeLoading) {
+                                        pickupChallengeLoading = true
+                                        pickupChallengeError = null
+                                        coroutineScope.launch {
+                                            onGenerateHandoverChallenge(booking.id).onSuccess { data ->
+                                                pickupChallengeData = data
+                                            }.onFailure { e ->
+                                                pickupChallengeError = e.localizedMessage ?: "Failed to generate pickup OTP."
+                                            }
+                                            pickupChallengeLoading = false
+                                        }
+                                    }
+                                },
+                                enabled = onGenerateHandoverChallenge != null && !pickupChallengeLoading,
+                                shape = RoundedCornerShape(8.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(
-                                        "QR Challenge Token: ${booking.handoverChallengeToken?.take(10) ?: booking.id.take(8)}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Text(
-                                        "Dual Verification Active".tr(),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
+                                if (pickupChallengeLoading) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
+                                    Spacer(Modifier.width(8.dp))
                                 }
+                                Text(
+                                    if (pickupChallengeData == null) "Generate Pickup OTP & QR".tr()
+                                    else "Regenerate Pickup OTP & QR".tr()
+                                )
                             }
+
                             Text(
                                 "The rental clock will strictly start upon verified physical handover.".tr(),
                                 style = MaterialTheme.typography.labelSmall,
@@ -1506,12 +467,68 @@ private fun TakerBookingCard(
                                 }
                             }
 
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Rounded.LockClock, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
-                                Spacer(Modifier.width(8.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("${"Return Handover OTP".tr()}: ${booking.returnOtp}", fontWeight = FontWeight.Bold)
-                                    Text("Share when returning item to release deposit".tr(), style = MaterialTheme.typography.bodySmall)
+                            val activeReturnReq = returnRequests.firstOrNull()
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Rounded.LockClock, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
+                                    Spacer(Modifier.width(8.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Return Handover Verification".tr(), fontWeight = FontWeight.Bold)
+                                        Text(
+                                            if (activeReturnReq != null) "Generate a temporary return OTP when handing the item back.".tr()
+                                            else "Request a return when ready to generate a return OTP & QR challenge.".tr(),
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                    }
+                                }
+
+                                returnChallengeData?.let { challenge ->
+                                    val otp = challenge["customerReturnOtp"]?.toString().orEmpty()
+                                    val qrToken = challenge["qrToken"]?.toString().orEmpty()
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = MaterialTheme.colorScheme.surface,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                "${"Return Handover OTP".tr()}: $otp",
+                                                fontWeight = FontWeight.ExtraBold,
+                                                color = MaterialTheme.colorScheme.secondary
+                                            )
+                                            if (qrToken.isNotBlank()) {
+                                                Text("QR Token: $qrToken", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                returnChallengeError?.let { err ->
+                                    Text(err, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                                }
+
+                                if (activeReturnReq != null && onGenerateReturnChallenge != null) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (!returnChallengeLoading) {
+                                                returnChallengeLoading = true
+                                                returnChallengeError = null
+                                                coroutineScope.launch {
+                                                    onGenerateReturnChallenge(activeReturnReq.id).onSuccess { data ->
+                                                        returnChallengeData = data
+                                                    }.onFailure { e ->
+                                                        returnChallengeError = e.localizedMessage ?: "Failed to generate return OTP."
+                                                    }
+                                                    returnChallengeLoading = false
+                                                }
+                                            }
+                                        },
+                                        enabled = !returnChallengeLoading,
+                                        shape = RoundedCornerShape(8.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(if (returnChallengeData == null) "Generate Return OTP & QR".tr() else "Regenerate Return OTP & QR".tr())
+                                    }
                                 }
                             }
 
@@ -1551,8 +568,7 @@ private fun TakerBookingCard(
 
                             if (booking.isEarlyReturnRequested) {
                                 Text(
-                                    if (curLang == AppLanguage.HINDI) "शीघ्र वापसी शुरू की गई! जमा राशि तुरंत वापस पाने के लिए वापसी के समय मालिक को ओटीपी ${booking.returnOtp} दें।"
-                                    else "Early return initiated! Provide OTP ${booking.returnOtp} to owner during return to immediately release deposit.",
+                                    "Return request submitted. Verify return handover with the owner or partner to trigger inspection & ₹${booking.refundableDepositInr} deposit settlement.",
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.SemiBold,
                                     color = MaterialTheme.colorScheme.secondary
@@ -1564,7 +580,7 @@ private fun TakerBookingCard(
                         }
                     }
                 }
-                BookingStatus.COMPLETED_RETURNED -> {
+                BookingStatus.COMPLETED, BookingStatus.COMPLETED_RETURNED -> {
                     Card(
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
                         shape = RoundedCornerShape(12.dp),
@@ -1577,7 +593,7 @@ private fun TakerBookingCard(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(Icons.Rounded.CheckCircle, contentDescription = null, tint = SuccessGreen, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Rental completed & deposit released.".tr(), color = SuccessGreen, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                                Text("Rental completed & deposit settlement processed.".tr(), color = SuccessGreen, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                             }
                             Text(
                                 "How was your experience with ${booking.itemTitle}? Leave a review to help the community.",
@@ -1595,14 +611,33 @@ private fun TakerBookingCard(
                         }
                     }
                 }
+                BookingStatus.PENDING_PAYMENT, BookingStatus.PAYMENT_FAILED -> {
+                    OutlinedButton(
+                        onClick = onOpenDetails,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Complete / Verify Payment Before Reservation Expiry")
+                    }
+                }
                 BookingStatus.DECLINED -> {
                     Text(
-                        "Declined: ${booking.declineReason.ifBlank { "Owner unavailable" }} • 100% deposit refunded",
+                        "Declined: ${booking.declineReason.ifBlank { "Owner unavailable" }}",
                         color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
                 else -> Unit
+            }
+
+            OutlinedButton(
+                onClick = onOpenDetails,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Rounded.Timeline, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("View Details, Timeline & Deposit Status", style = MaterialTheme.typography.labelMedium)
             }
         }
     }
@@ -1651,27 +686,15 @@ private fun TakerBookingCard(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Rounded.FastForward, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                     Spacer(Modifier.width(8.dp))
-                    Text("Early Return Handover")
+                    Text("Request Return Handover")
                 }
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        "You can return \"${booking.itemTitle}\" right away even before the rental period expires.",
+                        "Submit a return request for \"${booking.itemTitle}\". A server-verified return challenge will be issued once scheduled.",
                         style = MaterialTheme.typography.bodyMedium
                     )
-
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(10.dp)) {
-                            Text("Your Return Handover OTP:", style = MaterialTheme.typography.labelSmall)
-                            Text(booking.returnOtp, fontWeight = FontWeight.ExtraBold, fontSize = 20.sp, color = MaterialTheme.colorScheme.primary)
-                            Text("Provide this to owner or delivery partner during return to release your ₹${booking.refundableDepositInr} deposit immediately.", style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
 
                     OutlinedTextField(
                         value = notes,
@@ -1771,8 +794,11 @@ private fun RentalItemCard(
     onRentClick: () -> Unit,
     onReviewsClick: () -> Unit
 ) {
-    ElevatedCard(
-        shape = RoundedCornerShape(18.dp),
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onItemClick)
@@ -1784,7 +810,7 @@ private fun RentalItemCard(
 
             if (allImages.isNotEmpty()) {
                 val currentImage = allImages.getOrElse(selectedImageIndex) { allImages.first() }
-                Box(modifier = Modifier.fillMaxWidth().height(180.dp)) {
+                Box(modifier = Modifier.fillMaxWidth().height(196.dp)) {
                     AsyncImage(
                         model = currentImage,
                         contentDescription = item.title,
@@ -1794,20 +820,51 @@ private fun RentalItemCard(
                             .background(MaterialTheme.colorScheme.surfaceVariant)
                     )
 
+                    // Floating Rating Pill (top-right)
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(10.dp)
+                            .clickable(onClick = onReviewsClick)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(Icons.Rounded.Star, contentDescription = null, tint = TertiaryLight, modifier = Modifier.size(14.dp))
+                            Text(
+                                "${item.rating}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                "(${item.reviewCount})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
                     // Photo count badge
                     if (allImages.size > 1) {
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
                             modifier = Modifier
                                 .align(Alignment.BottomEnd)
-                                .padding(8.dp)
+                                .padding(10.dp)
                         ) {
                             Text(
                                 "${selectedImageIndex + 1}/${allImages.size} Photos",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
                             )
                         }
                     }
@@ -1818,127 +875,125 @@ private fun RentalItemCard(
                     LazyRow(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f))
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                            .background(MaterialTheme.colorScheme.background)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         items(items = allImages) { imgUrl: String ->
                             val isSelected = allImages.indexOf(imgUrl) == selectedImageIndex
-                            AsyncImage(
-                                model = imgUrl,
-                                contentDescription = "Item thumbnail",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .size(44.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable { selectedImageIndex = allImages.indexOf(imgUrl) }
-                                    .background(
-                                        if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.2f)
-                                        else MaterialTheme.colorScheme.surfaceVariant
-                                    )
-                            )
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(
+                                    if (isSelected) 2.dp else 1.dp,
+                                    if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                                )
+                            ) {
+                                AsyncImage(
+                                    model = imgUrl,
+                                    contentDescription = "Item thumbnail",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .clickable { selectedImageIndex = allImages.indexOf(imgUrl) }
+                                )
+                            }
                         }
                     }
                 }
             }
 
             Column(modifier = Modifier.padding(16.dp)) {
-                // Category & Rating Row
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    AssistChip(
-                        onClick = {},
-                        label = { Text(item.category) },
-                        shape = RoundedCornerShape(8.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    AssistChip(
-                        onClick = {},
-                        label = { Text("Up to ${item.maxSupportedScope.title}") },
-                        shape = RoundedCornerShape(8.dp)
-                    )
-                    Spacer(Modifier.weight(1f))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.clickable(onClick = onReviewsClick)
-                    ) {
-                        Text("★ ${item.rating}", style = MaterialTheme.typography.labelLarge, color = TertiaryLight, fontWeight = FontWeight.Bold)
-                        Spacer(Modifier.width(4.dp))
-                        Text("(${item.reviewCount})", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                // Category & Reach Pills
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    RentSphereStatusPill(text = item.category, tone = StatusTone.PRIMARY)
+                    RentSphereStatusPill(text = "Up to ${item.maxSupportedScope.title}", tone = StatusTone.NEUTRAL)
+                    if (allImages.isEmpty()) {
+                        Spacer(Modifier.weight(1f))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.clickable(onClick = onReviewsClick)
+                        ) {
+                            Icon(Icons.Rounded.Star, contentDescription = null, tint = TertiaryLight, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(2.dp))
+                            Text("${item.rating} (${item.reviewCount})", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
 
-                Spacer(Modifier.height(8.dp))
-                Text(item.title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    item.title,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
                 if (item.description.isNotBlank()) {
+                    Spacer(Modifier.height(4.dp))
                     Text(
                         item.description,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
                 // Inventory & Rental Duration Limits Strip
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(10.dp))
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     val availQty = if (serviceability.availableQuantity > 0) serviceability.availableQuantity else item.usableStock
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = when {
-                            availQty <= 0 -> MaterialTheme.colorScheme.errorContainer
-                            availQty == 1 -> MaterialTheme.colorScheme.tertiaryContainer
-                            else -> MaterialTheme.colorScheme.primaryContainer
+                    RentSphereStatusPill(
+                        text = when {
+                            availQty <= 0 -> "Out of Stock"
+                            availQty == 1 -> "Only 1 unit left"
+                            else -> "$availQty available"
+                        },
+                        tone = when {
+                            availQty <= 0 -> StatusTone.ERROR
+                            availQty == 1 -> StatusTone.WARNING
+                            else -> StatusTone.SUCCESS
                         }
-                    ) {
-                        Text(
-                            text = when {
-                                availQty <= 0 -> "Out of Stock"
-                                availQty == 1 -> "Only 1 unit left!"
-                                else -> "$availQty units available"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = when {
-                                availQty <= 0 -> MaterialTheme.colorScheme.onErrorContainer
-                                availQty == 1 -> MaterialTheme.colorScheme.onTertiaryContainer
-                                else -> MaterialTheme.colorScheme.onPrimaryContainer
-                            },
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
+                    )
 
                     val minH = item.rentalSettings?.minimumDurationHours ?: 24
                     val maxD = (item.rentalSettings?.maximumDurationHours ?: 720) / 24
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant
-                    ) {
-                        Text(
-                            text = "Min ${minH}h • Max ${maxD}d",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                        )
-                    }
+                    RentSphereStatusPill(
+                        text = "Min ${minH}h • Max ${maxD}d",
+                        tone = StatusTone.NEUTRAL
+                    )
                 }
 
                 // Serviceability Status Banner
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(10.dp))
                 Surface(
-                    shape = RoundedCornerShape(8.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        when (serviceability.status) {
+                            ServiceabilityStatus.DELIVERABLE -> SuccessGreen.copy(alpha = 0.35f)
+                            ServiceabilityStatus.PICKUP_ONLY -> TertiaryLight.copy(alpha = 0.35f)
+                            ServiceabilityStatus.UNAVAILABLE -> MaterialTheme.colorScheme.error.copy(alpha = 0.35f)
+                            ServiceabilityStatus.UNKNOWN -> MaterialTheme.colorScheme.outline
+                        }
+                    ),
                     color = when (serviceability.status) {
-                        ServiceabilityStatus.DELIVERABLE -> SuccessGreen.copy(alpha = 0.12f)
-                        ServiceabilityStatus.PICKUP_ONLY -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.5f)
-                        ServiceabilityStatus.UNAVAILABLE -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.4f)
-                        ServiceabilityStatus.UNKNOWN -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                        ServiceabilityStatus.DELIVERABLE -> SuccessGreen.copy(alpha = 0.08f)
+                        ServiceabilityStatus.PICKUP_ONLY -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.45f)
+                        ServiceabilityStatus.UNAVAILABLE -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)
+                        ServiceabilityStatus.UNKNOWN -> MaterialTheme.colorScheme.background
                     },
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
@@ -1961,44 +1016,55 @@ private fun RentalItemCard(
                         Text(
                             text = serviceability.reason.ifBlank { serviceability.status.label },
                             style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
 
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(8.dp))
                 val distNote = if (serviceability.straightLineDistanceKm != null) {
-                    " • ~${"%.1f".format(java.util.Locale.US, serviceability.straightLineDistanceKm)} km straight-line"
+                    " • ~${"%.1f".format(java.util.Locale.US, serviceability.straightLineDistanceKm)} km"
                 } else {
                     ""
                 }
-                Text(
-                    "${item.city}, ${item.state}$distNote • Owner: ${item.ownerName}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Icon(Icons.Rounded.Storefront, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(14.dp))
+                    Text(
+                        "${item.ownerName} • ${item.city}, ${item.state}$distNote",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
 
-                Spacer(Modifier.height(14.dp))
+                HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp), color = MaterialTheme.colorScheme.outline)
+
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     val curLang = LocalAppLanguage.current
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            "₹${item.dailyRateInr} ${"/day".tr()}",
-                            style = MaterialTheme.typography.titleMedium,
+                            "₹${item.dailyRateInr}${"/day".tr()}",
+                            style = MaterialTheme.typography.titleLarge,
                             color = MaterialTheme.colorScheme.primary,
                             fontWeight = FontWeight.ExtraBold
                         )
                         Text(
                             "${"Deposit".tr()}: ₹${item.securityDepositInr} • ${activeScope.getLocalizedTitle(curLang)}: ₹${activeScope.logisticsFeeInr}",
-                            style = MaterialTheme.typography.labelSmall
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
-                    Spacer(Modifier.weight(1f))
+                    Spacer(Modifier.width(10.dp))
                     Button(
                         onClick = onRentClick,
                         enabled = item.isStockAvailable,
-                        shape = RoundedCornerShape(12.dp)
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.heightIn(min = RentSphereSpacing.minTouchTarget)
                     ) {
                         Text(
                             if (item.isStockAvailable) "Rent Now".tr() else "Out of Stock".tr(),
@@ -2008,150 +1074,5 @@ private fun RentalItemCard(
                 }
             }
         }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun BookingEscrowBottomSheet(
-    item: RentalItem,
-    scope: GeoScope,
-    onDismiss: () -> Unit,
-    onConfirmBooking: (days: Int, delayStart: Int, partner: DeliveryPartner?) -> Unit
-) {
-    var days by remember { mutableIntStateOf(3) }
-    var delayStartDays by remember { mutableIntStateOf(0) }
-    var selectedPartner by remember {
-        mutableStateOf<DeliveryPartner?>(
-            if (scope == GeoScope.HYPER_LOCAL) DeliveryPartner.SHADOWFAX_LOCAL else DeliveryPartner.BLUEDART_AIR
-        )
-    }
-
-    val subtotal = item.dailyRateInr * days
-    val damageShield = (subtotal * 0.05).toInt()
-    val totalPayable = subtotal + damageShield + scope.logisticsFeeInr + item.securityDepositInr
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
-    ) {
-        Column(
-            modifier = Modifier
-                .padding(horizontal = 24.dp)
-                .padding(bottom = 32.dp)
-        ) {
-            val curLang = LocalAppLanguage.current
-            Text("Escrow Rental Checkout".tr(), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-            Text(item.title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Spacer(Modifier.height(16.dp))
-
-            // Duration Slider
-            Text("${"Rental Duration".tr()}: $days ${"days".tr()}", fontWeight = FontWeight.SemiBold)
-            Slider(
-                value = days.toFloat(),
-                onValueChange = { days = it.toInt().coerceAtLeast(1) },
-                valueRange = 1f..30f
-            )
-
-            // Start Delay Picker
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = if (delayStartDays == 0) "${"Rental Starts".tr()}: ${"Today".tr()}" else "${"Rental Starts".tr()}: +$delayStartDays ${"days".tr()}",
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium
-                )
-                Spacer(Modifier.weight(1f))
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    listOf(0, 1, 2, 5).forEach { d ->
-                        AssistChip(
-                            onClick = { delayStartDays = d },
-                            label = { Text(if (d == 0) "Today".tr() else "+${d}d") }
-                        )
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(8.dp))
-
-            // Multi-Delivery Partner Selection
-            Text("Logistics & Return Delivery Partner".tr(), style = MaterialTheme.typography.labelLarge)
-            Spacer(Modifier.height(4.dp))
-            val availablePartners = if (scope == GeoScope.HYPER_LOCAL) {
-                listOf(DeliveryPartner.SHADOWFAX_LOCAL, DeliveryPartner.DELHIVERY_EXPRESS)
-            } else {
-                listOf(DeliveryPartner.BLUEDART_AIR, DeliveryPartner.DELHIVERY_EXPRESS, DeliveryPartner.DTDC_SECURE, DeliveryPartner.SPEED_POST)
-            }
-
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(availablePartners) { partner ->
-                    FilterChip(
-                        selected = selectedPartner == partner,
-                        onClick = { selectedPartner = partner },
-                        label = { Text(partner.displayName.substringBefore(" ")) }
-                    )
-                }
-            }
-
-            val isLocal = scope == GeoScope.HYPER_LOCAL
-
-            if (isLocal) {
-                Spacer(Modifier.height(10.dp))
-                Card(
-                    shape = RoundedCornerShape(10.dp),
-                    colors = CardDefaults.cardColors(containerColor = SuccessGreen.copy(alpha = 0.12f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Rounded.Payments, contentDescription = null, tint = SuccessGreen)
-                        Spacer(Modifier.width(10.dp))
-                        Column {
-                            Text("Cash on Delivery (COD) Enabled".tr(), fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall, color = SuccessGreen)
-                            Text(if (curLang == AppLanguage.HINDI) "स्थानीय हैंडओवर के लिए, आप डिलीवरी पर सीधे मालिक/कूरियर को नकद या यूपीआई द्वारा ₹$totalPayable का भुगतान कर सकते हैं।" else "For local handovers, you can pay ₹$totalPayable directly to the owner/courier in cash or UPI at delivery.", style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
-                }
-            }
-
-            HorizontalDivider(Modifier.padding(vertical = 10.dp))
-            PriceRow("Payment Mode".tr(), if (isLocal) "💵 Cash on Delivery (Pay at Handover)".tr() else "🛡️ Online Escrow".tr())
-            PriceRow("${"Rental Subtotal".tr()} ($days ${"days".tr()} × ₹${item.dailyRateInr})", "₹$subtotal")
-            PriceRow("5% Escrow Damage Shield".tr(), "₹$damageShield")
-            PriceRow("${scope.getLocalizedTitle(curLang)} (${selectedPartner?.displayName?.substringBefore(" ") ?: "Standard".tr()})", "₹${scope.logisticsFeeInr}")
-            PriceRow("100% Refundable Security Deposit".tr(), "₹${item.securityDepositInr}")
-            HorizontalDivider(Modifier.padding(vertical = 8.dp))
-            PriceRow(if (isLocal) "Total Payable on Delivery".tr() else "Total Escrow Hold".tr(), "₹$totalPayable", bold = true)
-
-            Spacer(Modifier.height(16.dp))
-            Button(
-                onClick = { onConfirmBooking(days, delayStartDays, selectedPartner) },
-                shape = RoundedCornerShape(12.dp),
-                colors = if (isLocal) ButtonDefaults.buttonColors(containerColor = SuccessGreen) else ButtonDefaults.buttonColors(),
-                modifier = Modifier.fillMaxWidth().height(52.dp)
-            ) {
-                Icon(
-                    if (isLocal) Icons.Rounded.Payments else Icons.Rounded.Shield,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    if (isLocal) "Book with Cash on Delivery & Get OTP".tr()
-                    else "Pay Escrow & Generate Pickup OTP".tr(),
-                    fontWeight = FontWeight.Bold
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun PriceRow(label: String, value: String, bold: Boolean = false) {
-    Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-        Text(label, style = MaterialTheme.typography.bodyMedium, fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal)
-        Spacer(Modifier.weight(1f))
-        Text(value, style = MaterialTheme.typography.bodyMedium, fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal)
     }
 }

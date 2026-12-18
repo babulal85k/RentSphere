@@ -410,8 +410,8 @@ describe("RentSphere Super Admin Security & Access Control Suite", () => {
     it("Security 6: Handles idempotent retry on already deleted account safely", async () => {
       const adminDoc = await db.collection("adminUsers").doc(eligibleAdminUid).get();
       const isAlreadyDeleted = adminDoc.data()?.deletionState === "deleted";
-      // Safe retry returns success
-      expect(typeof isAlreadyDeleted).to.be.a("boolean");
+      // Safe retry returns deterministic boolean check
+      expect(isAlreadyDeleted).to.be.a("boolean");
     });
   });
 

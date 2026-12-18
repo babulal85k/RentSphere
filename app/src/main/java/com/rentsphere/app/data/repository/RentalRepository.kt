@@ -47,18 +47,114 @@ class RentalRepository(
     private val secureAuditLogsCollection = db.collection("adminAuditLogs")
     private val functions = com.google.firebase.functions.FirebaseFunctions.getInstance("us-central1")
 
-    /** Real-time stream of all approved & available rental items for borrowers/takers */
-    fun observeItems(): Flow<List<RentalItem>> = callbackFlow {
+    private fun parseRentalItemDoc(doc: com.google.firebase.firestore.DocumentSnapshot): RentalItem? {
+        return runCatching {
+            val parsed = doc.toObject(RentalItem::class.java)?.copy(id = doc.id) ?: return@runCatching null
+            val approved = doc.getBoolean("approvedByAdmin")
+                ?: doc.getBoolean("isApprovedByAdmin")
+                ?: parsed.isApprovedByAdmin
+            val available = doc.getBoolean("isAvailable")
+                ?: doc.getBoolean("available")
+                ?: parsed.isAvailable
+            val invStatus = doc.getString("inventoryStatus")?.ifBlank { "ACTIVE" }
+                ?: parsed.inventoryStatus.ifBlank { "ACTIVE" }
+            parsed.copy(
+                isApprovedByAdmin = approved,
+                isAvailable = available,
+                inventoryStatus = invStatus
+            )
+        }.getOrNull()
+    }
+
+    data class PaginatedItemsPage(
+        val items: List<RentalItem>,
+        val lastDocument: com.google.firebase.firestore.DocumentSnapshot?,
+        val hasMore: Boolean,
+        val usedFallbackCursor: Boolean = false
+    )
+
+    private fun isEligiblePublicListing(item: RentalItem): Boolean {
+        return item.isAvailable &&
+            item.isApprovedByAdmin &&
+            !item.moderationStatus.equals("SUSPENDED", ignoreCase = true) &&
+            !item.moderationStatus.equals("REJECTED", ignoreCase = true) &&
+            !item.moderationStatus.equals("PENDING_REVIEW", ignoreCase = true) &&
+            item.inventoryStatus.equals("ACTIVE", ignoreCase = true)
+    }
+
+    /**
+     * Cursor-paginated Firestore fetch for approved marketplace listings.
+     * Uses the deployed composite index (approvedByAdmin ASC, isAvailable ASC, createdAt DESC)
+     * and gracefully falls back to document-ID cursor pagination for legacy items lacking createdAt.
+     */
+    suspend fun fetchApprovedItemsPage(
+        pageSize: Int = 16,
+        lastDocument: com.google.firebase.firestore.DocumentSnapshot? = null,
+        useFallbackCursor: Boolean = false
+    ): Result<PaginatedItemsPage> = runCatching {
+        val safePageSize = pageSize.coerceIn(4, 40).toLong()
+
+        suspend fun runIndexedQuery(): com.google.firebase.firestore.QuerySnapshot {
+            var q = itemsCollection
+                .whereEqualTo("approvedByAdmin", true)
+                .whereEqualTo("isAvailable", true)
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .limit(safePageSize)
+            if (lastDocument != null) {
+                q = q.startAfter(lastDocument)
+            }
+            return q.get().await()
+        }
+
+        suspend fun runFallbackQuery(): com.google.firebase.firestore.QuerySnapshot {
+            var q = itemsCollection
+                .whereEqualTo("approvedByAdmin", true)
+                .orderBy(com.google.firebase.firestore.FieldPath.documentId())
+                .limit(safePageSize)
+            if (lastDocument != null) {
+                q = q.startAfter(lastDocument)
+            }
+            return q.get().await()
+        }
+
+        val (snapshot, usedFallback) = if (useFallbackCursor) {
+            runFallbackQuery() to true
+        } else {
+            val primary = runCatching { runIndexedQuery() }.getOrNull()
+            if (primary != null && (primary.documents.isNotEmpty() || lastDocument != null)) {
+                primary to false
+            } else {
+                // Fallback handles legacy items missing explicit createdAt/isAvailable fields
+                runFallbackQuery() to true
+            }
+        }
+
+        val docs = snapshot.documents
+        val parsed = docs.mapNotNull { parseRentalItemDoc(it) }
+            .filter { isEligiblePublicListing(it) }
+
+        PaginatedItemsPage(
+            items = parsed,
+            lastDocument = docs.lastOrNull(),
+            hasMore = docs.size >= safePageSize.toInt(),
+            usedFallbackCursor = usedFallback
+        )
+    }
+
+    /** Real-time stream of approved & available rental items (bounded for efficiency) */
+    fun observeItems(limitCount: Long = 60L): Flow<List<RentalItem>> = callbackFlow {
         val registration = itemsCollection
+            .whereEqualTo("approvedByAdmin", true)
+            .limit(limitCount)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
+                    android.util.Log.e("RentalRepository", "observeItems listener failed: ${error.message}", error)
                     trySend(emptyList())
                     return@addSnapshotListener
                 }
-                val list = snapshot?.documents?.mapNotNull { doc ->
-                    runCatching { doc.toObject(RentalItem::class.java)?.copy(id = doc.id) }.getOrNull()
-                }?.filter { it.isAvailable && it.isApprovedByAdmin }
-                .orEmpty()
+                val list = snapshot?.documents?.mapNotNull { parseRentalItemDoc(it) }
+                    ?.filter { isEligiblePublicListing(it) }
+                    .orEmpty()
                 trySend(list)
             }
         awaitClose { registration.remove() }
@@ -68,12 +164,11 @@ class RentalRepository(
     fun observeAllItemsForAdmin(): Flow<List<RentalItem>> = callbackFlow {
         val registration = itemsCollection.addSnapshotListener { snapshot, error ->
             if (error != null) {
+                android.util.Log.e("RentalRepository", "observeAllItemsForAdmin listener failed: ${error.message}", error)
                 trySend(emptyList())
                 return@addSnapshotListener
             }
-            val list = snapshot?.documents?.mapNotNull { doc ->
-                runCatching { doc.toObject(RentalItem::class.java)?.copy(id = doc.id) }.getOrNull()
-            }.orEmpty()
+            val list = snapshot?.documents?.mapNotNull { parseRentalItemDoc(it) }.orEmpty()
             trySend(list)
         }
         awaitClose { registration.remove() }
@@ -85,12 +180,11 @@ class RentalRepository(
             .whereEqualTo("ownerId", ownerId)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
+                    android.util.Log.e("RentalRepository", "observeItemsForOwner listener failed: ${error.message}", error)
                     trySend(emptyList())
                     return@addSnapshotListener
                 }
-                val list = snapshot?.documents?.mapNotNull { doc ->
-                    runCatching { doc.toObject(RentalItem::class.java)?.copy(id = doc.id) }.getOrNull()
-                }.orEmpty()
+                val list = snapshot?.documents?.mapNotNull { parseRentalItemDoc(it) }.orEmpty()
                 trySend(list)
             }
         awaitClose { registration.remove() }
@@ -98,7 +192,7 @@ class RentalRepository(
 
     /** Real-time stream of bookings visible to Taker, Renter (owner), Admin, or Super Admin */
     fun observeBookingsForUser(user: UserProfile): Flow<List<BookingRequest>> = callbackFlow {
-        val query: Query = when (user.role) {
+        val query: Query = when (user.effectiveRole) {
             UserRole.ADMIN, UserRole.SUPER_ADMIN -> bookingsCollection
             UserRole.RENTER -> bookingsCollection.whereEqualTo("ownerId", user.uid)
             UserRole.TAKER -> bookingsCollection.whereEqualTo("takerId", user.uid)
@@ -231,49 +325,89 @@ class RentalRepository(
         serviceableStates: List<String> = emptyList(),
         allowDistrictWideDelivery: Boolean = false,
         allowStateWideDelivery: Boolean = false,
-        rentalSettings: ProductRentalSettings? = null
+        rentalSettings: ProductRentalSettings? = null,
+        brand: String = "",
+        model: String = "",
+        condition: String = "GOOD",
+        pricingUnit: String = "PER_DAY",
+        city: String = "",
+        state: String = "",
+        pinCode: String = ""
     ): Result<Unit> = runCatching {
-        val docRef = itemsCollection.document()
-        val primaryImage = imageUrls.firstOrNull { it.isNotBlank() } ?: ""
-        val item = RentalItem(
-            id = docRef.id,
-            ownerId = owner.uid,
-            ownerName = owner.fullName.ifBlank { owner.phoneOrEmail },
-            ownerEmail = owner.phoneOrEmail.trim().lowercase(),
-            title = title.trim(),
-            category = category.trim().ifBlank { "Electronics" },
-            description = description.trim(),
-            dailyRateInr = dailyRateInr,
-            securityDepositInr = securityDepositInr,
-            city = owner.city,
-            state = owner.state,
-            latitude = owner.latitude,
-            longitude = owner.longitude,
-            maxSupportedScope = maxSupportedScope,
-            isAvailable = true,
-            isApprovedByAdmin = owner.role == UserRole.ADMIN, // Admins auto-approve, renters go to moderation
-            imageUrl = primaryImage,
-            imageUrls = imageUrls.filter { it.isNotBlank() },
-            totalStock = totalStock,
-            underMaintenanceStock = underMaintenanceStock,
-            damagedUnavailableStock = damagedUnavailableStock,
-            inventoryLocation = inventoryLocation.ifBlank { owner.address },
-            inventoryStatus = "ACTIVE",
-            allowCustomerPickup = allowCustomerPickup,
-            allowVendorDelivery = allowVendorDelivery,
-            allowCourierDelivery = allowCourierDelivery,
-            maxVendorDeliveryDistanceKm = maxVendorDeliveryDistanceKm,
-            vendorDeliveryFeeInr = vendorDeliveryFeeInr,
-            pickupAddress = pickupAddress.ifBlank { owner.address },
-            pickupPinCode = pickupPinCode,
-            serviceablePinCodes = serviceablePinCodes.map { it.trim() }.filter { it.isNotBlank() },
-            serviceableDistricts = serviceableDistricts.map { it.trim() }.filter { it.isNotBlank() },
-            serviceableStates = serviceableStates.map { it.trim() }.filter { it.isNotBlank() },
-            allowDistrictWideDelivery = allowDistrictWideDelivery,
-            allowStateWideDelivery = allowStateWideDelivery,
-            rentalSettings = rentalSettings ?: ProductRentalSettings()
+        val resolvedCity = city.trim().ifBlank { owner.city.trim() }
+        val resolvedState = state.trim().ifBlank { owner.state.trim() }
+        val resolvedPin = pinCode.trim().ifBlank { pickupPinCode.trim().ifBlank { owner.pinCode.trim() } }
+
+        require(owner.uid.isNotBlank()) { "Authentication required to publish an asset." }
+        require(title.trim().isNotBlank()) { "Listing title is required." }
+        require(dailyRateInr >= 1) { "Rental rate must be at least ₹1." }
+
+        val settingsMap = (rentalSettings ?: ProductRentalSettings()).let { s ->
+            hashMapOf<String, Any>(
+                "supportedDurationModes" to s.supportedDurationModes,
+                "defaultDurationMode" to s.defaultDurationMode,
+                "minimumDurationHours" to s.minimumDurationHours,
+                "maximumDurationHours" to s.maximumDurationHours,
+                "minimumPeriods" to s.minimumPeriods,
+                "maximumPeriods" to s.maximumPeriods,
+                "bufferHours" to s.bufferHours,
+                "minimumAdvanceBookingHours" to s.minimumAdvanceBookingHours,
+                "maximumAdvanceBookingDays" to s.maximumAdvanceBookingDays
+            )
+        }
+
+        val payload = hashMapOf<String, Any>(
+            "title" to title.trim(),
+            "category" to category.trim().ifBlank { "Electronics" },
+            "brand" to brand.trim(),
+            "model" to model.trim(),
+            "condition" to condition.trim().ifBlank { "GOOD" },
+            "description" to description.trim(),
+            "pricingUnit" to pricingUnit.trim().ifBlank { "PER_DAY" },
+            "dailyRateInr" to dailyRateInr,
+            "securityDepositInr" to securityDepositInr.coerceAtLeast(0),
+            "maxSupportedScope" to maxSupportedScope.name,
+            "imageUrls" to imageUrls.map { it.trim() }.filter { it.isNotBlank() },
+            "city" to resolvedCity,
+            "state" to resolvedState,
+            "pinCode" to resolvedPin,
+            "pickupPinCode" to pickupPinCode.trim().ifBlank { resolvedPin },
+            "pickupAddress" to pickupAddress.trim().ifBlank { owner.address.trim() },
+            "inventoryLocation" to inventoryLocation.trim().ifBlank { owner.address.trim().ifBlank { resolvedCity } },
+            "totalStock" to totalStock.coerceAtLeast(1),
+            "underMaintenanceStock" to underMaintenanceStock.coerceAtLeast(0),
+            "damagedUnavailableStock" to damagedUnavailableStock.coerceAtLeast(0),
+            "allowCustomerPickup" to allowCustomerPickup,
+            "allowVendorDelivery" to allowVendorDelivery,
+            "allowCourierDelivery" to allowCourierDelivery,
+            "maxVendorDeliveryDistanceKm" to maxVendorDeliveryDistanceKm,
+            "vendorDeliveryFeeInr" to vendorDeliveryFeeInr.coerceAtLeast(0),
+            "serviceablePinCodes" to serviceablePinCodes.map { it.trim() }.filter { it.isNotBlank() },
+            "serviceableDistricts" to serviceableDistricts.map { it.trim() }.filter { it.isNotBlank() },
+            "serviceableStates" to serviceableStates.map { it.trim() }.filter { it.isNotBlank() },
+            "allowDistrictWideDelivery" to allowDistrictWideDelivery,
+            "allowStateWideDelivery" to allowStateWideDelivery,
+            "rentalSettings" to settingsMap
         )
-        docRef.set(item).await()
+
+        try {
+            val result = functions.getHttpsCallable("createRentalItem").call(payload).await()
+            val responseMap = result.data as? Map<*, *>
+            val success = responseMap?.get("success") as? Boolean ?: false
+            if (!success) {
+                throw IllegalStateException("Backend refused listing creation.")
+            }
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Publish Rental Item",
+                    throwable = fnEx,
+                    targetUid = owner.uid,
+                    functionName = "createRentalItem"
+                ).userFriendlyMessage
+            )
+        }
+        Unit
     }
 
     suspend fun updateRentalItem(
@@ -304,26 +438,26 @@ class RentalRepository(
         allowStateWideDelivery: Boolean = false,
         rentalSettings: ProductRentalSettings? = null
     ): Result<Unit> = runCatching {
-        val primaryImage = imageUrls.firstOrNull { it.isNotBlank() } ?: ""
-        val updates = mutableMapOf<String, Any>(
+        require(itemId.isNotBlank()) { "itemId is required." }
+        val payload = hashMapOf<String, Any>(
+            "itemId" to itemId.trim(),
             "title" to title.trim(),
             "category" to category.trim().ifBlank { "Electronics" },
             "description" to description.trim(),
             "dailyRateInr" to dailyRateInr,
-            "securityDepositInr" to securityDepositInr,
+            "securityDepositInr" to securityDepositInr.coerceAtLeast(0),
             "maxSupportedScope" to maxSupportedScope.name,
-            "imageUrl" to primaryImage,
-            "imageUrls" to imageUrls.filter { it.isNotBlank() },
-            "totalStock" to totalStock,
-            "underMaintenanceStock" to underMaintenanceStock,
-            "damagedUnavailableStock" to damagedUnavailableStock,
+            "imageUrls" to imageUrls.map { it.trim() }.filter { it.isNotBlank() },
+            "totalStock" to totalStock.coerceAtLeast(1),
+            "underMaintenanceStock" to underMaintenanceStock.coerceAtLeast(0),
+            "damagedUnavailableStock" to damagedUnavailableStock.coerceAtLeast(0),
             "inventoryLocation" to inventoryLocation.trim(),
             "inventoryStatus" to inventoryStatus.trim(),
             "allowCustomerPickup" to allowCustomerPickup,
             "allowVendorDelivery" to allowVendorDelivery,
             "allowCourierDelivery" to allowCourierDelivery,
             "maxVendorDeliveryDistanceKm" to maxVendorDeliveryDistanceKm,
-            "vendorDeliveryFeeInr" to vendorDeliveryFeeInr,
+            "vendorDeliveryFeeInr" to vendorDeliveryFeeInr.coerceAtLeast(0),
             "pickupAddress" to pickupAddress.trim(),
             "pickupPinCode" to pickupPinCode.trim(),
             "serviceablePinCodes" to serviceablePinCodes.map { it.trim() }.filter { it.isNotBlank() },
@@ -333,77 +467,125 @@ class RentalRepository(
             "allowStateWideDelivery" to allowStateWideDelivery
         )
         if (rentalSettings != null) {
-            updates["rentalSettings"] = rentalSettings
+            payload["rentalSettings"] = hashMapOf(
+                "supportedDurationModes" to rentalSettings.supportedDurationModes,
+                "defaultDurationMode" to rentalSettings.defaultDurationMode,
+                "minimumDurationHours" to rentalSettings.minimumDurationHours,
+                "maximumDurationHours" to rentalSettings.maximumDurationHours,
+                "minimumPeriods" to rentalSettings.minimumPeriods,
+                "maximumPeriods" to rentalSettings.maximumPeriods,
+                "bufferHours" to rentalSettings.bufferHours,
+                "minimumAdvanceBookingHours" to rentalSettings.minimumAdvanceBookingHours,
+                "maximumAdvanceBookingDays" to rentalSettings.maximumAdvanceBookingDays
+            )
         }
-        itemsCollection.document(itemId).update(updates).await()
+        try {
+            functions.getHttpsCallable("updateRentalItem").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Update Rental Item",
+                    throwable = fnEx,
+                    functionName = "updateRentalItem"
+                ).userFriendlyMessage
+            )
+        }
+        Unit
     }
 
     suspend fun deleteRentalItem(itemId: String, actor: UserProfile? = null, itemTitle: String = ""): Result<Unit> = runCatching {
-        itemsCollection.document(itemId).delete().await()
-        actor?.let {
-            recordAdminActivity(it, "DELETE_ITEM", itemId, itemTitle, "ITEM", "Permanently deleted asset listing")
+        require(itemId.isNotBlank()) { "itemId is required." }
+        try {
+            functions.getHttpsCallable("deleteRentalItem")
+                .call(hashMapOf("itemId" to itemId.trim()))
+                .await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Delete Rental Item",
+                    throwable = fnEx,
+                    targetUid = actor?.uid,
+                    functionName = "deleteRentalItem"
+                ).userFriendlyMessage
+            )
         }
+        Unit
     }
 
     suspend fun approveRentalItem(itemId: String, actor: UserProfile? = null, itemTitle: String = ""): Result<Unit> = runCatching {
-        itemsCollection.document(itemId).update(
-            mapOf(
-                "approvedByAdmin" to true,
-                "isAvailable" to true
+        require(itemId.isNotBlank()) { "itemId is required." }
+        try {
+            functions.getHttpsCallable("approveListing")
+                .call(hashMapOf("itemId" to itemId.trim()))
+                .await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Approve Rental Listing",
+                    throwable = fnEx,
+                    targetUid = actor?.uid,
+                    functionName = "approveListing"
+                ).userFriendlyMessage
             )
-        ).await()
-        actor?.let {
-            recordAdminActivity(it, "APPROVE_ITEM", itemId, itemTitle, "ITEM", "Approved asset for public search")
         }
+        Unit
     }
 
-    suspend fun rejectRentalItem(itemId: String, actor: UserProfile? = null, itemTitle: String = ""): Result<Unit> = runCatching {
-        itemsCollection.document(itemId).update(
-            mapOf(
-                "approvedByAdmin" to false,
-                "isAvailable" to false
-            )
-        ).await()
-        actor?.let {
-            recordAdminActivity(it, "REJECT_ITEM", itemId, itemTitle, "ITEM", "Revoked / declined asset listing")
-        }
-    }
-
-    suspend fun banUser(user: UserProfile, reason: String, actor: UserProfile? = null): Result<Unit> = runCatching {
-        usersCollection.document(user.uid).update(
-            mapOf(
-                "isBanned" to true,
-                "banReason" to reason.trim().ifBlank { "Account suspended for community guideline violations" }
-            )
-        ).await()
-        actor?.let {
-            recordAdminActivity(it, "BAN_USER", user.uid, user.fullName, "USER", "Suspended ${user.role.name}. Reason: $reason")
-        }
-        dispatchNotification(
-            recipientEmail = user.phoneOrEmail,
-            subject = "Account Suspended by RentSphere",
-            body = "Your account has been suspended by Platform Governance. Reason: $reason",
-            eventType = "ACCOUNT_BANNED"
+    suspend fun rejectRentalItem(
+        itemId: String,
+        actor: UserProfile? = null,
+        itemTitle: String = "",
+        reason: String = "Listing did not meet RentSphere marketplace standards.",
+        requestChanges: Boolean = false
+    ): Result<Unit> = runCatching {
+        require(itemId.isNotBlank()) { "itemId is required." }
+        val payload = hashMapOf<String, Any>(
+            "itemId" to itemId.trim(),
+            "reason" to reason.trim().ifBlank { "Listing did not meet RentSphere marketplace standards." },
+            "requestChanges" to requestChanges
         )
+        try {
+            functions.getHttpsCallable("rejectListing").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Reject Rental Listing",
+                    throwable = fnEx,
+                    targetUid = actor?.uid,
+                    functionName = "rejectListing"
+                ).userFriendlyMessage
+            )
+        }
+        Unit
     }
 
-    suspend fun unbanUser(user: UserProfile, actor: UserProfile? = null): Result<Unit> = runCatching {
-        usersCollection.document(user.uid).update(
-            mapOf(
-                "isBanned" to false,
-                "banReason" to ""
-            )
-        ).await()
-        actor?.let {
-            recordAdminActivity(it, "UNBAN_USER", user.uid, user.fullName, "USER", "Reinstated ${user.role.name} access")
-        }
-        dispatchNotification(
-            recipientEmail = user.phoneOrEmail,
-            subject = "Account Reinstated",
-            body = "Your RentSphere account access has been fully restored by Platform Governance.",
-            eventType = "ACCOUNT_UNBANNED"
-        )
+    suspend fun suspendRentalItem(itemId: String, reason: String): Result<Unit> = runCatching {
+        require(itemId.isNotBlank()) { "itemId is required." }
+        functions.getHttpsCallable("suspendListing")
+            .call(hashMapOf("itemId" to itemId.trim(), "reason" to reason.trim().ifBlank { "Listing suspended by governance." }))
+            .await()
+        Unit
     }
+
+    suspend fun submitListingForReview(itemId: String): Result<Unit> = runCatching {
+        require(itemId.isNotBlank()) { "itemId is required." }
+        functions.getHttpsCallable("submitListingForReview")
+            .call(hashMapOf("itemId" to itemId.trim()))
+            .await()
+        Unit
+    }
+
+    suspend fun banUser(user: UserProfile, reason: String, actor: UserProfile? = null): Result<Unit> =
+        banPlatformAccount(
+            targetUid = user.uid,
+            reason = reason.trim().ifBlank { "Account suspended for community guideline violations" }
+        )
+
+    suspend fun unbanUser(user: UserProfile, actor: UserProfile? = null): Result<Unit> =
+        reactivatePlatformAccount(
+            targetUid = user.uid,
+            reason = "Reinstated by Platform Governance"
+        )
 
     // ==========================================
     // SUPER ADMIN AUDIT TRAIL & ADMIN MANAGEMENT
@@ -475,19 +657,45 @@ class RentalRepository(
         awaitClose { registration.remove() }
     }
 
-    /** Secure server-side calculation of real-time platform metrics */
-    suspend fun getAdminDashboardStats(): Result<AdminDashboardStats> = runCatching {
+    /** Secure server-side calculation of verified platform metrics with optional reporting period filter */
+    suspend fun getAdminDashboardStats(
+        startDateMs: Long = 0L,
+        endDateMs: Long = 0L
+    ): Result<AdminDashboardStats> = runCatching {
+        val payload = hashMapOf<String, Any>()
+        if (startDateMs > 0L) payload["startDateMs"] = startDateMs
+        if (endDateMs > 0L) payload["endDateMs"] = endDateMs
         val callable = functions.getHttpsCallable("getAdminDashboard")
-        val res = callable.call().await()
+        val res = callable.call(payload).await()
         val data = res.getData() as? Map<*, *> ?: error("Invalid response from getAdminDashboard")
+        val breakdown = (data["bookingStatusBreakdown"] as? Map<*, *>)
+            ?.mapNotNull { (k, v) ->
+                val key = k as? String ?: return@mapNotNull null
+                val count = (v as? Number)?.toInt() ?: 0
+                key to count
+            }?.toMap() ?: emptyMap()
+
         AdminDashboardStats(
             totalVendors = (data["totalVendors"] as? Number)?.toInt() ?: 0,
             totalCustomers = (data["totalCustomers"] as? Number)?.toInt() ?: 0,
+            totalStores = (data["totalStores"] as? Number)?.toInt() ?: 0,
+            activeListings = (data["activeListings"] as? Number)?.toInt() ?: 0,
+            pendingListings = (data["pendingListings"] as? Number)?.toInt() ?: 0,
+            totalBookings = (data["totalBookings"] as? Number)?.toInt() ?: 0,
             activeBookings = (data["activeBookings"] as? Number)?.toInt() ?: 0,
+            bookingStatusBreakdown = breakdown,
             pendingVendorApprovals = (data["pendingVendorApprovals"] as? Number)?.toInt() ?: 0,
             totalPlatformCommission = (data["totalPlatformCommission"] as? Number)?.toInt() ?: 0,
+            grossBookingVolumePaise = (data["grossBookingVolumePaise"] as? Number)?.toLong() ?: 0L,
+            platformRevenuePaise = (data["platformRevenuePaise"] as? Number)?.toLong() ?: 0L,
+            totalRefundedPaise = (data["totalRefundedPaise"] as? Number)?.toLong() ?: 0L,
+            pendingPaymentsCount = (data["pendingPaymentsCount"] as? Number)?.toInt() ?: 0,
             pendingPayouts = (data["pendingPayouts"] as? Number)?.toInt() ?: 0,
             openDisputes = (data["openDisputes"] as? Number)?.toInt() ?: 0,
+            openSupportTickets = (data["openSupportTickets"] as? Number)?.toInt() ?: 0,
+            securityAlertsCount = (data["securityAlertsCount"] as? Number)?.toInt() ?: 0,
+            periodStartMs = (data["periodStartMs"] as? Number)?.toLong() ?: startDateMs,
+            periodEndMs = (data["periodEndMs"] as? Number)?.toLong() ?: endDateMs,
             retrievedAt = (data["retrievedAt"] as? Number)?.toLong() ?: System.currentTimeMillis()
         )
     }
@@ -546,109 +754,13 @@ class RentalRepository(
                 createdAt = (adminMap["createdAt"] as? Number)?.toLong() ?: System.currentTimeMillis()
             )
         } catch (e: Exception) {
-            Log.w("RentSphereAdmin", "createAdmin Cloud Function call failed (${e.message}). Falling back to direct Super Admin provisioning...")
-
-            val appContext = context ?: runCatching { FirebaseApp.getInstance().applicationContext }.getOrNull()
-                ?: throw e
-
-            val secondaryApp = FirebaseApp.getApps(appContext).find { it.name == "AdminProvisionerApp" }
-                ?: FirebaseApp.initializeApp(appContext, FirebaseApp.getInstance().options, "AdminProvisionerApp")
-            val secondaryAuth = FirebaseAuth.getInstance(secondaryApp)
-
-            val newAdminUid = try {
-                val authResult = secondaryAuth.createUserWithEmailAndPassword(cleanEmail, password).await()
-                val createdUid = authResult.user?.uid ?: UUID.randomUUID().toString()
-                secondaryAuth.signOut()
-                createdUid
-            } catch (authEx: Exception) {
-                val existing = usersCollection.whereEqualTo("phoneOrEmail", cleanEmail).get().await()
-                if (!existing.isEmpty) {
-                    existing.documents.first().id
-                } else {
-                    throw authEx
-                }
-            }
-
-            val effectiveArea = assignedArea.trim().ifBlank {
-                "${city.trim()}, ${state.trim()}".trim().trim(',').ifBlank { "Bengaluru, Karnataka" }
-            }
-
-            val effectivePermissions = if (permissions.isNotEmpty()) permissions else listOf(
-                AdminPermission.APPROVE_KYC,
-                AdminPermission.RE_KYC,
-                AdminPermission.MODERATE_ITEMS,
-                AdminPermission.BAN_USERS,
-                AdminPermission.RESOLVE_DISPUTES
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Provision Administrator",
+                    throwable = e,
+                    functionName = "createAdmin"
+                ).userFriendlyMessage
             )
-
-            // 1. Mirror to users/{uid} for app UI and profile inspection
-            val adminProfile = UserProfile(
-                uid = newAdminUid,
-                fullName = cleanName,
-                phoneOrEmail = cleanEmail,
-                phoneNumber = phone.trim(),
-                role = UserRole.ADMIN,
-                city = city.trim().ifBlank { "Bengaluru" },
-                state = state.trim().ifBlank { "Karnataka" },
-                assignedArea = effectiveArea,
-                kycVerified = true,
-                kycStatus = "VERIFIED",
-                kycDocumentType = documentType.trim().ifBlank { "Aadhaar Card" },
-                kycDocumentNumber = documentNumber.trim().ifBlank { "DOC-" + (100000..999999).random() },
-                kycDocumentImageUrl = if (documentImageUrl.isNotBlank()) documentImageUrl.trim() else "https://picsum.photos/seed/admin_kyc/800/600",
-                kycSubmittedTimestamp = System.currentTimeMillis(),
-                adminPermissions = effectivePermissions,
-                adminLevel = role.uppercase()
-            )
-            usersCollection.document(newAdminUid).set(adminProfile).await()
-
-            // 2. Write to adminUsers/{uid} directory (real-time stream for Super Admin)
-            val newAdminRecord = AdminUserRecord(
-                uid = newAdminUid,
-                email = cleanEmail,
-                fullName = cleanName,
-                role = role,
-                department = department.ifBlank { "Operations" },
-                permissions = effectivePermissions,
-                status = "ACTIVE",
-                mfaEnrolled = false,
-                createdAt = System.currentTimeMillis(),
-                updatedAt = System.currentTimeMillis(),
-                lastLoginAt = 0L,
-                createdBy = superAdminActor?.uid ?: "super_admin"
-            )
-            adminUsersCollection.document(newAdminUid).set(newAdminRecord).await()
-
-            // 3. Record Admin Activity Audit
-            superAdminActor?.let { actor ->
-                recordAdminActivity(
-                    adminActor = actor,
-                    action = "PROVISION_ADMIN_KYC",
-                    targetId = newAdminUid,
-                    targetName = cleanName,
-                    targetType = "ADMIN",
-                    details = "Provisioned Administrator [$cleanName] ($cleanEmail) with Role: $role in $effectiveArea"
-                )
-            }
-
-            // 4. Dispatch welcome notification
-            dispatchNotification(
-                recipientEmail = cleanEmail,
-                subject = "Platform Administrator Credentials Provisioned",
-                body = """
-                    Hello $cleanName,
-
-                    You have been officially provisioned as a RentSphere Platform Administrator.
-                    - Role: $role
-                    - Department: ${department.ifBlank { "Operations" }}
-                    - Assigned Area: $effectiveArea
-
-                    You can now log in using your email and temporary password to access the Admin Command Console.
-                """.trimIndent(),
-                eventType = "APPROVED"
-            )
-
-            newAdminRecord
         }
     }
 
@@ -675,20 +787,7 @@ class RentalRepository(
                 targetUid = cleanUid,
                 functionName = "suspendAdmin"
             )
-            val isNotDeployed = e is com.google.firebase.functions.FirebaseFunctionsException &&
-                    e.code == com.google.firebase.functions.FirebaseFunctionsException.Code.NOT_FOUND
-            if (isNotDeployed) {
-                Log.w("RentSphereAuth", "suspendAdmin not deployed. Updating users/$cleanUid directly...")
-                usersCollection.document(cleanUid).update(
-                    mapOf(
-                        "isBanned" to suspend,
-                        "banReason" to if (suspend) reason else "",
-                        "updatedAt" to System.currentTimeMillis()
-                    )
-                ).await()
-            } else {
-                throw Exception(parsed.userFriendlyMessage)
-            }
+            throw Exception(parsed.userFriendlyMessage)
         }
         Unit
     }
@@ -698,17 +797,21 @@ class RentalRepository(
         targetUid: String,
         newRole: String,
         department: String = "",
-        permissions: List<String> = emptyList()
+        permissions: List<String> = emptyList(),
+        assignedArea: String = ""
     ): Result<Unit> = runCatching {
         val cleanUid = targetUid.trim()
         require(cleanUid.isNotBlank()) { "Target UID cannot be blank." }
         val callable = functions.getHttpsCallable("assignAdminRole")
-        val payload = mapOf(
+        val payload = hashMapOf<String, Any>(
             "targetUid" to cleanUid,
             "newRole" to newRole,
             "department" to department,
             "customPermissions" to permissions
         )
+        if (assignedArea.isNotBlank()) {
+            payload["assignedArea"] = assignedArea.trim()
+        }
         try {
             callable.call(payload).await()
         } catch (e: Exception) {
@@ -718,21 +821,7 @@ class RentalRepository(
                 targetUid = cleanUid,
                 functionName = "assignAdminRole"
             )
-            val isNotDeployed = e is com.google.firebase.functions.FirebaseFunctionsException &&
-                    e.code == com.google.firebase.functions.FirebaseFunctionsException.Code.NOT_FOUND
-            if (isNotDeployed) {
-                Log.w("RentSphereAuth", "assignAdminRole not deployed. Updating users/$cleanUid directly...")
-                usersCollection.document(cleanUid).update(
-                    mapOf(
-                        "role" to UserRole.ADMIN.name,
-                        "adminLevel" to newRole.uppercase(),
-                        "adminPermissions" to permissions,
-                        "updatedAt" to System.currentTimeMillis()
-                    )
-                ).await()
-            } else {
-                throw Exception(parsed.userFriendlyMessage)
-            }
+            throw Exception(parsed.userFriendlyMessage)
         }
         Unit
     }
@@ -918,22 +1007,7 @@ class RentalRepository(
                 targetUid = cleanUid,
                 functionName = "suspendPlatformAccount"
             )
-            val isNotDeployed = fnEx is com.google.firebase.functions.FirebaseFunctionsException &&
-                    fnEx.code == com.google.firebase.functions.FirebaseFunctionsException.Code.NOT_FOUND
-
-            if (isNotDeployed) {
-                Log.w("RentSphereAuth", "suspendPlatformAccount not deployed. Updating users/$cleanUid directly...")
-                usersCollection.document(cleanUid).update(
-                    mapOf(
-                        "status" to "SUSPENDED",
-                        "isSuspended" to true,
-                        "suspensionReason" to reason,
-                        "updatedAt" to System.currentTimeMillis()
-                    )
-                ).await()
-            } else {
-                throw Exception(parsed.userFriendlyMessage)
-            }
+            throw Exception(parsed.userFriendlyMessage)
         }
         Unit
     }
@@ -952,22 +1026,7 @@ class RentalRepository(
                 targetUid = cleanUid,
                 functionName = "banPlatformAccount"
             )
-            val isNotDeployed = fnEx is com.google.firebase.functions.FirebaseFunctionsException &&
-                    fnEx.code == com.google.firebase.functions.FirebaseFunctionsException.Code.NOT_FOUND
-
-            if (isNotDeployed) {
-                Log.w("RentSphereAuth", "banPlatformAccount not deployed. Updating users/$cleanUid directly...")
-                usersCollection.document(cleanUid).update(
-                    mapOf(
-                        "status" to "BANNED",
-                        "isBanned" to true,
-                        "banReason" to reason,
-                        "updatedAt" to System.currentTimeMillis()
-                    )
-                ).await()
-            } else {
-                throw Exception(parsed.userFriendlyMessage)
-            }
+            throw Exception(parsed.userFriendlyMessage)
         }
         Unit
     }
@@ -986,24 +1045,7 @@ class RentalRepository(
                 targetUid = cleanUid,
                 functionName = "reactivatePlatformAccount"
             )
-            val isNotDeployed = fnEx is com.google.firebase.functions.FirebaseFunctionsException &&
-                    fnEx.code == com.google.firebase.functions.FirebaseFunctionsException.Code.NOT_FOUND
-
-            if (isNotDeployed) {
-                Log.w("RentSphereAuth", "reactivatePlatformAccount not deployed. Updating users/$cleanUid directly...")
-                usersCollection.document(cleanUid).update(
-                    mapOf(
-                        "status" to "ACTIVE",
-                        "isSuspended" to false,
-                        "isBanned" to false,
-                        "suspensionReason" to "",
-                        "banReason" to "",
-                        "updatedAt" to System.currentTimeMillis()
-                    )
-                ).await()
-            } else {
-                throw Exception(parsed.userFriendlyMessage)
-            }
+            throw Exception(parsed.userFriendlyMessage)
         }
         Unit
     }
@@ -1016,21 +1058,9 @@ class RentalRepository(
         targetType: String = "",
         details: String = ""
     ) = runCatching {
-        val doc = adminLogsCollection.document()
-        val log = AdminActivityLog(
-            id = doc.id,
-            adminId = adminActor.uid,
-            adminName = adminActor.fullName.ifBlank { adminActor.phoneOrEmail },
-            adminEmail = adminActor.phoneOrEmail,
-            adminRole = adminActor.role.name,
-            action = action,
-            targetId = targetId,
-            targetName = targetName,
-            targetType = targetType,
-            details = details,
-            timestamp = System.currentTimeMillis()
-        )
-        doc.set(log).await()
+        // Privileged audit logs are strictly server-generated inside Cloud Functions (adminAuditLogs).
+        // Client-side direct writes to audit collections are prohibited by firestore.rules.
+        Log.d("RentSphereAudit", "Server-audited action=$action actor=${adminActor.uid} target=$targetType/$targetId ($targetName): $details")
     }
 
     suspend fun updateAdminPermissions(
@@ -1039,28 +1069,24 @@ class RentalRepository(
         permissions: List<String>,
         adminLevel: String,
         assignedArea: String = targetAdmin.assignedArea
-    ): Result<Unit> = runCatching {
+    ): Result<Unit> {
         val cleanArea = assignedArea.trim().ifBlank { targetAdmin.city.ifBlank { targetAdmin.state } }
-        usersCollection.document(targetAdmin.uid).update(
-            mapOf(
-                "adminPermissions" to permissions,
-                "adminLevel" to adminLevel,
-                "assignedArea" to cleanArea
-            )
-        ).await()
-        recordAdminActivity(
-            adminActor = adminActor,
-            action = "UPDATE_ADMIN_PERMISSIONS",
-            targetId = targetAdmin.uid,
-            targetName = targetAdmin.fullName,
-            targetType = "ADMIN",
-            details = "Updated permissions: [${permissions.joinToString()}] at $adminLevel, Assigned Area: $cleanArea"
-        )
-        dispatchNotification(
-            recipientEmail = targetAdmin.phoneOrEmail,
-            subject = "RentSphere Admin Permissions & Area Updated",
-            body = "Your administrative access levels have been updated by Super Super Admin. Area: $cleanArea, Permissions: ${permissions.joinToString()}",
-            eventType = "APPROVED"
+        val roleKey = when (adminLevel.lowercase()) {
+            "vendor_manager" -> AdminSystemRole.VENDOR_MANAGER
+            "booking_manager" -> AdminSystemRole.BOOKING_MANAGER
+            "finance_manager" -> AdminSystemRole.FINANCE_MANAGER
+            "support_manager" -> AdminSystemRole.SUPPORT_MANAGER
+            "trust_safety_manager" -> AdminSystemRole.TRUST_SAFETY_MANAGER
+            "inventory_manager" -> AdminSystemRole.INVENTORY_MANAGER
+            "support_agent" -> AdminSystemRole.SUPPORT_AGENT
+            "verification_officer" -> AdminSystemRole.VERIFICATION_OFFICER
+            else -> AdminSystemRole.PLATFORM_ADMIN
+        }
+        return assignAdminRoleViaCloudFunction(
+            targetUid = targetAdmin.uid,
+            newRole = roleKey,
+            permissions = permissions,
+            assignedArea = cleanArea
         )
     }
 
@@ -1079,96 +1105,46 @@ class RentalRepository(
         level: String,
         assignedArea: String = ""
     ): Result<UserProfile> = runCatching {
-        require(superAdminActor.role == UserRole.SUPER_ADMIN) {
-            "Unauthorized: Only Super Super Admin has authority to provision new platform administrators."
+        val roleKey = when (level.lowercase()) {
+            "vendor_manager" -> AdminSystemRole.VENDOR_MANAGER
+            "booking_manager" -> AdminSystemRole.BOOKING_MANAGER
+            "finance_manager" -> AdminSystemRole.FINANCE_MANAGER
+            "support_manager" -> AdminSystemRole.SUPPORT_MANAGER
+            "trust_safety_manager" -> AdminSystemRole.TRUST_SAFETY_MANAGER
+            "inventory_manager" -> AdminSystemRole.INVENTORY_MANAGER
+            "support_agent" -> AdminSystemRole.SUPPORT_AGENT
+            "verification_officer" -> AdminSystemRole.VERIFICATION_OFFICER
+            else -> AdminSystemRole.PLATFORM_ADMIN
         }
-        val cleanEmail = email.trim().lowercase()
-        val cleanName = fullName.trim()
-        require(cleanName.isNotBlank()) { "Administrator full name is required." }
-        require(cleanEmail.isNotBlank()) { "Administrator email is required." }
-        require(password.length >= 6) { "Password must be at least 6 characters." }
-        require(documentNumber.trim().isNotBlank()) { "Mandatory KYC document number is required." }
+        val created = createAdminViaCloudFunction(
+            superAdminActor = superAdminActor,
+            email = email,
+            password = password,
+            fullName = fullName,
+            role = roleKey,
+            phone = phone,
+            city = city,
+            state = state,
+            assignedArea = assignedArea,
+            documentType = documentType,
+            documentNumber = documentNumber,
+            documentImageUrl = documentImageUrl,
+            permissions = permissions
+        ).getOrThrow()
 
-        val appContext = context ?: runCatching { FirebaseApp.getInstance().applicationContext }.getOrNull()
-            ?: throw IllegalStateException("Application context unavailable for authentication setup.")
-
-        val secondaryApp = FirebaseApp.getApps(appContext).find { it.name == "AdminProvisionerApp" }
-            ?: FirebaseApp.initializeApp(appContext, FirebaseApp.getInstance().options, "AdminProvisionerApp")
-        val secondaryAuth = FirebaseAuth.getInstance(secondaryApp)
-
-        val newAdminUid = try {
-            val authResult = secondaryAuth.createUserWithEmailAndPassword(cleanEmail, password).await()
-            val createdUid = authResult.user?.uid ?: UUID.randomUUID().toString()
-            secondaryAuth.signOut()
-            createdUid
-        } catch (e: Exception) {
-            val existing = usersCollection.whereEqualTo("phoneOrEmail", cleanEmail).get().await()
-            if (!existing.isEmpty) {
-                existing.documents.first().id
-            } else {
-                throw e
-            }
-        }
-
-        val effectiveArea = assignedArea.trim().ifBlank {
-            "${city.trim()}, ${state.trim()}".trim().trim(',').ifBlank { "Bengaluru, Karnataka" }
-        }
-
-        val adminProfile = UserProfile(
-            uid = newAdminUid,
-            fullName = cleanName,
-            phoneOrEmail = cleanEmail,
+        UserProfile(
+            uid = created.uid,
+            fullName = created.fullName,
+            phoneOrEmail = created.email,
             role = UserRole.ADMIN,
-            city = city.trim().ifBlank { "Bengaluru" },
-            state = state.trim().ifBlank { "Karnataka" },
-            assignedArea = effectiveArea,
+            city = city.trim(),
+            state = state.trim(),
+            assignedArea = assignedArea.trim(),
             kycVerified = true,
             kycStatus = "VERIFIED",
-            kycDocumentType = documentType.trim().ifBlank { "Aadhaar Card" },
-            kycDocumentNumber = documentNumber.trim(),
-            kycDocumentImageUrl = documentImageUrl.trim(),
-            kycSubmittedTimestamp = System.currentTimeMillis(),
-            adminPermissions = if (permissions.isEmpty()) {
-                listOf(
-                    AdminPermission.APPROVE_KYC,
-                    AdminPermission.RE_KYC,
-                    AdminPermission.MODERATE_ITEMS,
-                    AdminPermission.BAN_USERS,
-                    AdminPermission.RESOLVE_DISPUTES
-                )
-            } else permissions,
-            adminLevel = level.ifBlank { "LEVEL_1" }
+            adminPermissions = created.permissions,
+            adminLevel = created.role.uppercase()
         )
-
-        usersCollection.document(newAdminUid).set(adminProfile).await()
-
-        recordAdminActivity(
-            adminActor = superAdminActor,
-            action = "PROVISION_ADMIN_KYC",
-            targetId = newAdminUid,
-            targetName = cleanName,
-            targetType = "ADMIN",
-            details = "Provisioned Platform Admin with verified KYC ($documentType: $documentNumber) at Tier: $level, Assigned Area: $effectiveArea"
-        )
-
-        dispatchNotification(
-            recipientEmail = cleanEmail,
-            subject = "Platform Administrator Credentials Provisioned",
-            body = """
-                Hello $cleanName,
-
-                You have been officially provisioned as a RentSphere Platform Administrator by Super Super Admin.
-                
-                - Role: Platform Administrator (${adminProfile.adminLevel})
-                - KYC Verification: APPROVED ($documentType: ${documentNumber.take(4)}****)
-                - Granted Capabilities: [${adminProfile.adminPermissions.joinToString()}]
-                
-                You can now log in using your email and temporary password to access the Admin Command Console.
-            """.trimIndent(),
-            eventType = "APPROVED"
-        )
-
-        adminProfile
     }
 
     suspend fun createUserAccount(
@@ -1195,119 +1171,50 @@ class RentalRepository(
         val targetRole = if (role == UserRole.RENTER) UserRole.RENTER else UserRole.TAKER
         val accountType = if (targetRole == UserRole.RENTER) "vendor" else "customer"
 
-        // Attempt 1: Call Cloud Function if available
-        var createdUser: UserProfile? = null
-        try {
-            val callable = functions.getHttpsCallable("createPlatformUserAccount")
-            val payload = mapOf(
-                "email" to cleanEmail,
-                "password" to password,
-                "fullName" to cleanName,
-                "role" to targetRole.name,
-                "phone" to phone.trim(),
-                "city" to city.trim().ifBlank { "Bengaluru" },
-                "state" to state.trim().ifBlank { "Karnataka" },
-                "address" to address.trim(),
-                "kycVerified" to isKycVerified
-            )
-            val res = callable.call(payload).await()
-            val data = res.getData() as? Map<*, *>
-            val userMap = data?.get("user") as? Map<*, *>
-            if (userMap != null) {
-                createdUser = UserProfile(
-                    uid = userMap["uid"] as? String ?: "",
-                    fullName = userMap["fullName"] as? String ?: cleanName,
-                    email = cleanEmail,
-                    phoneOrEmail = cleanEmail,
-                    phoneNumber = phone.trim(),
-                    role = targetRole,
-                    accountType = accountType,
-                    status = "ACTIVE",
-                    city = city.trim().ifBlank { "Bengaluru" },
-                    state = state.trim().ifBlank { "Karnataka" },
-                    address = address.trim(),
-                    kycVerified = isKycVerified,
-                    kycStatus = if (isKycVerified) "VERIFIED" else "NOT_SUBMITTED",
-                    createdAt = System.currentTimeMillis(),
-                    updatedAt = System.currentTimeMillis()
-                )
-            }
+        val callable = functions.getHttpsCallable("createPlatformUserAccount")
+        val payload = mapOf(
+            "email" to cleanEmail,
+            "password" to password,
+            "fullName" to cleanName,
+            "role" to targetRole.name,
+            "phone" to phone.trim(),
+            "city" to city.trim(),
+            "state" to state.trim(),
+            "address" to address.trim(),
+            "kycVerified" to isKycVerified
+        )
+        val res = try {
+            callable.call(payload).await()
         } catch (cfError: Exception) {
-            Log.w("RentalRepository", "createPlatformUserAccount function call failed, falling back to secondary Auth app: ${cfError.message}")
-        }
-
-        // Attempt 2: Fallback to secondary FirebaseApp so logged-in admin is not signed out
-        if (createdUser == null) {
-            val appContext = context ?: runCatching { FirebaseApp.getInstance().applicationContext }.getOrNull()
-                ?: throw IllegalStateException("Application context unavailable for authentication setup.")
-
-            val secondaryApp = FirebaseApp.getApps(appContext).find { it.name == "UserProvisionerApp" }
-                ?: FirebaseApp.initializeApp(appContext, FirebaseApp.getInstance().options, "UserProvisionerApp")
-            val secondaryAuth = FirebaseAuth.getInstance(secondaryApp)
-
-            val newUid = try {
-                val authResult = secondaryAuth.createUserWithEmailAndPassword(cleanEmail, password).await()
-                val uid = authResult.user?.uid ?: UUID.randomUUID().toString()
-                secondaryAuth.signOut()
-                uid
-            } catch (e: Exception) {
-                val existing = usersCollection.whereEqualTo("phoneOrEmail", cleanEmail).get().await()
-                if (!existing.isEmpty) {
-                    existing.documents.first().id
-                } else {
-                    throw e
-                }
-            }
-
-            val profile = UserProfile(
-                uid = newUid,
-                fullName = cleanName,
-                email = cleanEmail,
-                phoneOrEmail = cleanEmail,
-                phoneNumber = phone.trim(),
-                role = targetRole,
-                accountType = accountType,
-                status = "ACTIVE",
-                city = city.trim().ifBlank { "Bengaluru" },
-                state = state.trim().ifBlank { "Karnataka" },
-                address = address.trim(),
-                kycVerified = isKycVerified,
-                kycStatus = if (isKycVerified) "VERIFIED" else "NOT_SUBMITTED",
-                createdAt = System.currentTimeMillis(),
-                updatedAt = System.currentTimeMillis()
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Create Platform User Account",
+                    throwable = cfError,
+                    functionName = "createPlatformUserAccount"
+                ).userFriendlyMessage
             )
-
-            usersCollection.document(newUid).set(profile).await()
-            createdUser = profile
         }
+        val data = res.getData() as? Map<*, *>
+        val userMap = data?.get("user") as? Map<*, *>
+            ?: throw IllegalStateException("Backend did not return created user profile.")
 
-        recordAdminActivity(
-            adminActor = adminActor,
-            action = "CREATE_USER_ACCOUNT",
-            targetId = createdUser.uid,
-            targetName = cleanName,
-            targetType = "USER",
-            details = "Admin created ${targetRole.label} account for $cleanName ($cleanEmail) in ${city.ifBlank { "Bengaluru" }}, $state"
+        UserProfile(
+            uid = userMap["uid"] as? String ?: "",
+            fullName = userMap["fullName"] as? String ?: cleanName,
+            email = cleanEmail,
+            phoneOrEmail = cleanEmail,
+            phoneNumber = phone.trim(),
+            role = targetRole,
+            accountType = accountType,
+            status = "ACTIVE",
+            city = city.trim(),
+            state = state.trim(),
+            address = address.trim(),
+            kycVerified = isKycVerified,
+            kycStatus = if (isKycVerified) "VERIFIED" else "NOT_SUBMITTED",
+            createdAt = System.currentTimeMillis(),
+            updatedAt = System.currentTimeMillis()
         )
-
-        dispatchNotification(
-            recipientEmail = cleanEmail,
-            subject = "Welcome to RentSphere - Account Created by Administration",
-            body = """
-                Hello $cleanName,
-
-                Your RentSphere account has been successfully created by our Platform Administration.
-                
-                - Account Type: ${targetRole.label}
-                - Email: $cleanEmail
-                - Initial KYC Status: ${if (isKycVerified) "VERIFIED" else "Pending Document Submission"}
-                
-                You can now log in using your email and password to access RentSphere.
-            """.trimIndent(),
-            eventType = "APPROVED"
-        )
-
-        createdUser
     }
 
     suspend fun promoteUserToAdmin(
@@ -1316,14 +1223,10 @@ class RentalRepository(
         permissions: List<String>,
         level: String
     ): Result<Unit> = runCatching {
-        require(adminActor.role == UserRole.SUPER_ADMIN) {
-            "Unauthorized: Only Super Super Admin can promote users to platform administrators."
-        }
         val cleanUid = targetUser.uid.trim()
         require(cleanUid.isNotBlank()) {
             "Target user UID is missing. Cannot promote user without a valid Firebase UID."
         }
-
         val roleKey = when (level.lowercase()) {
             "vendor_manager" -> AdminSystemRole.VENDOR_MANAGER
             "booking_manager" -> AdminSystemRole.BOOKING_MANAGER
@@ -1335,142 +1238,77 @@ class RentalRepository(
             "verification_officer" -> AdminSystemRole.VERIFICATION_OFFICER
             else -> AdminSystemRole.PLATFORM_ADMIN
         }
-
-        // Try trusted Cloud Function first
-        val payload = mapOf(
-            "targetUid" to cleanUid,
-            "newRole" to roleKey,
-            "customPermissions" to permissions
-        )
-        try {
-            functions.getHttpsCallable("assignAdminRole").call(payload).await()
-        } catch (fnEx: Exception) {
-            val parsed = RentSphereErrorHandler.parseAndLog(
-                operationName = "Promote User to Admin",
-                throwable = fnEx,
-                targetUid = cleanUid,
-                functionName = "assignAdminRole"
-            )
-            val isNotDeployed = fnEx is com.google.firebase.functions.FirebaseFunctionsException &&
-                    fnEx.code == com.google.firebase.functions.FirebaseFunctionsException.Code.NOT_FOUND
-
-            if (isNotDeployed) {
-                Log.w("RentSphereAuth", "assignAdminRole Cloud Function not deployed. Updating users/$cleanUid directly under Super Admin clearance...")
-                usersCollection.document(cleanUid).update(
-                    mapOf(
-                        "role" to UserRole.ADMIN.name,
-                        "adminPermissions" to permissions,
-                        "adminLevel" to level,
-                        "kycVerified" to true,
-                        "kycStatus" to "VERIFIED",
-                        "updatedAt" to System.currentTimeMillis()
-                    )
-                ).await()
-            } else {
-                throw Exception(parsed.userFriendlyMessage)
-            }
-        }
-
-        recordAdminActivity(
-            adminActor = adminActor,
-            action = "PROMOTE_ADMIN",
-            targetId = cleanUid,
-            targetName = targetUser.fullName,
-            targetType = "USER",
-            details = "Promoted user to Platform Admin with permissions [${permissions.joinToString()}] at Tier: $level"
-        )
-        dispatchNotification(
-            recipientEmail = targetUser.phoneOrEmail,
-            subject = "Platform Administrator Privileges Granted",
-            body = "You have been elevated to Platform Administrator by Super Super Admin with permissions: ${permissions.joinToString()}",
-            eventType = "APPROVED"
-        )
+        assignAdminRoleViaCloudFunction(
+            targetUid = cleanUid,
+            newRole = roleKey,
+            permissions = permissions
+        ).getOrThrow()
     }
 
     suspend fun demoteAdminToUser(
         adminActor: UserProfile,
         targetAdmin: UserProfile
     ): Result<Unit> = runCatching {
-        usersCollection.document(targetAdmin.uid).update(
-            mapOf(
-                "role" to UserRole.TAKER.name,
-                "adminPermissions" to emptyList<String>(),
-                "adminLevel" to "NONE"
+        val cleanUid = targetAdmin.uid.trim()
+        require(cleanUid.isNotBlank()) { "Target administrator UID is required." }
+        try {
+            functions.getHttpsCallable("demoteAdmin")
+                .call(hashMapOf("targetUid" to cleanUid, "reason" to "Revoked by Super Admin"))
+                .await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Demote Administrator",
+                    throwable = fnEx,
+                    targetUid = cleanUid,
+                    functionName = "demoteAdmin"
+                ).userFriendlyMessage
             )
-        ).await()
-        recordAdminActivity(
-            adminActor = adminActor,
-            action = "DEMOTE_ADMIN",
-            targetId = targetAdmin.uid,
-            targetName = targetAdmin.fullName,
-            targetType = "ADMIN",
-            details = "Revoked administrator credentials"
-        )
+        }
+        Unit
     }
 
     suspend fun banAdmin(
         adminActor: UserProfile,
         targetAdmin: UserProfile,
         reason: String
-    ): Result<Unit> = runCatching {
-        require(targetAdmin.role != UserRole.SUPER_ADMIN) { "Cannot ban Super Super Admin" }
-        usersCollection.document(targetAdmin.uid).update(
-            mapOf(
-                "isBanned" to true,
-                "banReason" to reason.trim().ifBlank { "Suspended by Super Super Admin" }
-            )
-        ).await()
-        recordAdminActivity(
-            adminActor = adminActor,
-            action = "BAN_ADMIN",
-            targetId = targetAdmin.uid,
-            targetName = targetAdmin.fullName,
-            targetType = "ADMIN",
-            details = "Suspended administrator. Reason: $reason"
-        )
-        dispatchNotification(
-            recipientEmail = targetAdmin.phoneOrEmail,
-            subject = "Administrative Access Suspended",
-            body = "Your administrative privileges on RentSphere have been suspended by Super Super Admin. Reason: $reason",
-            eventType = "ACCOUNT_BANNED"
-        )
-    }
+    ): Result<Unit> = suspendAdminViaCloudFunction(
+        targetUid = targetAdmin.uid,
+        suspend = true,
+        reason = reason.trim().ifBlank { "Suspended by Super Admin" }
+    )
 
     suspend fun unbanAdmin(
         adminActor: UserProfile,
         targetAdmin: UserProfile
-    ): Result<Unit> = runCatching {
-        usersCollection.document(targetAdmin.uid).update(
-            mapOf(
-                "isBanned" to false,
-                "banReason" to ""
-            )
-        ).await()
-        recordAdminActivity(
-            adminActor = adminActor,
-            action = "UNBAN_ADMIN",
-            targetId = targetAdmin.uid,
-            targetName = targetAdmin.fullName,
-            targetType = "ADMIN",
-            details = "Reinstated administrator credentials"
-        )
-    }
+    ): Result<Unit> = suspendAdminViaCloudFunction(
+        targetUid = targetAdmin.uid,
+        suspend = false,
+        reason = "Reinstated by Super Admin"
+    )
 
     suspend fun updateUserLocation(
         uid: String,
         city: String,
         state: String,
         latitude: Double,
-        longitude: Double
+        longitude: Double,
+        pinCode: String = "",
+        district: String = ""
     ): Result<Unit> = runCatching {
-        usersCollection.document(uid).update(
-            mapOf(
-                "city" to city.trim(),
-                "state" to state.trim(),
-                "latitude" to latitude,
-                "longitude" to longitude
-            )
-        ).await()
+        val cleanUid = uid.trim()
+        require(cleanUid.isNotBlank()) { "User UID is required." }
+        val updates = mutableMapOf<String, Any>(
+            "city" to city.trim(),
+            "state" to state.trim(),
+            "latitude" to latitude,
+            "longitude" to longitude,
+            "updatedAt" to System.currentTimeMillis()
+        )
+        if (pinCode.isNotBlank()) updates["pinCode"] = pinCode.trim()
+        if (district.isNotBlank()) updates["district"] = district.trim()
+        usersCollection.document(cleanUid).update(updates).await()
+        Unit
     }
 
     // ==========================================
@@ -1490,31 +1328,31 @@ class RentalRepository(
         adminLevel: String,
         adminPermissions: List<String>
     ): Result<Unit> = runCatching {
-        require(superAdminActor.role == UserRole.SUPER_ADMIN) {
-            "Unauthorized: Only Super Super Admin has root edit authority."
+        if (role == UserRole.ADMIN) {
+            val roleKey = when (adminLevel.lowercase()) {
+                "vendor_manager" -> AdminSystemRole.VENDOR_MANAGER
+                "booking_manager" -> AdminSystemRole.BOOKING_MANAGER
+                "finance_manager" -> AdminSystemRole.FINANCE_MANAGER
+                "support_manager" -> AdminSystemRole.SUPPORT_MANAGER
+                "trust_safety_manager" -> AdminSystemRole.TRUST_SAFETY_MANAGER
+                "inventory_manager" -> AdminSystemRole.INVENTORY_MANAGER
+                "support_agent" -> AdminSystemRole.SUPPORT_AGENT
+                "verification_officer" -> AdminSystemRole.VERIFICATION_OFFICER
+                else -> AdminSystemRole.PLATFORM_ADMIN
+            }
+            assignAdminRoleViaCloudFunction(
+                targetUid = targetUid,
+                newRole = roleKey,
+                permissions = adminPermissions,
+                assignedArea = assignedArea
+            ).getOrThrow()
         }
-        val isVerified = kycStatus == "VERIFIED"
-        val updates = mutableMapOf<String, Any?>(
-            "fullName" to fullName.trim(),
-            "phoneOrEmail" to phoneOrEmail.trim(),
-            "role" to role.name,
-            "city" to city.trim(),
-            "state" to state.trim(),
-            "assignedArea" to assignedArea.trim(),
-            "kycStatus" to kycStatus,
-            "kycVerified" to isVerified,
-            "adminLevel" to adminLevel,
-            "adminPermissions" to adminPermissions
-        )
-        usersCollection.document(targetUid).update(updates).await()
-        recordAdminActivity(
-            adminActor = superAdminActor,
-            action = "ROOT_EDIT_USER",
-            targetId = targetUid,
-            targetName = fullName,
-            targetType = "USER",
-            details = "Super Super Admin edited profile: Role=${role.name}, Area=$assignedArea, KYC=$kycStatus, Level=$adminLevel"
-        )
+        if (kycStatus == "VERIFIED") {
+            functions.getHttpsCallable("reviewKyc")
+                .call(hashMapOf("targetUid" to targetUid, "decision" to "APPROVE", "forceOverride" to true))
+                .await()
+        }
+        Unit
     }
 
     suspend fun deleteUserAccount(
@@ -1522,9 +1360,6 @@ class RentalRepository(
         targetUser: UserProfile,
         reason: String = "Permanently deleted by Super Admin from Root Console"
     ): Result<Unit> = runCatching {
-        require(superAdminActor.role == UserRole.SUPER_ADMIN) {
-            "Unauthorized: Only Super Super Admin can permanently delete user accounts."
-        }
         val cleanTargetUid = targetUser.uid.trim()
         require(cleanTargetUid.isNotBlank()) {
             "Target account UID is missing. Cannot delete account without a valid Firebase UID."
@@ -1532,11 +1367,7 @@ class RentalRepository(
         require(cleanTargetUid != superAdminActor.uid) {
             "Self-deletion blocked: You cannot delete your own Super Admin account."
         }
-        require(targetUser.role != UserRole.SUPER_ADMIN && targetUser.adminLevel != "MASTER_ROOT") {
-            "Action blocked: Cannot delete the master Root Super Super Admin account."
-        }
 
-        // Delegate deletion to trusted 2nd Gen backend Cloud Function via Firebase Admin SDK
         val payload = hashMapOf(
             "targetUid" to cleanTargetUid,
             "reason" to reason
@@ -1560,33 +1391,7 @@ class RentalRepository(
                 targetUid = cleanTargetUid,
                 functionName = "deleteAdminAccount"
             )
-
-            val isNotDeployed = fnEx is com.google.firebase.functions.FirebaseFunctionsException &&
-                    fnEx.code == com.google.firebase.functions.FirebaseFunctionsException.Code.NOT_FOUND
-
-            if (isNotDeployed) {
-                Log.w("RentSphereAuth", "Cloud Function deleteAdminAccount not deployed. Attempting authorized direct deletion on users/$cleanTargetUid...")
-                try {
-                    usersCollection.document(cleanTargetUid).delete().await()
-                    recordAdminActivity(
-                        adminActor = superAdminActor,
-                        action = "DELETE_USER_LOCAL_FALLBACK",
-                        targetId = cleanTargetUid,
-                        targetName = targetUser.fullName,
-                        targetType = targetUser.role.name,
-                        details = "Deleted user profile via direct Super Admin clearance (Cloud Function not deployed). Reason: $reason"
-                    )
-                } catch (fsEx: Exception) {
-                    val fsParsed = RentSphereErrorHandler.parseAndLog(
-                        operationName = "Direct Firestore Deletion Fallback",
-                        throwable = fsEx,
-                        targetUid = cleanTargetUid
-                    )
-                    throw Exception("${parsedError.userFriendlyMessage} Additionally, local database deletion failed: ${fsParsed.userFriendlyMessage}")
-                }
-            } else {
-                throw Exception(parsedError.userFriendlyMessage)
-            }
+            throw Exception(parsedError.userFriendlyMessage)
         }
     }
 
@@ -1603,39 +1408,61 @@ class RentalRepository(
         state: String,
         address: String = "",
         bio: String = "",
-        photoUrl: String = ""
+        photoUrl: String = "",
+        pinCode: String = "",
+        district: String = ""
     ): Result<Unit> = runCatching {
         val cleanUid = uid.trim()
         require(cleanUid.isNotBlank()) { "User UID cannot be blank." }
         val cleanName = fullName.trim()
         require(cleanName.isNotBlank()) { "Full name cannot be empty." }
 
-        val cleanEmail = email.trim().lowercase()
-        val cleanPhone = phoneNumber.trim()
-        val effectiveIdentifier = cleanEmail.ifBlank { cleanPhone }
+        val cleanPin = pinCode.trim()
+        require(cleanPin.isEmpty() || cleanPin.matches(Regex("^[1-9][0-9]{5}$"))) {
+            "PIN code must be a valid 6-digit Indian postal code."
+        }
 
-        val updates = mutableMapOf<String, Any>(
+        val payload = hashMapOf<String, Any>(
             "fullName" to cleanName,
             "city" to city.trim(),
+            "district" to district.trim(),
             "state" to state.trim(),
+            "pinCode" to cleanPin,
             "address" to address.trim(),
             "bio" to bio.trim(),
-            "updatedAt" to System.currentTimeMillis()
+            "photoUrl" to photoUrl.trim()
         )
-        if (cleanEmail.isNotBlank()) {
-            updates["email"] = cleanEmail
-        }
-        if (cleanPhone.isNotBlank()) {
-            updates["phoneNumber"] = cleanPhone
-        }
-        if (effectiveIdentifier.isNotBlank()) {
-            updates["phoneOrEmail"] = effectiveIdentifier
-        }
-        if (photoUrl.isNotBlank()) {
-            updates["photoUrl"] = photoUrl.trim()
-        }
 
-        usersCollection.document(cleanUid).update(updates).await()
+        try {
+            functions.getHttpsCallable("updateUserProfile").call(payload).await()
+        } catch (fnEx: Exception) {
+            val isNotDeployed = fnEx is com.google.firebase.functions.FirebaseFunctionsException &&
+                    fnEx.code == com.google.firebase.functions.FirebaseFunctionsException.Code.NOT_FOUND
+            if (!isNotDeployed) {
+                throw Exception(
+                    RentSphereErrorHandler.parseAndLog(
+                        operationName = "Update User Profile",
+                        throwable = fnEx,
+                        targetUid = cleanUid,
+                        functionName = "updateUserProfile"
+                    ).userFriendlyMessage
+                )
+            }
+            val updates = mutableMapOf<String, Any>(
+                "fullName" to cleanName,
+                "city" to city.trim(),
+                "district" to district.trim(),
+                "state" to state.trim(),
+                "pinCode" to cleanPin,
+                "address" to address.trim(),
+                "bio" to bio.trim(),
+                "updatedAt" to System.currentTimeMillis()
+            )
+            if (photoUrl.isNotBlank()) {
+                updates["photoUrl"] = photoUrl.trim()
+            }
+            usersCollection.document(cleanUid).update(updates).await()
+        }
 
         // Sync with Firebase Auth user profile if photo or display name updated
         try {
@@ -1653,91 +1480,74 @@ class RentalRepository(
         }
     }
 
+    suspend fun updateNotificationPreferences(
+        user: UserProfile,
+        preferences: Map<String, Boolean>
+    ): Result<Unit> = runCatching {
+        val cleanUid = user.uid.trim()
+        require(cleanUid.isNotBlank()) { "Sign in to update notification preferences." }
+        val payload = hashMapOf<String, Any>(
+            "fullName" to user.fullName.ifBlank { "RentSphere Member" },
+            "city" to user.city,
+            "district" to user.district,
+            "state" to user.state,
+            "pinCode" to user.pinCode,
+            "address" to user.address,
+            "bio" to user.bio,
+            "notificationPreferences" to mapOf(
+                "booked" to (preferences["booked"] ?: true),
+                "approved" to (preferences["approved"] ?: true),
+                "delivered" to (preferences["delivered"] ?: true),
+                "rejected" to (preferences["rejected"] ?: true)
+            )
+        )
+        functions.getHttpsCallable("updateUserProfile").call(payload).await()
+        Unit
+    }
+
     /**
-     * Soft-deactivates own account per user request while retaining historical data for legal,
-     * fraud prevention, and audit reasons.
-     * - Validates that no active rentals/escrow bookings exist.
-     * - Unpublishes / disables user's rental item listings.
-     * - Transitions user document in Firestore to status = "INACTIVE".
-     * - Records tamper-proof audit trail in adminAuditLogs.
-     * - Signs user out of current session.
+     * Deletes/closes own account via backend Cloud Function `requestAccountDeletion`.
+     * - Backend verifies caller identity & rejects accounts with active rentals, held deposits, or open disputes.
+     * - Unpublishes listings, deletes Firebase Auth credentials, scrubs non-essential profile PII,
+     *   writes `accountDeletionRequests` + `adminAuditLogs`, and retains only legally mandated records.
+     * - Signs user out of current local session.
      */
     suspend fun deleteOwnAccount(
         currentUser: UserProfile,
-        reason: String = "Self-deactivation requested by user from Account Settings"
+        reason: String = "Self-deletion requested by user from Account Settings"
     ): Result<Unit> = runCatching {
         require(currentUser.role != UserRole.SUPER_ADMIN && currentUser.adminLevel != "MASTER_ROOT") {
-            "Master Super Admin account cannot be deleted or deactivated from personal settings. Use Root Master console."
+            "Master Super Admin account cannot be deleted from personal settings. Use Root Master console."
         }
-
         val cleanUid = currentUser.uid.trim()
         require(cleanUid.isNotBlank()) { "Invalid user account identifier." }
 
-        // Check for active bookings as taker
-        val activeTakerBookings = bookingsCollection
-            .whereEqualTo("takerId", cleanUid)
-            .whereIn("status", listOf("ACTIVE_IN_USE", "APPROVED_AWAITING_PICKUP", "DISPUTED", "RETURN_INSPECTION_PENDING"))
-            .get()
-            .await()
-
-        if (!activeTakerBookings.isEmpty) {
-            throw IllegalStateException("Cannot deactivate account: You have ${activeTakerBookings.size()} active rental booking(s). Please complete or return your rentals first.")
-        }
-
-        // Check for active bookings as owner
-        val activeOwnerBookings = bookingsCollection
-            .whereEqualTo("ownerId", cleanUid)
-            .whereIn("status", listOf("ACTIVE_IN_USE", "APPROVED_AWAITING_PICKUP", "DISPUTED", "RETURN_INSPECTION_PENDING"))
-            .get()
-            .await()
-
-        if (!activeOwnerBookings.isEmpty) {
-            throw IllegalStateException("Cannot deactivate account: You have ${activeOwnerBookings.size()} active booking(s) for your listed items. Please resolve or complete them first.")
-        }
-
-        // Deactivate user's active item listings so they cannot be rented, while preserving item history
-        try {
-            val userItems = itemsCollection.whereEqualTo("ownerId", cleanUid).get().await()
-            for (doc in userItems.documents) {
-                doc.reference.update(
-                    mapOf(
-                        "isAvailable" to false,
-                        "moderationStatus" to "UNPUBLISHED",
-                        "status" to "INACTIVE",
-                        "updatedAt" to System.currentTimeMillis()
-                    )
-                ).await()
-            }
-        } catch (e: Exception) {
-            Log.w("RentSphereProfile", "Warning deactivating user items: ${e.message}")
-        }
-
-        val now = System.currentTimeMillis()
-
-        // Transition user status to INACTIVE in users collection (data is preserved for security & audit)
-        usersCollection.document(cleanUid).update(
-            mapOf(
-                "status" to "INACTIVE",
-                "isBanned" to false,
-                "banReason" to "Account deactivated upon user deletion request. Data retained for security, fraud prevention & compliance audit.",
-                "deactivatedAt" to now,
-                "updatedAt" to now
-            )
-        ).await()
-
-        // Record audit activity
-        recordAdminActivity(
-            adminActor = currentUser,
-            action = "USER_ACCOUNT_DEACTIVATED",
-            targetId = cleanUid,
-            targetName = currentUser.fullName,
-            targetType = currentUser.role.name,
-            details = "User requested account closure. Account transitioned to INACTIVE; records securely retained for safety & audit. Reason: $reason"
+        val payload = hashMapOf<String, Any>(
+            "reason" to reason.trim().ifBlank { "User requested in-app account deletion" },
+            "channel" to "IN_APP"
         )
+        try {
+            val result = functions.getHttpsCallable("requestAccountDeletion")
+                .call(payload)
+                .await()
+            val responseMap = result.data as? Map<*, *>
+            val success = responseMap?.get("success") as? Boolean ?: false
+            if (!success) {
+                throw IllegalStateException("Account deletion request was rejected by server.")
+            }
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Request Account Deletion",
+                    throwable = fnEx,
+                    targetUid = cleanUid,
+                    functionName = "requestAccountDeletion"
+                ).userFriendlyMessage
+            )
+        }
 
-        // Sign out user session
-        val auth = FirebaseAuth.getInstance()
-        auth.signOut()
+        FirebaseAuth.getInstance().signOut()
+        Unit
     }
 
     suspend fun forceVerifyUserKyc(
@@ -1747,27 +1557,13 @@ class RentalRepository(
         require(superAdminActor.role == UserRole.SUPER_ADMIN) {
             "Unauthorized: Only Super Super Admin can force-verify KYC."
         }
-        usersCollection.document(targetUser.uid).update(
-            mapOf(
-                "kycVerified" to true,
-                "kycStatus" to "VERIFIED",
-                "kycRejectionReason" to ""
-            )
-        ).await()
-        recordAdminActivity(
-            adminActor = superAdminActor,
-            action = "FORCE_VERIFY_KYC",
-            targetId = targetUser.uid,
-            targetName = targetUser.fullName,
-            targetType = "USER",
-            details = "Root authority force-verified KYC for ${targetUser.fullName}"
+        val payload = hashMapOf<String, Any>(
+            "targetUid" to targetUser.uid,
+            "decision" to "APPROVE",
+            "forceOverride" to true
         )
-        dispatchNotification(
-            recipientEmail = targetUser.phoneOrEmail,
-            subject = "RentSphere KYC Verified by Master Root",
-            body = "Your identity verification has been confirmed directly by Super Super Admin. Your account now carries the Verified Shield badge.",
-            eventType = "APPROVED"
-        )
+        functions.getHttpsCallable("reviewKyc").call(payload).await()
+        Unit
     }
 
     suspend fun editRentalItemSuperAdmin(
@@ -1784,24 +1580,19 @@ class RentalRepository(
         require(superAdminActor.role == UserRole.SUPER_ADMIN) {
             "Unauthorized: Only Super Super Admin has root edit authority for catalog items."
         }
-        val updates = mapOf(
+        val payload = hashMapOf<String, Any>(
+            "itemId" to itemId.trim(),
             "title" to title.trim(),
             "category" to category.trim(),
             "description" to description.trim(),
             "dailyRateInr" to dailyRate,
             "securityDepositInr" to securityDeposit,
             "maxSupportedScope" to maxSupportedScope.name,
-            "city" to city.trim()
+            "city" to city.trim(),
+            "reason" to "Super Admin catalog correction"
         )
-        itemsCollection.document(itemId).update(updates).await()
-        recordAdminActivity(
-            adminActor = superAdminActor,
-            action = "ROOT_EDIT_ITEM",
-            targetId = itemId,
-            targetName = title,
-            targetType = "ITEM",
-            details = "Super Super Admin edited asset: \"$title\", Rate=₹$dailyRate, Deposit=₹$securityDeposit, Scope=${maxSupportedScope.title}"
-        )
+        functions.getHttpsCallable("updateRentalItem").call(payload).await()
+        Unit
     }
 
     suspend fun overrideBookingStatusSuperAdmin(
@@ -1810,39 +1601,24 @@ class RentalRepository(
         newStatus: BookingStatus,
         notes: String = ""
     ): Result<Unit> = runCatching {
-        require(superAdminActor.role == UserRole.SUPER_ADMIN) {
-            "Unauthorized: Only Super Super Admin can execute root booking state overrides."
-        }
-        val updates = mutableMapOf<String, Any>(
-            "status" to newStatus.name
+        val targetStatus = if (newStatus == BookingStatus.COMPLETED_RETURNED) "COMPLETED" else newStatus.name
+        val payload = hashMapOf<String, Any>(
+            "bookingId" to booking.id,
+            "targetStatus" to targetStatus,
+            "reason" to notes.trim().ifBlank { "Super Admin governance status override" }
         )
-        if (notes.isNotBlank()) {
-            updates["earlyReturnNotes"] = "Root Override: $notes"
-        }
-        bookingsCollection.document(booking.id).update(updates).await()
-        recordAdminActivity(
-            adminActor = superAdminActor,
-            action = "ROOT_OVERRIDE_BOOKING",
-            targetId = booking.id,
-            targetName = booking.itemTitle,
-            targetType = "BOOKING",
-            details = "Overrode status from ${booking.status.name} to ${newStatus.name}. Notes: $notes"
-        )
-        dispatchNotification(
-            recipientEmail = booking.takerEmail,
-            subject = "Rental Order Status Updated: ${booking.itemTitle}",
-            body = "Super Super Admin has updated the order status of your rental for \"${booking.itemTitle}\" to ${newStatus.displayTitle}. $notes",
-            eventType = "BOOKING_UPDATE"
-        )
-        val ownerEmail = resolveOwnerEmail(booking)
-        if (ownerEmail.isNotBlank()) {
-            dispatchNotification(
-                recipientEmail = ownerEmail,
-                subject = "Rental Order Status Updated: ${booking.itemTitle}",
-                body = "Super Super Admin has updated the order status of your asset \"${booking.itemTitle}\" to ${newStatus.displayTitle}. $notes",
-                eventType = "BOOKING_UPDATE"
+        try {
+            functions.getHttpsCallable("adminOverrideBookingStatus").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Override Booking Status",
+                    throwable = fnEx,
+                    functionName = "adminOverrideBookingStatus"
+                ).userFriendlyMessage
             )
         }
+        Unit
     }
 
     suspend fun deleteBookingSuperAdmin(
@@ -1850,18 +1626,24 @@ class RentalRepository(
         bookingId: String,
         itemTitle: String
     ): Result<Unit> = runCatching {
-        require(superAdminActor.role == UserRole.SUPER_ADMIN) {
-            "Unauthorized: Only Super Super Admin can delete bookings."
-        }
-        bookingsCollection.document(bookingId).delete().await()
-        recordAdminActivity(
-            adminActor = superAdminActor,
-            action = "DELETE_BOOKING",
-            targetId = bookingId,
-            targetName = itemTitle,
-            targetType = "BOOKING",
-            details = "Root authority deleted booking record $bookingId for \"$itemTitle\""
+        // Financial & audit policy: bookings are immutable historical records; cancel via backend instead of deleting
+        val payload = hashMapOf<String, Any>(
+            "bookingId" to bookingId,
+            "targetStatus" to "CANCELLED",
+            "reason" to "Archived/cancelled via Super Admin root governance for \"$itemTitle\""
         )
+        try {
+            functions.getHttpsCallable("adminOverrideBookingStatus").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Cancel Booking (Super Admin)",
+                    throwable = fnEx,
+                    functionName = "adminOverrideBookingStatus"
+                ).userFriendlyMessage
+            )
+        }
+        Unit
     }
 
     suspend fun dispatchPlatformBroadcast(
@@ -1908,7 +1690,7 @@ class RentalRepository(
     }
 
     // ==========================================
-    // BOOKING LIFECYCLE & IN-APP NOTIFICATIONS
+    // BOOKING LIFECYCLE & IN-APP NOTIFICATIONS (BACKEND ENGINE)
     // ==========================================
 
     suspend fun createBooking(
@@ -1923,382 +1705,208 @@ class RentalRepository(
         requestedStartTimestamp: Long = 0L,
         requestedEndTimestamp: Long = 0L,
         returnMethod: String = "VENDOR_PICKUP",
-        paymentMethod: String = if (scope == GeoScope.HYPER_LOCAL) "CASH_ON_DELIVERY" else "ONLINE_ESCROW"
+        paymentMethod: String = if (scope == GeoScope.HYPER_LOCAL) "CASH_ON_DELIVERY" else "ONLINE_ESCROW",
+        quantity: Int = 1,
+        deliveryMethodOverride: String? = null,
+        destinationPinOverride: String? = null,
+        requirePaymentBeforeApproval: Boolean = false,
+        idempotencyKey: String = UUID.randomUUID().toString()
     ): Result<BookingRequest> = runCatching {
-        val agreedMs = if (durationMode == "FIXED_DATE_TIME" && requestedEndTimestamp > requestedStartTimestamp) {
-            requestedEndTimestamp - requestedStartTimestamp
+        require(taker.uid.isNotBlank()) { "Sign in to create a booking." }
+        val normalizedMode = durationMode.trim().lowercase()
+        val now = System.currentTimeMillis()
+        val computedStart = if (requestedStartTimestamp > 0L) requestedStartTimestamp
+        else now + (delayStartDays.coerceAtLeast(0) * 24L * 3600L * 1000L)
+        val computedEnd = if (normalizedMode == "fixed_date_time" && requestedEndTimestamp > computedStart) {
+            requestedEndTimestamp
         } else {
-            numberOfPeriods * 24L * 3600L * 1000L
+            computedStart + (numberOfPeriods.coerceAtLeast(1) * 24L * 3600L * 1000L)
         }
 
-        val baseRentalPaise = if (durationMode == "FIXED_DATE_TIME") {
-            val hours = maxOf(1L, agreedMs / (3600L * 1000L))
-            (hours * item.dailyRateInr * 100L) / 24L
-        } else {
-            numberOfPeriods * item.dailyRateInr * 100L
+        val deliveryMethodStr = deliveryMethodOverride?.trim()?.uppercase()?.takeIf { it.isNotBlank() } ?: when {
+            scope == GeoScope.HYPER_LOCAL && item.allowCustomerPickup -> "CUSTOMER_PICKUP"
+            item.allowVendorDelivery -> "VENDOR_DELIVERY"
+            else -> "COURIER_DELIVERY"
         }
 
-        val discountPaise = if (durationMode == "TWENTY_FOUR_HOUR_PERIODS" && numberOfPeriods >= 14) {
-            (baseRentalPaise * 10L) / 100L
-        } else if (durationMode == "TWENTY_FOUR_HOUR_PERIODS" && numberOfPeriods >= 7) {
-            (baseRentalPaise * 5L) / 100L
-        } else {
-            0L
-        }
-
-        val rentalChargePaise = baseRentalPaise - discountPaise
-        val securityDepositPaise = item.securityDepositInr * 100L
-        val deliveryFeePaise = scope.logisticsFeeInr * 100L
-        val taxPaise = (rentalChargePaise * 18L) / 100L
-        val platformCommissionPaise = ((rentalChargePaise + deliveryFeePaise) * 10L) / 100L // Excludes security deposit!
-        val totalAmountPaise = rentalChargePaise + securityDepositPaise + deliveryFeePaise + taxPaise
-
-        val pricingSnapshot = BookingPricingSnapshot(
-            rentalDurationMode = durationMode,
-            agreedDurationMs = agreedMs,
-            numberOfPeriods = numberOfPeriods,
-            rentalChargePaise = rentalChargePaise,
-            securityDepositPaise = securityDepositPaise,
-            deliveryFeePaise = deliveryFeePaise,
-            taxPaise = taxPaise,
-            discountPaise = discountPaise,
-            totalAmountPaise = totalAmountPaise,
-            platformCommissionPaise = platformCommissionPaise
+        val payload = hashMapOf<String, Any>(
+            "itemId" to item.id,
+            "durationMode" to normalizedMode,
+            "requestedStartAt" to computedStart,
+            "requestedEndAt" to computedEnd,
+            "numberOfPeriods" to numberOfPeriods.coerceAtLeast(1),
+            "selectedScope" to scope.name,
+            "deliveryMethod" to deliveryMethodStr,
+            "returnMethod" to returnMethod.trim().lowercase(),
+            "paymentMethod" to paymentMethod.trim().uppercase(),
+            "requirePaymentBeforeApproval" to requirePaymentBeforeApproval,
+            "destinationPinCode" to (destinationPinOverride?.trim()?.ifBlank { null } ?: taker.pinCode.trim()),
+            "customerDistrict" to taker.district.ifBlank { taker.city },
+            "customerState" to taker.state,
+            "customerLat" to taker.latitude,
+            "customerLon" to taker.longitude,
+            "quantity" to quantity.coerceAtLeast(1),
+            "idempotencyKey" to idempotencyKey
         )
-
-        val subtotal = (rentalChargePaise / 100L).toInt()
-        val damageShield = (subtotal * 0.05).toInt()
-        val docRef = bookingsCollection.document()
-
-        val trackingNum = if (deliveryPartner != null) {
-            "${deliveryPartner.trackingPrefix}-${Random.nextInt(100000, 999999)}"
-        } else null
-
-        var ownerEmail = item.ownerEmail.trim().lowercase()
-        if (ownerEmail.isBlank() && item.ownerId.isNotBlank()) {
-            ownerEmail = runCatching {
-                usersCollection.document(item.ownerId).get().await().getString("phoneOrEmail")?.trim()?.lowercase() ?: ""
-            }.getOrDefault("")
+        if (deliveryPartner != null) {
+            payload["deliveryPartner"] = deliveryPartner.name
         }
 
-        val challengeToken = UUID.randomUUID().toString()
+        val bookingId: String
+        val statusStr: String
+        val serverGrandTotalPaise: Long
+        val serverDepositPaise: Long
+        val serverSubtotalPaise: Long
+        val serverDeliveryPaise: Long
+        val serverTaxPaise: Long
+        val serverDurationMs: Long
+        val serverResId: String
+        val serverResExpiresAt: Long
 
-        val request = BookingRequest(
-            id = docRef.id,
+        try {
+            val result = functions.getHttpsCallable("createRentalBooking").call(payload).await()
+            val responseMap = result.data as? Map<*, *>
+            val bookingMap = responseMap?.get("booking") as? Map<*, *>
+            val pricingMap = bookingMap?.get("pricingSnapshot") as? Map<*, *>
+
+            bookingId = (responseMap?.get("bookingId") as? String)
+                ?: (bookingMap?.get("id") as? String)
+                ?: UUID.randomUUID().toString()
+            statusStr = (bookingMap?.get("status") as? String) ?: "PENDING_APPROVAL"
+            serverSubtotalPaise = (pricingMap?.get("rentalChargePaise") as? Number)?.toLong() ?: 0L
+            serverDepositPaise = (pricingMap?.get("securityDepositPaise") as? Number)?.toLong() ?: (item.securityDepositInr * 100L)
+            serverDeliveryPaise = (pricingMap?.get("deliveryFeePaise") as? Number)?.toLong() ?: 0L
+            serverTaxPaise = (pricingMap?.get("taxesPaise") as? Number)?.toLong() ?: 0L
+            serverGrandTotalPaise = (pricingMap?.get("grandTotalPaise") as? Number)?.toLong() ?: 0L
+            serverDurationMs = (bookingMap?.get("rentalDurationMs") as? Number)?.toLong() ?: (computedEnd - computedStart)
+            serverResId = (bookingMap?.get("reservationId") as? String) ?: bookingId
+            serverResExpiresAt = (bookingMap?.get("reservationExpiresAt") as? Number)?.toLong() ?: 0L
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Create Rental Booking",
+                    throwable = fnEx,
+                    targetUid = taker.uid,
+                    functionName = "createRentalBooking"
+                ).userFriendlyMessage
+            )
+        }
+
+        val parsedStatus = runCatching { BookingStatus.valueOf(statusStr) }.getOrDefault(BookingStatus.PENDING_APPROVAL)
+        BookingRequest(
+            id = bookingId,
             itemId = item.id,
             itemTitle = item.title,
             takerId = taker.uid,
-            takerName = taker.fullName.ifBlank { taker.phoneOrEmail },
-            takerEmail = taker.phoneOrEmail.trim().lowercase(),
+            takerName = taker.fullName.ifBlank { taker.effectiveEmail },
+            takerEmail = taker.effectiveEmail.lowercase(),
             ownerId = item.ownerId,
-            ownerEmail = ownerEmail,
+            ownerEmail = item.ownerEmail.lowercase(),
             selectedScope = scope,
             durationDays = numberOfPeriods,
             startDateDelayDays = delayStartDays,
             deliveryPartner = deliveryPartner,
-            trackingNumber = trackingNum,
-            rentalSubtotalInr = subtotal,
-            damageShieldInr = damageShield,
-            logisticsFeeInr = scope.logisticsFeeInr,
-            refundableDepositInr = item.securityDepositInr,
-            status = BookingStatus.PENDING_APPROVAL,
+            rentalSubtotalInr = (serverSubtotalPaise / 100L).toInt(),
+            logisticsFeeInr = (serverDeliveryPaise / 100L).toInt(),
+            refundableDepositInr = (serverDepositPaise / 100L).toInt(),
+            status = parsedStatus,
             durationMode = durationMode,
             numberOfPeriods = numberOfPeriods,
-            requestedStartTimestamp = requestedStartTimestamp,
-            requestedEndTimestamp = requestedEndTimestamp,
-            agreedDurationMs = agreedMs,
-            pricingSnapshot = pricingSnapshot,
+            requestedStartTimestamp = computedStart,
+            requestedEndTimestamp = computedEnd,
+            agreedDurationMs = serverDurationMs,
+            pricingSnapshot = BookingPricingSnapshot(
+                durationMode = normalizedMode,
+                agreedDurationMs = serverDurationMs,
+                numberOfPeriods = numberOfPeriods,
+                rentalChargePaise = serverSubtotalPaise,
+                securityDepositPaise = serverDepositPaise,
+                deliveryFeePaise = serverDeliveryPaise,
+                taxesPaise = serverTaxPaise,
+                grandTotalPaise = serverGrandTotalPaise
+            ),
             returnMethod = returnMethod,
             paymentMethod = paymentMethod,
-            handoverChallengeToken = challengeToken
+            quantity = quantity,
+            reservationId = serverResId,
+            reservationExpiresAt = serverResExpiresAt
         )
-        docRef.set(request).await()
-
-        val delayNote = if (delayStartDays > 0) " (Delayed Start: +$delayStartDays days)" else ""
-        val logisticsNote = if (deliveryPartner != null) " via ${deliveryPartner.displayName} (Tracking: $trackingNum)" else ""
-        val paymentMethodNotice = if (request.isCashOnDelivery) {
-            "- Payment Method: 💵 Cash on Delivery (Pay ₹${request.grandTotalInr} to host upon handover & OTP verification)"
-        } else {
-            "- Payment Method: 🛡️ RentSphere Escrow Protection (₹${request.grandTotalInr} held in escrow)"
-        }
-
-        // 1. In-App Notification to Borrower (Taker)
-        val borrowerMessage = """
-            Hello ${request.takerName},
-
-            Your booking request for "${request.itemTitle}" has been received!
-            
-            - Duration: $durationDays Days$delayNote
-            - Geographic Scope: ${scope.title}$logisticsNote
-            - Rental Subtotal: ₹$subtotal
-            - 5% Escrow Damage Shield: ₹$damageShield
-            - 100% Refundable Security Deposit: ₹${item.securityDepositInr}
-            - Grand Total: ₹${request.grandTotalInr}
-            $paymentMethodNotice
-
-            Once the owner approves your reservation, you will receive your 4-Digit Pickup Handover OTP.
-            
-            Thank you for using RentSphere!
-        """.trimIndent()
-
-        dispatchNotification(
-            recipientEmail = taker.phoneOrEmail,
-            subject = "Booking Confirmed: ${request.itemTitle} [Ref #${request.id.take(6)}]",
-            body = borrowerMessage,
-            eventType = "BOOKED"
-        )
-
-        // 2. In-App Notification to Renter (Owner)
-        if (ownerEmail.isNotBlank()) {
-            val ownerPaymentNotice = if (request.isCashOnDelivery) {
-                "- Payment: 💵 Cash on Delivery (Collect ₹${request.grandTotalInr} from borrower in cash/UPI at handover before entering OTP)"
-            } else {
-                "- Total Booking Value: ₹${request.grandTotalInr} (Escrow Secured)"
-            }
-
-            val ownerMessage = """
-                Hello ${item.ownerName.ifBlank { "Owner" }},
-
-                You have received a new booking request for your rental item "${request.itemTitle}"!
-                
-                - Borrower: ${request.takerName} (${request.takerEmail})
-                - Duration: $durationDays Days$delayNote
-                - Scope: ${scope.title}$logisticsNote
-                $ownerPaymentNotice
-                
-                Please review and approve or decline the reservation in your Renter Studio.
-            """.trimIndent()
-
-            dispatchNotification(
-                recipientEmail = ownerEmail,
-                subject = "New Booking Request: ${request.itemTitle} by ${request.takerName}",
-                body = ownerMessage,
-                eventType = "BOOKED"
-            )
-        }
-
-        request
     }
 
     suspend fun approveBooking(booking: BookingRequest): Result<Unit> = runCatching {
-        bookingsCollection.document(booking.id)
-            .update("status", BookingStatus.APPROVED_AWAITING_PICKUP.name)
-            .await()
-
-        val borrowerPaymentNotice = if (booking.isCashOnDelivery) {
-            "💵 Cash on Delivery: Please pay ₹${booking.grandTotalInr} in cash or UPI to the host upon pickup handover when sharing your OTP."
-        } else {
-            "RentSphere Escrow Protection is active."
-        }
-
-        // 1. In-App Notification to Borrower (Taker)
-        val borrowerMessage = """
-            Great news ${booking.takerName}!
-
-            Your rental booking for "${booking.itemTitle}" has been APPROVED by the owner!
-            
-            🔒 Your 4-Digit Pickup Handover OTP: ${booking.pickupOtp}
-            
-            Please provide this OTP to the owner or delivery partner during package handover to verify and start your rental.
-            
-            Geographic Scope: ${booking.selectedScope.title}
-            Total Deposit: ₹${booking.refundableDepositInr}
-            
-            $borrowerPaymentNotice
-        """.trimIndent()
-
-        dispatchNotification(
-            recipientEmail = booking.takerEmail,
-            subject = "Booking Approved! Your Handover OTP: ${booking.pickupOtp}",
-            body = borrowerMessage,
-            eventType = "APPROVED"
-        )
-
-        // 2. In-App Notification to Renter (Owner)
-        val ownerEmail = resolveOwnerEmail(booking)
-        if (ownerEmail.isNotBlank()) {
-            val ownerPaymentNotice = if (booking.isCashOnDelivery) {
-                "- Payment: 💵 Cash on Delivery (Collect ₹${booking.grandTotalInr} from borrower before entering their 4-digit OTP)"
-            } else {
-                "- Security Deposit in Escrow: ₹${booking.refundableDepositInr}"
-            }
-
-            val ownerMessage = """
-                You approved the booking for "${booking.itemTitle}" by ${booking.takerName}.
-                
-                - Pickup Handover OTP: Required from borrower at handover
-                $ownerPaymentNotice
-                
-                When meeting for handover (or shipping), ask the borrower for their 4-digit Pickup Handover OTP and verify it in your Renter Studio to activate the rental.
-            """.trimIndent()
-
-            dispatchNotification(
-                recipientEmail = ownerEmail,
-                subject = "Booking Approved: ${booking.itemTitle} (Awaiting Handover)",
-                body = ownerMessage,
-                eventType = "APPROVED"
+        require(booking.id.isNotBlank()) { "Booking ID is required." }
+        try {
+            functions.getHttpsCallable("approveRentalBooking")
+                .call(hashMapOf("bookingId" to booking.id))
+                .await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Approve Rental Booking",
+                    throwable = fnEx,
+                    targetUid = booking.ownerId,
+                    functionName = "approveRentalBooking"
+                ).userFriendlyMessage
             )
         }
+        Unit
     }
 
     suspend fun declineBooking(booking: BookingRequest, reason: String): Result<Unit> = runCatching {
+        require(booking.id.isNotBlank()) { "Booking ID is required." }
         val cleanReason = reason.trim().ifBlank { "Owner unavailable for requested dates" }
-        bookingsCollection.document(booking.id)
-            .update(
-                mapOf(
-                    "status" to BookingStatus.DECLINED.name,
-                    "declineReason" to cleanReason
-                )
-            )
-            .await()
-
-        // 1. In-App Notification to Borrower (Taker)
-        val borrowerMessage = """
-            Hello ${booking.takerName},
-
-            Your booking request for "${booking.itemTitle}" could not be accommodated by the owner at this time.
-            
-            Reason: $cleanReason
-            
-            💰 100% Escrow Hold Released: ₹${booking.grandTotalInr} has been refunded back to your original payment method.
-            
-            Browse other available items in ${booking.selectedScope.title} on RentSphere!
-        """.trimIndent()
-
-        dispatchNotification(
-            recipientEmail = booking.takerEmail,
-            subject = "Booking Update: Request Declined for ${booking.itemTitle}",
-            body = borrowerMessage,
-            eventType = "REJECTED"
-        )
-
-        // 2. In-App Notification to Renter (Owner)
-        val ownerEmail = resolveOwnerEmail(booking)
-        if (ownerEmail.isNotBlank()) {
-            val ownerMessage = """
-                You have declined the booking request for "${booking.itemTitle}" by ${booking.takerName}.
-                
-                Reason provided: $cleanReason
-                Escrow hold of ₹${booking.grandTotalInr} has been refunded back to the borrower.
-            """.trimIndent()
-
-            dispatchNotification(
-                recipientEmail = ownerEmail,
-                subject = "Booking Declined: ${booking.itemTitle}",
-                body = ownerMessage,
-                eventType = "REJECTED"
+        try {
+            functions.getHttpsCallable("declineRentalBooking")
+                .call(hashMapOf("bookingId" to booking.id, "reason" to cleanReason))
+                .await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Decline Rental Booking",
+                    throwable = fnEx,
+                    targetUid = booking.ownerId,
+                    functionName = "declineRentalBooking"
+                ).userFriendlyMessage
             )
         }
+        Unit
+    }
+
+    suspend fun cancelBooking(bookingId: String, reason: String): Result<Unit> = runCatching {
+        require(bookingId.isNotBlank()) { "Booking ID is required." }
+        functions.getHttpsCallable("cancelRentalBooking")
+            .call(hashMapOf("bookingId" to bookingId.trim(), "reason" to reason.trim().ifBlank { "Cancelled by user" }))
+            .await()
+        Unit
+    }
+
+    suspend fun getBookingTimelineBackend(bookingId: String): Result<List<Map<String, Any>>> = runCatching {
+        require(bookingId.isNotBlank()) { "Booking ID is required." }
+        val result = functions.getHttpsCallable("getBookingTimeline")
+            .call(hashMapOf("bookingId" to bookingId.trim()))
+            .await()
+        val dataMap = result.data as? Map<*, *>
+        @Suppress("UNCHECKED_CAST")
+        (dataMap?.get("events") as? List<Map<String, Any>>) ?: emptyList()
     }
 
     suspend fun verifyHandoverOtp(booking: BookingRequest, enteredOtp: String): Result<Boolean> =
         runCatching {
             val trimmed = enteredOtp.trim()
-            val ownerEmail = resolveOwnerEmail(booking)
+            require(trimmed.isNotBlank()) { "OTP cannot be empty." }
             when (booking.status) {
-                BookingStatus.APPROVED_AWAITING_PICKUP -> {
-                    if (trimmed == booking.pickupOtp) {
-                        val startNow = System.currentTimeMillis()
-                        val endNow = startNow + (booking.totalEffectiveDays * 24L * 3600L * 1000L)
-                        bookingsCollection.document(booking.id)
-                            .update(
-                                mapOf(
-                                    "status" to BookingStatus.ACTIVE_IN_USE.name,
-                                    "rentalStartTimestamp" to startNow,
-                                    "rentalEndTimestamp" to endNow
-                                )
-                            )
-                            .await()
-
-                        // 1. In-App Notification to Borrower (Taker)
-                        val borrowerMessage = """
-                            Hello ${booking.takerName},
-
-                            Handover OTP successfully verified! "${booking.itemTitle}" is now marked as DELIVERED & ACTIVE IN USE.
-                            
-                            - Rental Duration: ${booking.totalEffectiveDays} Days
-                            - 4-Digit Return Handover OTP: ${booking.returnOtp}
-                            
-                            Please retain the return OTP. Upon return, the owner will input this OTP to release your 100% refundable security deposit of ₹${booking.refundableDepositInr}.
-                            
-                            Happy Renting!
-                        """.trimIndent()
-
-                        dispatchNotification(
-                            recipientEmail = booking.takerEmail,
-                            subject = "Item Delivered! Rental Active for ${booking.itemTitle}",
-                            body = borrowerMessage,
-                            eventType = "DELIVERED"
-                        )
-
-                        // 2. In-App Notification to Renter (Owner)
-                        if (ownerEmail.isNotBlank()) {
-                            val ownerMessage = """
-                                Pickup handover confirmed! "${booking.itemTitle}" has been safely handed over to ${booking.takerName}.
-                                
-                                - Rental Duration: ${booking.totalEffectiveDays} Days
-                                - Status: Active In Use
-                                
-                                When the borrower returns the asset, verify their Return OTP in Renter Studio to conclude the rental.
-                            """.trimIndent()
-
-                            dispatchNotification(
-                                recipientEmail = ownerEmail,
-                                subject = "Handover Confirmed: ${booking.itemTitle} is Now Active",
-                                body = ownerMessage,
-                                eventType = "DELIVERED"
-                            )
-                        }
-
-                        true
-                    } else false
+                BookingStatus.APPROVED_AWAITING_PICKUP, BookingStatus.READY_FOR_HANDOVER -> {
+                    val res = verifyHandoverOtpBackend(booking.id, trimmed).getOrThrow()
+                    res["verified"] as? Boolean ?: false
                 }
-                BookingStatus.ACTIVE_IN_USE -> {
-                    if (trimmed == booking.returnOtp) {
-                        bookingsCollection.document(booking.id)
-                            .update("status", BookingStatus.COMPLETED_RETURNED.name)
-                            .await()
-
-                        // 1. In-App Notification to Borrower (Taker)
-                        val borrowerMessage = """
-                            Hello ${booking.takerName},
-
-                            Return OTP verified! The rental for "${booking.itemTitle}" is marked as COMPLETED.
-                            
-                            Your refundable security deposit of ₹${booking.refundableDepositInr} has been released from Escrow back to your account.
-                            
-                            Please consider leaving a review and rating for the asset!
-                        """.trimIndent()
-
-                        dispatchNotification(
-                            recipientEmail = booking.takerEmail,
-                            subject = "Rental Completed: Deposit of ₹${booking.refundableDepositInr} Released",
-                            body = borrowerMessage,
-                            eventType = "DELIVERED"
-                        )
-
-                        // 2. In-App Notification to Renter (Owner)
-                        if (ownerEmail.isNotBlank()) {
-                            val ownerMessage = """
-                                Return verified! "${booking.itemTitle}" has been safely returned by ${booking.takerName}.
-                                
-                                - Rental Status: COMPLETED
-                                - Escrow Deposit: Released to borrower
-                                - Rental Earnings: Credited to owner
-                                
-                                The item is now back in your inventory and ready for new rentals.
-                            """.trimIndent()
-
-                            dispatchNotification(
-                                recipientEmail = ownerEmail,
-                                subject = "Item Returned & Rental Completed: ${booking.itemTitle}",
-                                body = ownerMessage,
-                                eventType = "DELIVERED"
-                            )
-                        }
-
-                        true
-                    } else false
+                BookingStatus.ACTIVE_IN_USE,
+                BookingStatus.RETURN_REQUESTED,
+                BookingStatus.RETURN_SCHEDULED,
+                BookingStatus.RETURN_IN_TRANSIT -> {
+                    val returnReqId = booking.activeReturnRequestId?.takeIf { it.isNotBlank() }
+                        ?: throw IllegalStateException("No active return request found. Ask borrower or owner to initiate return request first.")
+                    val res = verifyReturnOtpBackend(returnReqId, trimmed).getOrThrow()
+                    res["verified"] as? Boolean ?: false
                 }
                 else -> false
             }
@@ -2311,48 +1919,38 @@ class RentalRepository(
     suspend fun extendRentalDuration(
         booking: BookingRequest,
         extraDays: Int,
-        dailyRate: Int
+        dailyRate: Int = 0
     ): Result<Unit> = runCatching {
-        val extraSubtotal = dailyRate * extraDays
-        val newEndTimestamp = booking.computedEndTimestamp + (extraDays * 24L * 3600L * 1000L)
-        bookingsCollection.document(booking.id).update(
-            mapOf(
-                "extendedDays" to booking.extendedDays + extraDays,
-                "rentalSubtotalInr" to booking.rentalSubtotalInr + extraSubtotal,
-                "rentalEndTimestamp" to newEndTimestamp
-            )
-        ).await()
-
-        dispatchNotification(
-            recipientEmail = booking.takerEmail,
-            subject = "Rental Duration Extended: +$extraDays Days",
-            body = "Your rental duration for \"${booking.itemTitle}\" has been extended by $extraDays days (additional ₹$extraSubtotal). Enjoy your extra time!",
-            eventType = "DELIVERED"
-        )
-
-        val ownerEmail = resolveOwnerEmail(booking)
-        if (ownerEmail.isNotBlank()) {
-            dispatchNotification(
-                recipientEmail = ownerEmail,
-                subject = "Rental Extended: ${booking.itemTitle} (+${extraDays} Days)",
-                body = "Borrower ${booking.takerName} extended the rental for \"${booking.itemTitle}\" by $extraDays days (additional ₹$extraSubtotal).",
-                eventType = "DELIVERED"
+        require(extraDays in 1..30) { "Extension must be between 1 and 30 days." }
+        try {
+            functions.getHttpsCallable("extendRental")
+                .call(hashMapOf("bookingId" to booking.id, "extraDays" to extraDays))
+                .await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Extend Rental Duration",
+                    throwable = fnEx,
+                    targetUid = booking.takerId,
+                    functionName = "extendRental"
+                ).userFriendlyMessage
             )
         }
+        Unit
     }
 
     suspend fun assignReturnDeliveryPartner(
         bookingId: String,
-        partner: DeliveryPartner
+        partner: DeliveryPartner,
+        manualTrackingId: String = ""
     ): Result<String> = runCatching {
-        val trackingNum = "${partner.trackingPrefix}-RET-${Random.nextInt(100000, 999999)}"
-        bookingsCollection.document(bookingId).update(
-            mapOf(
-                "returnDeliveryPartner" to partner.name,
-                "returnTrackingNumber" to trackingNum
-            )
-        ).await()
-        trackingNum
+        updateDeliveryTrackingBackend(
+            bookingId = bookingId,
+            deliveryStatus = "RETURN_PICKUP_SCHEDULED",
+            assignedPartnerName = partner.displayName,
+            trackingId = manualTrackingId.trim()
+        ).getOrThrow()
+        manualTrackingId.trim().ifBlank { "Manual status (${partner.displayName})" }
     }
 
     // ==========================================
@@ -2364,66 +1962,37 @@ class RentalRepository(
         notes: String,
         proofImageUrl: String?
     ): Result<Unit> = runCatching {
-        val updates = mutableMapOf<String, Any?>(
-            "isEarlyReturnRequested" to true,
-            "earlyReturnNotes" to notes.trim()
+        val payload = hashMapOf<String, Any>(
+            "bookingId" to booking.id,
+            "returnMethod" to booking.returnMethod.lowercase().ifBlank { "vendor_pickup" },
+            "customerNotes" to listOfNotNull(
+                notes.trim().takeIf { it.isNotBlank() },
+                proofImageUrl?.trim()?.takeIf { it.isNotBlank() }?.let { "Proof: $it" }
+            ).joinToString(" • "),
+            "pickupLocation" to booking.deliveryAddress.ifBlank { "Borrower Address" }
         )
-        if (!proofImageUrl.isNullOrBlank()) {
-            updates["returnProofImageUrl"] = proofImageUrl.trim()
-        }
-        bookingsCollection.document(booking.id).update(updates).await()
-
-        val borrowerMessage = """
-            Hello ${booking.takerName},
-
-            Early return request initiated for "${booking.itemTitle}"!
-            
-            🔒 Your 4-Digit Return Handover OTP: ${booking.returnOtp}
-            
-            Please meet the owner or courier for return handover. Once the owner verifies your return OTP, your 100% refundable security deposit of ₹${booking.refundableDepositInr} will be released from Escrow immediately.
-            
-            ${if (notes.isNotBlank()) "Return notes: $notes\n" else ""}
-            ${if (!proofImageUrl.isNullOrBlank()) "Condition photo attached: $proofImageUrl\n" else ""}
-            
-            Thank you for renting with RentSphere!
-        """.trimIndent()
-
-        dispatchNotification(
-            recipientEmail = booking.takerEmail,
-            subject = "Early Return Initiated: Ready with Return OTP ${booking.returnOtp}",
-            body = borrowerMessage,
-            eventType = "DELIVERED"
-        )
-
-        val ownerEmail = resolveOwnerEmail(booking)
-        if (ownerEmail.isNotBlank()) {
-            val ownerMessage = """
-                Borrower ${booking.takerName} has requested an early return for "${booking.itemTitle}".
-                
-                ${if (notes.isNotBlank()) "Return notes: $notes\n" else ""}
-                ${if (!proofImageUrl.isNullOrBlank()) "Condition photo: $proofImageUrl\n" else ""}
-                Please coordinate with the borrower, verify their Return OTP upon receiving the item, and conclude the rental in Renter Studio.
-            """.trimIndent()
-
-            dispatchNotification(
-                recipientEmail = ownerEmail,
-                subject = "Early Return Requested: ${booking.itemTitle} by ${booking.takerName}",
-                body = ownerMessage,
-                eventType = "DELIVERED"
+        try {
+            functions.getHttpsCallable("requestReturn").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Request Return",
+                    throwable = fnEx,
+                    targetUid = booking.takerId,
+                    functionName = "requestReturn"
+                ).userFriendlyMessage
             )
         }
+        Unit
     }
 
     suspend fun requestRecentItemPhoto(booking: BookingRequest): Result<Unit> = runCatching {
-        bookingsCollection.document(booking.id).update("isRecentPhotoRequested", true).await()
-
-        val ownerEmail = resolveOwnerEmail(booking)
-        dispatchNotification(
-            recipientEmail = ownerEmail.ifBlank { booking.takerEmail },
-            subject = "Photo Request: Borrower requested recent photo for ${booking.itemTitle}",
-            body = "The borrower (${booking.takerName}) has requested a fresh, recent photograph of \"${booking.itemTitle}\" to verify current physical condition before handover.",
-            eventType = "BOOKED"
-        )
+        submitSupportTicket(
+            author = UserProfile(uid = booking.takerId, fullName = booking.takerName, role = UserRole.TAKER),
+            category = "Condition Photo Request",
+            subject = "Recent Condition Photo Request: ${booking.itemTitle}",
+            message = "Borrower requested an updated physical condition photograph for booking ${booking.id}."
+        ).getOrThrow()
     }
 
     suspend fun uploadRecentItemPhoto(
@@ -2432,27 +2001,14 @@ class RentalRepository(
         imageUrl: String
     ): Result<Unit> = runCatching {
         val cleanUrl = imageUrl.trim()
-        val now = System.currentTimeMillis()
-
-        itemsCollection.document(itemId).update(
-            mapOf(
-                "recentConditionImageUrl" to cleanUrl,
-                "recentConditionTimestamp" to now
-            )
-        ).await()
-
-        if (!bookingId.isNullOrBlank()) {
-            bookingsCollection.document(bookingId).update(
-                mapOf(
-                    "recentConditionImageUrl" to cleanUrl,
-                    "isRecentPhotoRequested" to false
-                )
-            ).await()
-        }
+        functions.getHttpsCallable("updateRentalItem")
+            .call(hashMapOf("itemId" to itemId, "recentConditionImageUrl" to cleanUrl))
+            .await()
+        Unit
     }
 
     // ==========================================
-    // REVIEWS & RATINGS
+    // REVIEWS & RATINGS (BACKEND VALIDATED)
     // ==========================================
 
     suspend fun submitReview(
@@ -2461,30 +2017,25 @@ class RentalRepository(
         rating: Int,
         comment: String
     ): Result<Unit> = runCatching {
-        val reviewDoc = reviewsCollection.document()
-        val review = ItemReview(
-            id = reviewDoc.id,
-            itemId = itemId,
-            authorId = author.uid,
-            authorName = author.fullName.ifBlank { author.phoneOrEmail },
-            rating = rating.coerceIn(1, 5),
-            comment = comment.trim(),
-            timestamp = System.currentTimeMillis()
+        require(author.uid.isNotBlank()) { "Sign in to submit a review." }
+        val payload = hashMapOf<String, Any>(
+            "itemId" to itemId,
+            "rating" to rating.coerceIn(1, 5),
+            "comment" to comment.trim()
         )
-        reviewDoc.set(review).await()
-
-        // Update item average rating
-        val existingReviews = reviewsCollection.whereEqualTo("itemId", itemId).get().await()
-        val allRatings = existingReviews.documents.mapNotNull { it.getLong("rating")?.toInt() } + rating
-        val newAvg = (allRatings.sum().toDouble() / allRatings.size).let {
-            Math.round(it * 10.0) / 10.0
-        }
-        itemsCollection.document(itemId).update(
-            mapOf(
-                "rating" to newAvg,
-                "reviewCount" to allRatings.size
+        try {
+            functions.getHttpsCallable("submitReview").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Submit Review",
+                    throwable = fnEx,
+                    targetUid = author.uid,
+                    functionName = "submitReview"
+                ).userFriendlyMessage
             )
-        ).await()
+        }
+        Unit
     }
 
     // ==========================================
@@ -2495,21 +2046,27 @@ class RentalRepository(
         author: UserProfile,
         category: String,
         subject: String,
-        message: String
+        message: String,
+        bookingId: String = ""
     ): Result<Unit> = runCatching {
-        val doc = ticketsCollection.document()
-        val ticket = SupportTicket(
-            id = doc.id,
-            authorId = author.uid,
-            authorName = author.fullName.ifBlank { author.phoneOrEmail },
-            authorRole = author.role,
-            category = category,
-            subject = subject.trim(),
-            message = message.trim(),
-            status = "OPEN",
-            timestamp = System.currentTimeMillis()
+        val payload = hashMapOf<String, Any>(
+            "category" to category.trim().ifBlank { "General" },
+            "subject" to subject.trim(),
+            "message" to message.trim()
         )
-        doc.set(ticket).await()
+        if (bookingId.isNotBlank()) payload["bookingId"] = bookingId.trim()
+        try {
+            functions.getHttpsCallable("createSupportTicket").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Submit Support Ticket",
+                    throwable = fnEx,
+                    functionName = "createSupportTicket"
+                ).userFriendlyMessage
+            )
+        }
+        Unit
     }
 
     // ==========================================
@@ -2529,10 +2086,14 @@ class RentalRepository(
                 throw IllegalStateException("Application context unavailable for image upload")
             }
 
-            val fileName = "$folder/${UUID.randomUUID()}_${System.currentTimeMillis()}.jpg"
+            val currentUid = FirebaseAuth.getInstance().currentUser?.uid
+                ?: throw IllegalStateException("Authentication required to upload media.")
+            val cleanFolder = folder.trim('/').ifBlank { "general" }
+            val fileName = "$cleanFolder/$currentUid/${UUID.randomUUID()}_${System.currentTimeMillis()}.jpg"
             val metadata = StorageMetadata.Builder()
                 .setContentType("image/jpeg")
                 .setCustomMetadata("uploadedAt", System.currentTimeMillis().toString())
+                .setCustomMetadata("ownerUid", currentUid)
                 .build()
 
             // 2. Upload directly to confirmed bucket gs://rentsphere-9a9a2.firebasestorage.app
@@ -2569,9 +2130,21 @@ class RentalRepository(
                 }
             }
 
-            // 4. Resilient Fallback: Encode compressed image to standard Data URI
-            // Coil 3 natively decodes data:image/jpeg;base64,... and Firestore documents support up to 1MB.
-            // This ensures image uploads succeed 100% reliably even if Cloud Storage rules are restricted.
+            // Never fall back to storing private KYC or evidence documents as Base64 inside Firestore.
+            val isSensitiveFolder = cleanFolder.startsWith("kyc") ||
+                cleanFolder == "dispute_evidence" ||
+                cleanFolder == "damage_claims" ||
+                cleanFolder == "handover" ||
+                cleanFolder == "handover_proofs" ||
+                cleanFolder == "return_proofs" ||
+                cleanFolder == "booking_condition" ||
+                cleanFolder == "support_attachments"
+            if (isSensitiveFolder) {
+                throw primaryAttempt.exceptionOrNull()
+                    ?: IllegalStateException("Secure cloud upload failed for $cleanFolder. Please check connection and retry.")
+            }
+
+            // Resilient fallback only for non-sensitive general item/avatar previews
             val base64 = Base64.encodeToString(imageBytes, Base64.NO_WRAP)
             Log.d("RentalRepository", "Using safe Base64 data URI fallback for image (${imageBytes.size} bytes)")
             "data:image/jpeg;base64,$base64"
@@ -2653,153 +2226,136 @@ class RentalRepository(
         documentNumber: String,
         documentImageUrl: String
     ): Result<Unit> = runCatching {
-        usersCollection.document(uid).set(
-            mapOf(
-                "kycStatus" to "PENDING",
-                "kycDocumentType" to documentType.trim(),
-                "kycDocumentNumber" to documentNumber.trim(),
-                "kycDocumentImageUrl" to documentImageUrl.trim(),
-                "kycSubmittedTimestamp" to System.currentTimeMillis(),
-                "kycRejectionReason" to "",
-                "isKycVerified" to false,
-                "kycVerified" to false
-            ),
-            SetOptions.merge()
-        ).await()
+        val cleanType = documentType.trim()
+        val cleanNumber = documentNumber.trim()
+        val cleanUrl = documentImageUrl.trim()
+        require(uid.isNotBlank()) { "Authentication required for KYC submission." }
+        require(cleanType.isNotBlank()) { "KYC document type is required." }
+        require(cleanNumber.isNotBlank()) { "KYC document number is required." }
+        require(cleanUrl.startsWith("https://") || cleanUrl.startsWith("http://127.0.0.1:") || cleanUrl.startsWith("http://10.0.2.2:")) {
+            "Please upload a clear ID photo to secure Cloud Storage before submitting KYC."
+        }
 
-        dispatchNotification(
-            recipientEmail = userEmail,
-            subject = "KYC Verification Documents Received",
-            body = """
-                Hello $userName,
-
-                Your KYC verification documents have been safely received by RentSphere Governance.
-                
-                - Document Type: $documentType
-                - Document ID: ${documentNumber.take(4)}****
-                
-                Our administrative compliance team will review your application shortly. Once verified, your account will receive full platform credentials.
-                
-                Thank you for keeping RentSphere safe!
-            """.trimIndent(),
-            eventType = "BOOKED"
+        val payload = hashMapOf<String, Any>(
+            "documentType" to cleanType,
+            "documentNumber" to cleanNumber,
+            "documentImageUrl" to cleanUrl
         )
+        try {
+            val result = functions.getHttpsCallable("submitKyc").call(payload).await()
+            val responseMap = result.data as? Map<*, *>
+            val success = responseMap?.get("success") as? Boolean ?: false
+            if (!success) {
+                throw IllegalStateException("KYC submission failed validation on server.")
+            }
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Submit KYC",
+                    throwable = fnEx,
+                    targetUid = uid,
+                    functionName = "submitKyc"
+                ).userFriendlyMessage
+            )
+        }
+        Unit
     }
 
     suspend fun approveUserKyc(user: UserProfile, actor: UserProfile? = null): Result<Unit> = runCatching {
-        usersCollection.document(user.uid).set(
-            mapOf(
-                "isKycVerified" to true,
-                "kycVerified" to true,
-                "kycStatus" to "VERIFIED",
-                "kycRejectionReason" to ""
-            ),
-            SetOptions.merge()
-        ).await()
-
-        actor?.let {
-            recordAdminActivity(it, "APPROVE_KYC", user.uid, user.fullName, "USER", "Approved KYC verification")
-        }
-
-        dispatchNotification(
-            recipientEmail = user.phoneOrEmail,
-            subject = "🎉 Congratulations! Your RentSphere KYC is Approved",
-            body = """
-                Hello ${user.fullName},
-
-                Your identity verification (KYC) has been reviewed and APPROVED by Platform Administration!
-                
-                Your profile now carries the Verified Shield badge. You enjoy full access to escrow bookings, higher asset tiers, and seamless renting.
-                
-                Happy Renting,
-                RentSphere Compliance Team
-            """.trimIndent(),
-            eventType = "APPROVED"
+        require(user.uid.isNotBlank()) { "Target user UID is missing." }
+        val payload = hashMapOf<String, Any>(
+            "targetUid" to user.uid,
+            "decision" to "APPROVE"
         )
+        try {
+            functions.getHttpsCallable("reviewKyc").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Approve KYC",
+                    throwable = fnEx,
+                    targetUid = user.uid,
+                    functionName = "reviewKyc"
+                ).userFriendlyMessage
+            )
+        }
+        Unit
     }
 
     suspend fun rejectUserKyc(user: UserProfile, reason: String, actor: UserProfile? = null): Result<Unit> = runCatching {
+        require(user.uid.isNotBlank()) { "Target user UID is missing." }
         val cleanReason = reason.trim().ifBlank { "Document unreadable or credentials mismatch." }
-        usersCollection.document(user.uid).set(
-            mapOf(
-                "isKycVerified" to false,
-                "kycVerified" to false,
-                "kycStatus" to "REJECTED",
-                "kycRejectionReason" to cleanReason
-            ),
-            SetOptions.merge()
-        ).await()
-
-        actor?.let {
-            recordAdminActivity(it, "DECLINE_KYC", user.uid, user.fullName, "USER", "Declined KYC. Reason: $cleanReason")
-        }
-
-        dispatchNotification(
-            recipientEmail = user.phoneOrEmail,
-            subject = "KYC Verification Update: Action Required",
-            body = """
-                Hello ${user.fullName},
-
-                Your recent KYC submission could not be verified by Platform Administration.
-                
-                Reason: $cleanReason
-                
-                Please open RentSphere App Settings and resubmit with a clear photograph of your government-issued ID.
-                
-                RentSphere Compliance Team
-            """.trimIndent(),
-            eventType = "REJECTED"
+        val payload = hashMapOf<String, Any>(
+            "targetUid" to user.uid,
+            "decision" to "REJECT",
+            "reason" to cleanReason
         )
+        try {
+            functions.getHttpsCallable("reviewKyc").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Reject KYC",
+                    throwable = fnEx,
+                    targetUid = user.uid,
+                    functionName = "reviewKyc"
+                ).userFriendlyMessage
+            )
+        }
+        Unit
     }
 
     suspend fun requestUserReKyc(user: UserProfile, reason: String, actor: UserProfile? = null): Result<Unit> = runCatching {
+        require(user.uid.isNotBlank()) { "Target user UID is missing." }
         val cleanReason = reason.trim().ifBlank { "Periodic compliance re-verification requested by administrator." }
-        usersCollection.document(user.uid).set(
-            mapOf(
-                "isKycVerified" to false,
-                "kycVerified" to false,
-                "kycStatus" to "RE_KYC_REQUIRED",
-                "kycRejectionReason" to cleanReason
-            ),
-            SetOptions.merge()
-        ).await()
-
-        actor?.let {
-            recordAdminActivity(it, "RE_KYC_REQUEST", user.uid, user.fullName, "USER", "Requested Re-KYC. Reason: $cleanReason")
-        }
-
-        dispatchNotification(
-            recipientEmail = user.phoneOrEmail,
-            subject = "Action Required: RentSphere Re-KYC Verification",
-            body = """
-                Hello ${user.fullName},
-
-                Platform Administration has requested a Re-KYC (Identity Re-Verification) for your RentSphere account.
-                
-                Reason: $cleanReason
-                
-                Please open RentSphere App Settings -> KYC Identity Verification to upload your updated government-issued identity proof.
-                
-                RentSphere Compliance Team
-            """.trimIndent(),
-            eventType = "RE_KYC"
+        val payload = hashMapOf<String, Any>(
+            "targetUid" to user.uid,
+            "decision" to "RE_KYC_REQUIRED",
+            "reason" to cleanReason
         )
+        try {
+            functions.getHttpsCallable("reviewKyc").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Request Re-KYC",
+                    throwable = fnEx,
+                    targetUid = user.uid,
+                    functionName = "reviewKyc"
+                ).userFriendlyMessage
+            )
+        }
+        Unit
     }
 
     suspend fun resolveDispute(bookingId: String, refundDepositToTaker: Boolean, actor: UserProfile? = null): Result<Unit> =
         runCatching {
-            bookingsCollection.document(bookingId)
-                .update(
-                    mapOf(
-                        "status" to BookingStatus.COMPLETED_RETURNED.name,
-                        "depositRefundedToTaker" to refundDepositToTaker
-                    )
-                )
+            val openDisputesSnap = db.collection("disputes")
+                .whereEqualTo("bookingId", bookingId)
+                .get()
                 .await()
-            actor?.let {
-                val outcome = if (refundDepositToTaker) "Refunded deposit to Taker" else "Released deposit to Owner"
-                recordAdminActivity(it, "RESOLVE_DISPUTE", bookingId, "", "BOOKING", "Arbitrated dispute: $outcome")
+            val openDoc = openDisputesSnap.documents.firstOrNull {
+                val st = it.getString("status").orEmpty()
+                st != "RESOLVED"
             }
+            if (openDoc != null) {
+                val decision = if (refundDepositToTaker) "FULL_REFUND_TO_BORROWER" else "FULL_CLAIM_TO_OWNER"
+                val summary = if (refundDepositToTaker) {
+                    "Admin arbitrated full deposit refund to borrower."
+                } else {
+                    "Admin approved owner claim deduction on security deposit."
+                }
+                resolveDisputeBackend(
+                    disputeId = openDoc.id,
+                    decision = decision,
+                    approvedDeductionPaise = 0L,
+                    resolutionSummary = summary
+                ).getOrThrow()
+                settleSecurityDepositBackend(bookingId = bookingId).getOrThrow()
+            } else {
+                processDepositRefundBackend(bookingId).getOrThrow()
+            }
+            Unit
         }
 
     suspend fun dispatchNotification(
@@ -2809,17 +2365,8 @@ class RentalRepository(
         eventType: String
     ) = runCatching {
         if (recipientEmail.isBlank()) return@runCatching
-        val doc = notificationsCollection.document()
-        val notification = EmailNotification(
-            id = doc.id,
-            recipientEmail = recipientEmail.trim().lowercase(),
-            subject = subject,
-            body = body,
-            eventType = eventType,
-            timestamp = System.currentTimeMillis()
-        )
-        doc.set(notification).await()
-
+        // System Firestore notifications are created exclusively by trusted Cloud Functions.
+        // Display local Android notification feedback when context is available.
         val appContext = context ?: runCatching { FirebaseApp.getInstance().applicationContext }.getOrNull()
         if (appContext != null) {
             DeviceNotificationHelper.showDeviceNotification(
@@ -2830,7 +2377,7 @@ class RentalRepository(
             )
         }
     }.onFailure {
-        Log.w("RentalRepository", "Could not write in-app notification: ${it.message}")
+        Log.w("RentalRepository", "Local device notification notice: ${it.message}")
     }
 
     private suspend fun dispatchEmail(
@@ -2840,88 +2387,140 @@ class RentalRepository(
         eventType: String
     ) = dispatchNotification(recipientEmail, subject, body, eventType)
 
-    /** Delete a specific in-app notification by document ID */
+    /** Delete a specific in-app notification via authenticated Cloud Function (recipient-verified) */
     suspend fun deleteNotification(notificationId: String): Result<Unit> = runCatching {
-        if (notificationId.isNotBlank()) {
-            notificationsCollection.document(notificationId).delete().await()
+        val cleanId = notificationId.trim()
+        if (cleanId.isNotBlank()) {
+            functions.getHttpsCallable("dismissNotifications")
+                .call(hashMapOf("notificationId" to cleanId))
+                .await()
         }
     }
 
-    /** Clear all in-app notifications for a given user email */
+    /** Clear all in-app notifications for the authenticated user via Cloud Function */
     suspend fun clearAllNotifications(userEmail: String): Result<Unit> = runCatching {
-        val cleanEmail = userEmail.trim().lowercase()
-        if (cleanEmail.isNotBlank()) {
-            val snapshot = notificationsCollection
-                .whereEqualTo("recipientEmail", cleanEmail)
-                .get()
-                .await()
-            if (!snapshot.isEmpty) {
-                val batch = db.batch()
-                snapshot.documents.forEach { doc ->
-                    batch.delete(doc.reference)
-                }
-                batch.commit().await()
-            }
-        }
+        functions.getHttpsCallable("dismissNotifications")
+            .call(hashMapOf("clearAll" to true))
+            .await()
     }
 
     // ==========================================
-    // RENTAL ENGINE BACKEND CLOUD FUNCTIONS INTEGRATION
+    // RENTAL ENGINE BACKEND CLOUD FUNCTIONS INTEGRATION (CANONICAL CONTRACT)
     // ==========================================
 
     suspend fun calculateBookingPrice(
-        productId: String,
-        mode: String,
+        itemId: String,
+        durationMode: String,
         numberOfPeriods: Int = 1,
-        requestedStartTimestamp: Long = 0L,
-        requestedEndTimestamp: Long = 0L
+        requestedStartAt: Long = 0L,
+        requestedEndAt: Long = 0L,
+        deliveryFeePaise: Long = 0L,
+        quantity: Int = 1
     ): Result<BookingPricingSnapshot> = runCatching {
         val payload = hashMapOf<String, Any>(
-            "productId" to productId,
-            "mode" to mode,
+            "itemId" to itemId,
+            "durationMode" to durationMode,
             "numberOfPeriods" to numberOfPeriods,
-            "requestedStartTimestamp" to requestedStartTimestamp,
-            "requestedEndTimestamp" to requestedEndTimestamp
+            "deliveryFeePaise" to deliveryFeePaise,
+            "quantity" to quantity
         )
+        if (requestedStartAt > 0L) payload["requestedStartAt"] = requestedStartAt
+        if (requestedEndAt > 0L) payload["requestedEndAt"] = requestedEndAt
+
         val result = functions.getHttpsCallable("calculateBookingPrice").call(payload).await()
         @Suppress("UNCHECKED_CAST")
         val data = result.data as? Map<String, Any> ?: emptyMap()
+        val parsedMode = data["durationMode"] as? String ?: durationMode
+        val parsedTaxes = (data["taxesPaise"] as? Number)?.toLong() ?: 0L
+        val parsedDiscounts = (data["discountsPaise"] as? Number)?.toLong() ?: 0L
+        val parsedGrandTotal = (data["grandTotalPaise"] as? Number)?.toLong() ?: 0L
+
         BookingPricingSnapshot(
-            rentalDurationMode = data["rentalDurationMode"] as? String ?: mode,
+            durationMode = parsedMode,
             agreedDurationMs = (data["agreedDurationMs"] as? Number)?.toLong() ?: 0L,
             numberOfPeriods = (data["numberOfPeriods"] as? Number)?.toInt() ?: numberOfPeriods,
             rentalChargePaise = (data["rentalChargePaise"] as? Number)?.toLong() ?: 0L,
             securityDepositPaise = (data["securityDepositPaise"] as? Number)?.toLong() ?: 0L,
             deliveryFeePaise = (data["deliveryFeePaise"] as? Number)?.toLong() ?: 0L,
-            taxPaise = (data["taxPaise"] as? Number)?.toLong() ?: 0L,
-            discountPaise = (data["discountPaise"] as? Number)?.toLong() ?: 0L,
-            totalAmountPaise = (data["totalAmountPaise"] as? Number)?.toLong() ?: 0L,
-            platformCommissionPaise = (data["platformCommissionPaise"] as? Number)?.toLong() ?: 0L
+            taxesPaise = parsedTaxes,
+            discountsPaise = parsedDiscounts,
+            grandTotalPaise = parsedGrandTotal,
+            platformCommissionPaise = (data["platformCommissionPaise"] as? Number)?.toLong() ?: 0L,
+            currency = data["currency"] as? String ?: "INR",
+            calculatedAt = (data["calculatedAt"] as? Number)?.toLong() ?: System.currentTimeMillis(),
+            rentalDurationMode = parsedMode,
+            taxPaise = parsedTaxes,
+            discountPaise = parsedDiscounts,
+            totalAmountPaise = parsedGrandTotal
         )
     }
 
+    suspend fun evaluateItemServiceability(
+        itemId: String,
+        customerPin: String = "",
+        customerLat: Double? = null,
+        customerLon: Double? = null,
+        customerDistrict: String = "",
+        customerState: String = ""
+    ): Result<Map<String, Any>> = runCatching {
+        val payload = hashMapOf<String, Any>(
+            "itemId" to itemId,
+            "customerPin" to customerPin,
+            "customerDistrict" to customerDistrict,
+            "customerState" to customerState
+        )
+        if (customerLat != null) payload["customerLat"] = customerLat
+        if (customerLon != null) payload["customerLon"] = customerLon
+        val result = functions.getHttpsCallable("evaluateItemServiceability").call(payload).await()
+        @Suppress("UNCHECKED_CAST")
+        result.data as? Map<String, Any> ?: emptyMap()
+    }
+
     suspend fun createRentalBookingBackend(
-        productId: String,
-        mode: String,
+        itemId: String,
+        durationMode: String,
         numberOfPeriods: Int = 1,
-        requestedStartTimestamp: Long = 0L,
-        requestedEndTimestamp: Long = 0L,
-        deliveryScope: String = "HYPER_LOCAL",
-        returnMethod: String = "VENDOR_PICKUP"
+        requestedStartAt: Long = 0L,
+        requestedEndAt: Long = 0L,
+        selectedScope: String = "HYPER_LOCAL",
+        deliveryMethod: String = "VENDOR_DELIVERY",
+        returnMethod: String = "vendor_pickup",
+        destinationPinCode: String = "",
+        customerLat: Double? = null,
+        customerLon: Double? = null,
+        customerDistrict: String = "",
+        customerState: String = "",
+        quantity: Int = 1,
+        deliveryPartner: String? = null,
+        idempotencyKey: String = UUID.randomUUID().toString()
     ): Result<String> = runCatching {
         val payload = hashMapOf<String, Any>(
-            "productId" to productId,
-            "mode" to mode,
+            "itemId" to itemId,
+            "durationMode" to durationMode,
             "numberOfPeriods" to numberOfPeriods,
-            "requestedStartTimestamp" to requestedStartTimestamp,
-            "requestedEndTimestamp" to requestedEndTimestamp,
-            "deliveryScope" to deliveryScope,
-            "returnMethod" to returnMethod
+            "selectedScope" to selectedScope,
+            "deliveryMethod" to deliveryMethod,
+            "returnMethod" to returnMethod,
+            "destinationPinCode" to destinationPinCode,
+            "customerDistrict" to customerDistrict,
+            "customerState" to customerState,
+            "quantity" to quantity,
+            "idempotencyKey" to idempotencyKey
         )
+        if (requestedStartAt > 0L) payload["requestedStartAt"] = requestedStartAt
+        if (requestedEndAt > 0L) payload["requestedEndAt"] = requestedEndAt
+        if (customerLat != null) payload["customerLat"] = customerLat
+        if (customerLon != null) payload["customerLon"] = customerLon
+        if (!deliveryPartner.isNullOrBlank()) payload["deliveryPartner"] = deliveryPartner
+
         val result = functions.getHttpsCallable("createRentalBooking").call(payload).await()
         @Suppress("UNCHECKED_CAST")
         val data = result.data as? Map<String, Any> ?: emptyMap()
-        data["bookingId"] as? String ?: throw IllegalStateException("Booking ID not returned from backend")
+        @Suppress("UNCHECKED_CAST")
+        val nestedBooking = data["booking"] as? Map<String, Any>
+        (data["bookingId"] as? String)
+            ?: (nestedBooking?.get("id") as? String)
+            ?: throw IllegalStateException("Booking ID not returned from backend")
     }
 
     suspend fun generateHandoverChallenge(bookingId: String): Result<Map<String, Any>> = runCatching {
@@ -2931,8 +2530,8 @@ class RentalRepository(
         result.data as? Map<String, Any> ?: emptyMap()
     }
 
-    suspend fun scanHandoverQR(bookingId: String, challengeToken: String): Result<Map<String, Any>> = runCatching {
-        val payload = mapOf("bookingId" to bookingId, "challengeToken" to challengeToken)
+    suspend fun scanHandoverQR(bookingId: String, qrToken: String): Result<Map<String, Any>> = runCatching {
+        val payload = mapOf("bookingId" to bookingId, "qrToken" to qrToken)
         val result = functions.getHttpsCallable("scanHandoverQR").call(payload).await()
         @Suppress("UNCHECKED_CAST")
         result.data as? Map<String, Any> ?: emptyMap()
@@ -2947,70 +2546,119 @@ class RentalRepository(
 
     suspend fun confirmHandoverBackend(
         bookingId: String,
-        conditionNotes: String,
-        accessoriesConfirmed: List<String>,
-        handoverProofPhotoUrl: String
+        qrToken: String,
+        enteredOtp: String,
+        condition: String,
+        accessories: List<String>,
+        evidenceImages: List<String>,
+        serialNumber: String = "",
+        notes: String = ""
     ): Result<Map<String, Any>> = runCatching {
-        val payload = mapOf(
+        val payload = hashMapOf<String, Any>(
             "bookingId" to bookingId,
-            "conditionNotes" to conditionNotes,
-            "accessoriesConfirmed" to accessoriesConfirmed,
-            "handoverProofPhotoUrl" to handoverProofPhotoUrl
+            "qrToken" to qrToken.trim(),
+            "enteredOtp" to enteredOtp.trim(),
+            "condition" to condition.trim(),
+            "accessories" to accessories,
+            "evidenceImages" to evidenceImages,
+            "serialNumber" to serialNumber.trim(),
+            "notes" to notes.trim()
         )
-        val result = functions.getHttpsCallable("confirmHandover").call(payload).await()
+        val result = try {
+            functions.getHttpsCallable("confirmHandover").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Confirm Physical Handover",
+                    throwable = fnEx,
+                    functionName = "confirmHandover"
+                ).userFriendlyMessage
+            )
+        }
         @Suppress("UNCHECKED_CAST")
         result.data as? Map<String, Any> ?: emptyMap()
     }
 
     suspend fun requestReturnBackend(
         bookingId: String,
-        method: String,
-        scheduledTime: Long,
-        pickupAddress: String = "",
-        returnHubId: String = ""
+        returnMethod: String,
+        requestedDate: String = "",
+        requestedTimeSlot: String = "",
+        pickupLocation: String = "",
+        customerNotes: String = ""
     ): Result<Map<String, Any>> = runCatching {
         val payload = mapOf(
             "bookingId" to bookingId,
-            "method" to method,
-            "scheduledTime" to scheduledTime,
-            "pickupAddress" to pickupAddress,
-            "returnHubId" to returnHubId
+            "returnMethod" to returnMethod,
+            "requestedDate" to requestedDate,
+            "requestedTimeSlot" to requestedTimeSlot,
+            "pickupLocation" to pickupLocation,
+            "customerNotes" to customerNotes
         )
         val result = functions.getHttpsCallable("requestReturn").call(payload).await()
         @Suppress("UNCHECKED_CAST")
         result.data as? Map<String, Any> ?: emptyMap()
     }
 
-    suspend fun generateReturnChallenge(bookingId: String): Result<Map<String, Any>> = runCatching {
-        val payload = mapOf("bookingId" to bookingId)
+    suspend fun approveReturnRequestBackend(returnRequestId: String): Result<Map<String, Any>> = runCatching {
+        val payload = mapOf("returnRequestId" to returnRequestId)
+        val result = functions.getHttpsCallable("approveReturnRequest").call(payload).await()
+        @Suppress("UNCHECKED_CAST")
+        result.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    suspend fun scheduleReturnBackend(returnRequestId: String, scheduledTimestamp: Long): Result<Map<String, Any>> = runCatching {
+        val payload = mapOf("returnRequestId" to returnRequestId, "scheduledTimestamp" to scheduledTimestamp)
+        val result = functions.getHttpsCallable("scheduleReturn").call(payload).await()
+        @Suppress("UNCHECKED_CAST")
+        result.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    suspend fun assignReturnPickupBackend(
+        returnRequestId: String,
+        staffId: String,
+        staffName: String
+    ): Result<Map<String, Any>> = runCatching {
+        val payload = mapOf(
+            "returnRequestId" to returnRequestId,
+            "staffId" to staffId,
+            "staffName" to staffName
+        )
+        val result = functions.getHttpsCallable("assignReturnPickup").call(payload).await()
+        @Suppress("UNCHECKED_CAST")
+        result.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    suspend fun generateReturnChallenge(returnRequestId: String): Result<Map<String, Any>> = runCatching {
+        val payload = mapOf("returnRequestId" to returnRequestId)
         val result = functions.getHttpsCallable("generateReturnChallenge").call(payload).await()
         @Suppress("UNCHECKED_CAST")
         result.data as? Map<String, Any> ?: emptyMap()
     }
 
-    suspend fun scanReturnQR(bookingId: String, challengeToken: String): Result<Map<String, Any>> = runCatching {
-        val payload = mapOf("bookingId" to bookingId, "challengeToken" to challengeToken)
+    suspend fun scanReturnQR(returnRequestId: String, qrToken: String): Result<Map<String, Any>> = runCatching {
+        val payload = mapOf("returnRequestId" to returnRequestId, "qrToken" to qrToken)
         val result = functions.getHttpsCallable("scanReturnQR").call(payload).await()
         @Suppress("UNCHECKED_CAST")
         result.data as? Map<String, Any> ?: emptyMap()
     }
 
-    suspend fun verifyReturnOtpBackend(bookingId: String, enteredOtp: String): Result<Map<String, Any>> = runCatching {
-        val payload = mapOf("bookingId" to bookingId, "enteredOtp" to enteredOtp.trim())
+    suspend fun verifyReturnOtpBackend(returnRequestId: String, enteredOtp: String): Result<Map<String, Any>> = runCatching {
+        val payload = mapOf("returnRequestId" to returnRequestId, "enteredOtp" to enteredOtp.trim())
         val result = functions.getHttpsCallable("verifyReturnOTP").call(payload).await()
         @Suppress("UNCHECKED_CAST")
         result.data as? Map<String, Any> ?: emptyMap()
     }
 
     suspend fun confirmReturnReceiptBackend(
-        bookingId: String,
-        returnMethod: String,
-        notes: String = ""
+        returnRequestId: String,
+        qrToken: String,
+        enteredOtp: String
     ): Result<Map<String, Any>> = runCatching {
         val payload = mapOf(
-            "bookingId" to bookingId,
-            "returnMethod" to returnMethod,
-            "notes" to notes
+            "returnRequestId" to returnRequestId,
+            "qrToken" to qrToken,
+            "enteredOtp" to enteredOtp.trim()
         )
         val result = functions.getHttpsCallable("confirmReturnReceipt").call(payload).await()
         @Suppress("UNCHECKED_CAST")
@@ -3018,34 +2666,28 @@ class RentalRepository(
     }
 
     suspend fun submitReturnInspectionBackend(
-        bookingId: String,
+        returnRequestId: String,
         condition: String,
-        damageNotes: String,
-        evidencePhotoUrls: List<String>,
-        claimedDeductionPaise: Long
+        missingAccessories: List<String>,
+        evidenceImages: List<String>,
+        vendorNotes: String,
+        claimAmountPaise: Long
     ): Result<Map<String, Any>> = runCatching {
         val payload = mapOf(
-            "bookingId" to bookingId,
+            "returnRequestId" to returnRequestId,
             "condition" to condition,
-            "damageNotes" to damageNotes,
-            "evidencePhotoUrls" to evidencePhotoUrls,
-            "claimedDeductionPaise" to claimedDeductionPaise
+            "missingAccessories" to missingAccessories,
+            "evidenceImages" to evidenceImages,
+            "vendorNotes" to vendorNotes,
+            "claimAmountPaise" to claimAmountPaise
         )
         val result = functions.getHttpsCallable("submitReturnInspection").call(payload).await()
         @Suppress("UNCHECKED_CAST")
         result.data as? Map<String, Any> ?: emptyMap()
     }
 
-    suspend fun processDepositRefundBackend(
-        bookingId: String,
-        damageDeductionPaise: Long = 0L,
-        deductionReason: String = ""
-    ): Result<Map<String, Any>> = runCatching {
-        val payload = mapOf(
-            "bookingId" to bookingId,
-            "damageDeductionPaise" to damageDeductionPaise,
-            "deductionReason" to deductionReason
-        )
+    suspend fun processDepositRefundBackend(bookingId: String): Result<Map<String, Any>> = runCatching {
+        val payload = mapOf("bookingId" to bookingId)
         val result = functions.getHttpsCallable("processDepositRefund").call(payload).await()
         @Suppress("UNCHECKED_CAST")
         result.data as? Map<String, Any> ?: emptyMap()
@@ -3082,5 +2724,1203 @@ class RentalRepository(
                 trySend(record)
             }
         awaitClose { registration.remove() }
+    }
+
+    // ==========================================
+    // PHASE 8: PAYMENT GATEWAY, REFUNDS & OWNER SETTLEMENTS
+    // ==========================================
+
+    suspend fun createPaymentOrderBackend(
+        bookingId: String,
+        paymentMethod: String = "ONLINE_ESCROW",
+        paymentChannel: String = "UPI"
+    ): Result<Map<String, Any>> = runCatching {
+        val payload = hashMapOf(
+            "bookingId" to bookingId,
+            "paymentMethod" to paymentMethod,
+            "paymentChannel" to paymentChannel
+        )
+        val result = functions.getHttpsCallable("createPaymentOrder").call(payload).await()
+        @Suppress("UNCHECKED_CAST")
+        result.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    suspend fun verifyPaymentBackend(
+        paymentId: String,
+        gatewayOrderId: String,
+        gatewayPaymentId: String,
+        gatewaySignature: String
+    ): Result<Map<String, Any>> = runCatching {
+        val payload = hashMapOf(
+            "paymentId" to paymentId,
+            "gatewayOrderId" to gatewayOrderId,
+            "gatewayPaymentId" to gatewayPaymentId,
+            "gatewaySignature" to gatewaySignature
+        )
+        val result = functions.getHttpsCallable("verifyPayment").call(payload).await()
+        @Suppress("UNCHECKED_CAST")
+        result.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    suspend fun initiateRefundBackend(
+        bookingId: String,
+        paymentId: String = "",
+        amountPaise: Long? = null,
+        reason: String = "Security deposit / rental refund",
+        idempotencyKey: String = UUID.randomUUID().toString()
+    ): Result<Map<String, Any>> = runCatching {
+        val payload = hashMapOf<String, Any>(
+            "bookingId" to bookingId,
+            "reason" to reason,
+            "idempotencyKey" to idempotencyKey
+        )
+        if (paymentId.isNotBlank()) payload["paymentId"] = paymentId
+        if (amountPaise != null) payload["amountPaise"] = amountPaise
+        val result = functions.getHttpsCallable("initiateRefund").call(payload).await()
+        @Suppress("UNCHECKED_CAST")
+        result.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    suspend fun reconcilePaymentBackend(paymentId: String): Result<Map<String, Any>> = runCatching {
+        val result = functions.getHttpsCallable("reconcilePayment")
+            .call(hashMapOf("paymentId" to paymentId))
+            .await()
+        @Suppress("UNCHECKED_CAST")
+        result.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    suspend fun reconcileRefundBackend(refundId: String): Result<Map<String, Any>> = runCatching {
+        val result = functions.getHttpsCallable("reconcileRefund")
+            .call(hashMapOf("refundId" to refundId))
+            .await()
+        @Suppress("UNCHECKED_CAST")
+        result.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    suspend fun calculateOwnerEarningsBackend(ownerUid: String = ""): Result<OwnerEarningsSummary> = runCatching {
+        val payload = if (ownerUid.isNotBlank()) hashMapOf("ownerUid" to ownerUid) else hashMapOf()
+        val result = functions.getHttpsCallable("calculateOwnerEarnings").call(payload).await()
+        val m = result.data as? Map<*, *> ?: emptyMap<String, Any>()
+        OwnerEarningsSummary(
+            ownerId = (m["ownerId"] as? String).orEmpty(),
+            grossRentalPaise = (m["grossRentalPaise"] as? Number)?.toLong() ?: 0L,
+            platformFeesPaise = (m["platformFeesPaise"] as? Number)?.toLong() ?: 0L,
+            taxesPaise = (m["taxesPaise"] as? Number)?.toLong() ?: 0L,
+            recognizedPayablePaise = (m["recognizedPayablePaise"] as? Number)?.toLong() ?: 0L,
+            pendingSettlementPaise = (m["pendingSettlementPaise"] as? Number)?.toLong() ?: 0L,
+            completedPayoutsPaise = (m["completedPayoutsPaise"] as? Number)?.toLong() ?: 0L,
+            eligibleSettlementPaise = (m["eligibleSettlementPaise"] as? Number)?.toLong() ?: 0L
+        )
+    }
+
+    suspend fun initiateOwnerSettlementBackend(
+        ownerUid: String = "",
+        amountPaise: Long? = null,
+        idempotencyKey: String = UUID.randomUUID().toString()
+    ): Result<Map<String, Any>> = runCatching {
+        val payload = hashMapOf<String, Any>("idempotencyKey" to idempotencyKey)
+        if (ownerUid.isNotBlank()) payload["ownerUid"] = ownerUid
+        if (amountPaise != null) payload["amountPaise"] = amountPaise
+        val result = functions.getHttpsCallable("initiateOwnerSettlement").call(payload).await()
+        @Suppress("UNCHECKED_CAST")
+        result.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    fun observePaymentsForUser(uid: String): Flow<List<PaymentRecord>> = callbackFlow {
+        if (uid.isBlank()) {
+            trySend(emptyList())
+            awaitClose {}
+            return@callbackFlow
+        }
+        val reg = db.collection("payments")
+            .whereEqualTo("takerId", uid)
+            .addSnapshotListener { snap, _ ->
+                val list = snap?.documents?.mapNotNull { doc ->
+                    runCatching { doc.toObject(PaymentRecord::class.java)?.copy(id = doc.id) }.getOrNull()
+                }?.sortedByDescending { it.createdAt }.orEmpty()
+                trySend(list)
+            }
+        awaitClose { reg.remove() }
+    }
+
+    fun observeRefundsForUser(uid: String): Flow<List<RefundRecord>> = callbackFlow {
+        if (uid.isBlank()) {
+            trySend(emptyList())
+            awaitClose {}
+            return@callbackFlow
+        }
+        val reg = db.collection("refunds")
+            .whereEqualTo("takerId", uid)
+            .addSnapshotListener { snap, _ ->
+                val list = snap?.documents?.mapNotNull { doc ->
+                    runCatching { doc.toObject(RefundRecord::class.java)?.copy(id = doc.id) }.getOrNull()
+                }?.sortedByDescending { it.createdAt }.orEmpty()
+                trySend(list)
+            }
+        awaitClose { reg.remove() }
+    }
+
+    fun observeSettlementsForOwner(ownerUid: String): Flow<List<OwnerSettlementRecord>> = callbackFlow {
+        if (ownerUid.isBlank()) {
+            trySend(emptyList())
+            awaitClose {}
+            return@callbackFlow
+        }
+        val reg = db.collection("ownerSettlements")
+            .whereEqualTo("ownerId", ownerUid)
+            .addSnapshotListener { snap, _ ->
+                val list = snap?.documents?.mapNotNull { doc ->
+                    runCatching { doc.toObject(OwnerSettlementRecord::class.java)?.copy(id = doc.id) }.getOrNull()
+                }?.sortedByDescending { it.createdAt }.orEmpty()
+                trySend(list)
+            }
+        awaitClose { reg.remove() }
+    }
+
+    // ==========================================
+    // PHASE 9: CART, MULTI-OWNER CHECKOUT, PRICING & BOOKING TIMELINE
+    // ==========================================
+
+    fun observeCartItems(uid: String): Flow<List<CartItem>> = callbackFlow {
+        if (uid.isBlank()) {
+            trySend(emptyList())
+            awaitClose {}
+            return@callbackFlow
+        }
+        val reg = db.collection("cartItems")
+            .whereEqualTo("uid", uid)
+            .addSnapshotListener { snap, _ ->
+                val list = snap?.documents?.mapNotNull { doc ->
+                    runCatching { doc.toObject(CartItem::class.java)?.copy(id = doc.id) }.getOrNull()
+                }?.sortedByDescending { it.updatedAt }.orEmpty()
+                trySend(list)
+            }
+        awaitClose { reg.remove() }
+    }
+
+    suspend fun addToCart(
+        user: UserProfile,
+        item: RentalItem,
+        quantity: Int,
+        durationMode: String,
+        numberOfPeriods: Int,
+        requestedStartAt: Long,
+        requestedEndAt: Long,
+        deliveryMethod: String,
+        returnMethod: String,
+        scope: GeoScope,
+        deliveryPartner: DeliveryPartner?,
+        destinationPinCode: String,
+        deliveryAddress: String,
+        instructions: String = ""
+    ): Result<Unit> = runCatching {
+        require(user.uid.isNotBlank()) { "Sign in to add items to your cart." }
+        require(quantity in 1..50) { "Quantity must be between 1 and 50." }
+        val docId = "${user.uid}_${item.id}"
+        val now = System.currentTimeMillis()
+        val cartLine = CartItem(
+            id = docId,
+            uid = user.uid,
+            itemId = item.id,
+            itemTitle = item.title,
+            itemImageUrl = item.imageUrl.ifBlank { item.imageUrls.firstOrNull().orEmpty() },
+            ownerId = item.ownerId,
+            ownerName = item.ownerName,
+            quantity = quantity,
+            dailyRateInr = item.dailyRateInr,
+            securityDepositInr = item.securityDepositInr,
+            durationMode = durationMode,
+            numberOfPeriods = numberOfPeriods.coerceAtLeast(1),
+            requestedStartAt = requestedStartAt,
+            requestedEndAt = requestedEndAt,
+            deliveryMethod = deliveryMethod,
+            returnMethod = returnMethod,
+            selectedScope = scope.name,
+            deliveryPartner = deliveryPartner?.name,
+            destinationPinCode = destinationPinCode.trim(),
+            deliveryAddress = deliveryAddress.trim(),
+            instructions = instructions.trim(),
+            createdAt = now,
+            updatedAt = now
+        )
+        db.collection("cartItems").document(docId).set(cartLine).await()
+        Unit
+    }
+
+    suspend fun updateCartItem(
+        cartItem: CartItem,
+        quantity: Int = cartItem.quantity,
+        numberOfPeriods: Int = cartItem.numberOfPeriods,
+        requestedStartAt: Long = cartItem.requestedStartAt,
+        requestedEndAt: Long = cartItem.requestedEndAt,
+        deliveryMethod: String = cartItem.deliveryMethod,
+        returnMethod: String = cartItem.returnMethod,
+        selectedScope: String = cartItem.selectedScope,
+        destinationPinCode: String = cartItem.destinationPinCode,
+        deliveryAddress: String = cartItem.deliveryAddress,
+        instructions: String = cartItem.instructions
+    ): Result<Unit> = runCatching {
+        require(quantity in 1..50) { "Quantity must be between 1 and 50." }
+        db.collection("cartItems").document(cartItem.id).update(
+            mapOf(
+                "quantity" to quantity,
+                "numberOfPeriods" to numberOfPeriods.coerceAtLeast(1),
+                "requestedStartAt" to requestedStartAt,
+                "requestedEndAt" to requestedEndAt,
+                "deliveryMethod" to deliveryMethod,
+                "returnMethod" to returnMethod,
+                "selectedScope" to selectedScope,
+                "destinationPinCode" to destinationPinCode.trim(),
+                "deliveryAddress" to deliveryAddress.trim(),
+                "instructions" to instructions.trim(),
+                "updatedAt" to System.currentTimeMillis()
+            )
+        ).await()
+        Unit
+    }
+
+    suspend fun removeFromCart(cartItemId: String): Result<Unit> = runCatching {
+        db.collection("cartItems").document(cartItemId).delete().await()
+        Unit
+    }
+
+    suspend fun calculateBookingPriceBackend(
+        itemId: String,
+        durationMode: String,
+        requestedStartAt: Long,
+        requestedEndAt: Long,
+        numberOfPeriods: Int,
+        deliveryFeePaise: Long,
+        quantity: Int = 1
+    ): Result<ServerPricingBreakdown> = runCatching {
+        val payload = hashMapOf<String, Any>(
+            "itemId" to itemId,
+            "durationMode" to durationMode.trim().lowercase(),
+            "requestedStartAt" to requestedStartAt,
+            "requestedEndAt" to requestedEndAt,
+            "numberOfPeriods" to numberOfPeriods.coerceAtLeast(1),
+            "deliveryFeePaise" to deliveryFeePaise.coerceAtLeast(0L),
+            "quantity" to quantity.coerceIn(1, 50)
+        )
+        val res = functions.getHttpsCallable("calculateBookingPrice").call(payload).await()
+        val m = res.data as? Map<*, *> ?: emptyMap<String, Any>()
+        ServerPricingBreakdown(
+            durationMode = (m["durationMode"] as? String).orEmpty(),
+            agreedDurationMs = (m["agreedDurationMs"] as? Number)?.toLong() ?: 0L,
+            numberOfPeriods = (m["numberOfPeriods"] as? Number)?.toInt() ?: numberOfPeriods,
+            rentalChargePaise = (m["rentalChargePaise"] as? Number)?.toLong() ?: 0L,
+            securityDepositPaise = (m["securityDepositPaise"] as? Number)?.toLong() ?: 0L,
+            deliveryFeePaise = (m["deliveryFeePaise"] as? Number)?.toLong() ?: 0L,
+            taxesPaise = (m["taxesPaise"] as? Number)?.toLong() ?: 0L,
+            platformCommissionPaise = (m["platformCommissionPaise"] as? Number)?.toLong() ?: 0L,
+            discountsPaise = (m["discountsPaise"] as? Number)?.toLong() ?: 0L,
+            grandTotalPaise = (m["grandTotalPaise"] as? Number)?.toLong() ?: 0L,
+            currency = (m["currency"] as? String) ?: "INR"
+        )
+    }
+
+    private fun parsePricingBreakdown(m: Map<*, *>?): ServerPricingBreakdown? {
+        m ?: return null
+        return ServerPricingBreakdown(
+            durationMode = (m["durationMode"] as? String).orEmpty(),
+            agreedDurationMs = (m["agreedDurationMs"] as? Number)?.toLong() ?: 0L,
+            numberOfPeriods = (m["numberOfPeriods"] as? Number)?.toInt() ?: 1,
+            rentalChargePaise = (m["rentalChargePaise"] as? Number)?.toLong() ?: 0L,
+            securityDepositPaise = (m["securityDepositPaise"] as? Number)?.toLong() ?: 0L,
+            deliveryFeePaise = (m["deliveryFeePaise"] as? Number)?.toLong() ?: 0L,
+            taxesPaise = (m["taxesPaise"] as? Number)?.toLong() ?: 0L,
+            platformCommissionPaise = (m["platformCommissionPaise"] as? Number)?.toLong() ?: 0L,
+            discountsPaise = (m["discountsPaise"] as? Number)?.toLong() ?: 0L,
+            grandTotalPaise = (m["grandTotalPaise"] as? Number)?.toLong() ?: 0L,
+            currency = (m["currency"] as? String) ?: "INR"
+        )
+    }
+
+    suspend fun validateCartBackend(destinationPinCode: String = ""): Result<ValidatedCartSummary> = runCatching {
+        val payload = hashMapOf<String, Any>()
+        if (destinationPinCode.isNotBlank()) payload["destinationPinCode"] = destinationPinCode.trim()
+        val res = functions.getHttpsCallable("validateCart").call(payload).await()
+        val m = res.data as? Map<*, *> ?: emptyMap<String, Any>()
+        val rawLines = (m["lines"] as? List<*>)?.mapNotNull { it as? Map<*, *> }.orEmpty()
+        val parsedLines = rawLines.map { lm ->
+            ValidatedCartLine(
+                cartItemId = (lm["cartItemId"] as? String).orEmpty(),
+                itemId = (lm["itemId"] as? String).orEmpty(),
+                itemTitle = (lm["itemTitle"] as? String).orEmpty(),
+                ownerId = (lm["ownerId"] as? String).orEmpty(),
+                ownerName = (lm["ownerName"] as? String).orEmpty(),
+                quantity = (lm["quantity"] as? Number)?.toInt() ?: 1,
+                durationMode = (lm["durationMode"] as? String).orEmpty(),
+                numberOfPeriods = (lm["numberOfPeriods"] as? Number)?.toInt() ?: 1,
+                requestedStartAt = (lm["requestedStartAt"] as? Number)?.toLong() ?: 0L,
+                requestedEndAt = (lm["requestedEndAt"] as? Number)?.toLong() ?: 0L,
+                deliveryMethod = (lm["deliveryMethod"] as? String).orEmpty(),
+                returnMethod = (lm["returnMethod"] as? String).orEmpty(),
+                selectedScope = (lm["selectedScope"] as? String).orEmpty(),
+                destinationPinCode = (lm["destinationPinCode"] as? String).orEmpty(),
+                isValid = lm["isValid"] as? Boolean ?: false,
+                failureReason = lm["failureReason"] as? String,
+                pricing = parsePricingBreakdown(lm["pricingSnapshot"] as? Map<*, *>)
+            )
+        }
+        val rawGroups = (m["ownerGroups"] as? List<*>)?.mapNotNull { it as? Map<*, *> }.orEmpty()
+        val parsedGroups = rawGroups.map { gm ->
+            val groupOwnerId = (gm["ownerId"] as? String).orEmpty()
+            ValidatedCartOwnerGroup(
+                ownerId = groupOwnerId,
+                ownerName = (gm["ownerName"] as? String).orEmpty(),
+                lines = parsedLines.filter { it.ownerId == groupOwnerId },
+                subtotalPayablePaise = (gm["subtotalPayablePaise"] as? Number)?.toLong() ?: 0L
+            )
+        }
+        ValidatedCartSummary(
+            allValid = m["allValid"] as? Boolean ?: false,
+            empty = m["empty"] as? Boolean ?: parsedLines.isEmpty(),
+            lines = parsedLines,
+            ownerGroups = parsedGroups,
+            totalRentalChargePaise = (m["totalRentalChargePaise"] as? Number)?.toLong() ?: 0L,
+            totalDiscountsPaise = (m["totalDiscountsPaise"] as? Number)?.toLong() ?: 0L,
+            totalDeliveryFeePaise = (m["totalDeliveryFeePaise"] as? Number)?.toLong() ?: 0L,
+            totalTaxesPaise = (m["totalTaxesPaise"] as? Number)?.toLong() ?: 0L,
+            totalDepositPaise = (m["totalDepositPaise"] as? Number)?.toLong() ?: 0L,
+            totalPayablePaise = (m["totalPayablePaise"] as? Number)?.toLong() ?: 0L
+        )
+    }
+
+    suspend fun createCheckoutBackend(
+        paymentMethod: String,
+        destinationPinCode: String,
+        deliveryAddress: String,
+        idempotencyKey: String = UUID.randomUUID().toString()
+    ): Result<CheckoutOrderRecord> = runCatching {
+        val payload = hashMapOf<String, Any>(
+            "paymentMethod" to paymentMethod.trim().uppercase(),
+            "destinationPinCode" to destinationPinCode.trim(),
+            "deliveryAddress" to deliveryAddress.trim(),
+            "requirePaymentBeforeApproval" to (paymentMethod.trim().uppercase() != "CASH_ON_DELIVERY"),
+            "idempotencyKey" to idempotencyKey
+        )
+        val res = try {
+            functions.getHttpsCallable("createCheckout").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Create Multi-Item Checkout",
+                    throwable = fnEx,
+                    functionName = "createCheckout"
+                ).userFriendlyMessage
+            )
+        }
+        val m = res.data as? Map<*, *> ?: emptyMap<String, Any>()
+        val cm = m["checkout"] as? Map<*, *> ?: emptyMap<String, Any>()
+        @Suppress("UNCHECKED_CAST")
+        CheckoutOrderRecord(
+            id = (m["checkoutId"] as? String) ?: (cm["id"] as? String).orEmpty(),
+            takerId = (cm["takerId"] as? String).orEmpty(),
+            bookingIds = (cm["bookingIds"] as? List<String>) ?: emptyList(),
+            ownerIds = (cm["ownerIds"] as? List<String>) ?: emptyList(),
+            itemCount = (cm["itemCount"] as? Number)?.toInt() ?: 0,
+            paymentMethod = (cm["paymentMethod"] as? String) ?: paymentMethod,
+            status = (cm["status"] as? String) ?: "PENDING_PAYMENT",
+            paymentStatus = (cm["paymentStatus"] as? String) ?: "PENDING",
+            paymentId = cm["paymentId"] as? String,
+            totalPayablePaise = (cm["totalPayablePaise"] as? Number)?.toLong() ?: 0L,
+            totalDepositPaise = (cm["totalDepositPaise"] as? Number)?.toLong() ?: 0L,
+            destinationPinCode = cm["destinationPinCode"] as? String,
+            deliveryAddress = (cm["deliveryAddress"] as? String).orEmpty(),
+            reservationExpiresAt = (cm["reservationExpiresAt"] as? Number)?.toLong() ?: 0L,
+            createdAt = (cm["createdAt"] as? Number)?.toLong() ?: System.currentTimeMillis()
+        )
+    }
+
+    suspend fun expireCheckoutBackend(checkoutId: String, reason: String): Result<Unit> = runCatching {
+        functions.getHttpsCallable("expireCheckout")
+            .call(hashMapOf("checkoutId" to checkoutId, "reason" to reason))
+            .await()
+        Unit
+    }
+
+    suspend fun createCheckoutPaymentOrderBackend(
+        checkoutId: String,
+        paymentMethod: String = "ONLINE_ESCROW",
+        paymentChannel: String = "UPI"
+    ): Result<Map<String, Any>> = runCatching {
+        val payload = hashMapOf<String, Any>(
+            "checkoutId" to checkoutId,
+            "paymentMethod" to paymentMethod,
+            "paymentChannel" to paymentChannel
+        )
+        val result = functions.getHttpsCallable("createPaymentOrder").call(payload).await()
+        @Suppress("UNCHECKED_CAST")
+        result.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    fun observeCheckoutsForUser(uid: String): Flow<List<CheckoutOrderRecord>> = callbackFlow {
+        if (uid.isBlank()) {
+            trySend(emptyList())
+            awaitClose {}
+            return@callbackFlow
+        }
+        val reg = db.collection("checkouts")
+            .whereEqualTo("takerId", uid)
+            .addSnapshotListener { snap, _ ->
+                val list = snap?.documents?.mapNotNull { doc ->
+                    runCatching { doc.toObject(CheckoutOrderRecord::class.java)?.copy(id = doc.id) }.getOrNull()
+                }?.sortedByDescending { it.createdAt }.orEmpty()
+                trySend(list)
+            }
+        awaitClose { reg.remove() }
+    }
+
+    suspend fun getBookingTimelineRecords(bookingId: String): Result<List<BookingEventRecord>> = runCatching {
+        val rawEvents = getBookingTimelineBackend(bookingId).getOrThrow()
+        rawEvents.map { ev ->
+            BookingEventRecord(
+                id = (ev["id"] as? String).orEmpty(),
+                bookingId = (ev["bookingId"] as? String) ?: bookingId,
+                eventType = (ev["eventType"] as? String).orEmpty(),
+                fromStatus = ev["fromStatus"] as? String,
+                toStatus = (ev["toStatus"] as? String).orEmpty(),
+                actorRole = (ev["actorRole"] as? String).orEmpty(),
+                summary = (ev["summary"] as? String).orEmpty(),
+                createdAt = (ev["createdAt"] as? Number)?.toLong() ?: 0L
+            )
+        }
+    }
+
+    fun observeDepositForBooking(bookingId: String): Flow<SecurityDepositRecord?> = callbackFlow {
+        if (bookingId.isBlank()) {
+            trySend(null)
+            awaitClose {}
+            return@callbackFlow
+        }
+        val reg = db.collection("securityDeposits").document(bookingId)
+            .addSnapshotListener { snap, _ ->
+                val rec = if (snap != null && snap.exists()) {
+                    runCatching { snap.toObject(SecurityDepositRecord::class.java)?.copy(id = snap.id) }.getOrNull()
+                } else null
+                trySend(rec)
+            }
+        awaitClose { reg.remove() }
+    }
+
+    fun observeReturnRequestsForBooking(bookingId: String): Flow<List<ReturnRequestRecord>> = callbackFlow {
+        if (bookingId.isBlank()) {
+            trySend(emptyList())
+            awaitClose {}
+            return@callbackFlow
+        }
+        val reg = db.collection("returnRequests")
+            .whereEqualTo("bookingId", bookingId)
+            .addSnapshotListener { snap, _ ->
+                val list = snap?.documents?.mapNotNull { doc ->
+                    runCatching { doc.toObject(ReturnRequestRecord::class.java)?.copy(id = doc.id) }.getOrNull()
+                }?.sortedByDescending { it.createdAt }.orEmpty()
+                trySend(list)
+            }
+        awaitClose { reg.remove() }
+    }
+
+    fun observeInspectionForBooking(bookingId: String): Flow<ReturnInspectionRecord?> = callbackFlow {
+        if (bookingId.isBlank()) {
+            trySend(null)
+            awaitClose {}
+            return@callbackFlow
+        }
+        val reg = db.collection("returnInspections")
+            .whereEqualTo("bookingId", bookingId)
+            .limit(1)
+            .addSnapshotListener { snap, _ ->
+                val doc = snap?.documents?.firstOrNull()
+                val rec = doc?.let {
+                    runCatching { it.toObject(ReturnInspectionRecord::class.java)?.copy(id = it.id) }.getOrNull()
+                }
+                trySend(rec)
+            }
+        awaitClose { reg.remove() }
+    }
+
+    // ==========================================
+    // PHASE 10: OWNER STUDIO INVENTORY, DELIVERY TRACKING, ONBOARDING & DISPUTES
+    // ==========================================
+
+    suspend fun updateInventoryBackend(
+        itemId: String,
+        totalStock: Int,
+        underMaintenanceStock: Int,
+        damagedUnavailableStock: Int,
+        inventoryStatus: String,
+        reason: String
+    ): Result<Map<String, Any>> = runCatching {
+        val payload = hashMapOf<String, Any>(
+            "itemId" to itemId.trim(),
+            "totalStock" to totalStock,
+            "underMaintenanceStock" to underMaintenanceStock,
+            "damagedUnavailableStock" to damagedUnavailableStock,
+            "inventoryStatus" to inventoryStatus.trim().uppercase(),
+            "reason" to reason.trim().ifBlank { "Owner inventory adjustment" }
+        )
+        val result = try {
+            functions.getHttpsCallable("updateInventory").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Update Inventory",
+                    throwable = fnEx,
+                    functionName = "updateInventory"
+                ).userFriendlyMessage
+            )
+        }
+        @Suppress("UNCHECKED_CAST")
+        result.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    suspend fun updateDeliveryTrackingBackend(
+        bookingId: String,
+        deliveryStatus: String,
+        assignedPartnerName: String = "",
+        trackingId: String = "",
+        proofImageUrl: String = "",
+        failureReason: String = "",
+        notes: String = ""
+    ): Result<Map<String, Any>> = runCatching {
+        val payload = hashMapOf<String, Any>(
+            "bookingId" to bookingId.trim(),
+            "deliveryStatus" to deliveryStatus.trim().uppercase(),
+            "assignedPartnerName" to assignedPartnerName.trim(),
+            "trackingId" to trackingId.trim(),
+            "proofImageUrl" to proofImageUrl.trim(),
+            "failureReason" to failureReason.trim(),
+            "notes" to notes.trim()
+        )
+        val result = try {
+            functions.getHttpsCallable("updateDeliveryTracking").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Update Delivery Tracking",
+                    throwable = fnEx,
+                    functionName = "updateDeliveryTracking"
+                ).userFriendlyMessage
+            )
+        }
+        @Suppress("UNCHECKED_CAST")
+        result.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    suspend fun submitPayoutOnboardingBackend(
+        accountHolderName: String,
+        bankAccountNumber: String,
+        ifscCode: String,
+        upiId: String
+    ): Result<Map<String, Any>> = runCatching {
+        val payload = hashMapOf<String, Any>(
+            "accountHolderName" to accountHolderName.trim(),
+            "bankAccountNumber" to bankAccountNumber.trim(),
+            "ifscCode" to ifscCode.trim().uppercase(),
+            "upiId" to upiId.trim()
+        )
+        val result = try {
+            functions.getHttpsCallable("submitPayoutOnboarding").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Submit Payout Onboarding",
+                    throwable = fnEx,
+                    functionName = "submitPayoutOnboarding"
+                ).userFriendlyMessage
+            )
+        }
+        @Suppress("UNCHECKED_CAST")
+        result.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    suspend fun reconcileSettlementBackend(settlementId: String): Result<Map<String, Any>> = runCatching {
+        val result = functions.getHttpsCallable("reconcileSettlement")
+            .call(hashMapOf("settlementId" to settlementId))
+            .await()
+        @Suppress("UNCHECKED_CAST")
+        result.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    fun observeInventoryAuditLogsForOwner(ownerUid: String): Flow<List<InventoryAuditLogRecord>> = callbackFlow {
+        if (ownerUid.isBlank()) {
+            trySend(emptyList())
+            awaitClose {}
+            return@callbackFlow
+        }
+        val reg = db.collection("inventoryAuditLogs")
+            .whereEqualTo("ownerId", ownerUid)
+            .addSnapshotListener { snap, _ ->
+                val list = snap?.documents?.mapNotNull { doc ->
+                    runCatching { doc.toObject(InventoryAuditLogRecord::class.java)?.copy(id = doc.id) }.getOrNull()
+                }?.sortedByDescending { it.createdAt }.orEmpty()
+                trySend(list)
+            }
+        awaitClose { reg.remove() }
+    }
+
+    fun observeDisputesForOwner(ownerUid: String): Flow<List<DisputeRecord>> = callbackFlow {
+        if (ownerUid.isBlank()) {
+            trySend(emptyList())
+            awaitClose {}
+            return@callbackFlow
+        }
+        val reg = db.collection("disputes")
+            .whereEqualTo("vendorId", ownerUid)
+            .addSnapshotListener { snap, _ ->
+                val list = snap?.documents?.mapNotNull { doc ->
+                    runCatching { doc.toObject(DisputeRecord::class.java)?.copy(id = doc.id) }.getOrNull()
+                }?.sortedByDescending { it.createdAt }.orEmpty()
+                trySend(list)
+            }
+        awaitClose { reg.remove() }
+    }
+
+    fun observeDamageClaimsForOwner(ownerUid: String): Flow<List<DamageClaim>> = callbackFlow {
+        if (ownerUid.isBlank()) {
+            trySend(emptyList())
+            awaitClose {}
+            return@callbackFlow
+        }
+        val reg = db.collection("damageClaims")
+            .whereEqualTo("vendorId", ownerUid)
+            .addSnapshotListener { snap, _ ->
+                val list = snap?.documents?.mapNotNull { doc ->
+                    runCatching { doc.toObject(DamageClaim::class.java)?.copy(claimId = doc.id) }.getOrNull()
+                }?.sortedByDescending { it.createdAt }.orEmpty()
+                trySend(list)
+            }
+        awaitClose { reg.remove() }
+    }
+
+    // ==========================================
+    // PHASE 12: RETURN INSPECTION RESPONSE, SETTLEMENT & DISPUTE CENTRE
+    // ==========================================
+
+    suspend fun respondToReturnInspectionBackend(
+        inspectionId: String,
+        decision: String,
+        notes: String = ""
+    ): Result<Map<String, Any>> = runCatching {
+        val payload = hashMapOf<String, Any>(
+            "inspectionId" to inspectionId.trim(),
+            "decision" to decision.trim().uppercase(),
+            "notes" to notes.trim()
+        )
+        val result = try {
+            functions.getHttpsCallable("respondToReturnInspection").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Respond to Return Inspection",
+                    throwable = fnEx,
+                    functionName = "respondToReturnInspection"
+                ).userFriendlyMessage
+            )
+        }
+        @Suppress("UNCHECKED_CAST")
+        result.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    suspend fun settleSecurityDepositBackend(
+        bookingId: String,
+        idempotencyKey: String = "settle_$bookingId"
+    ): Result<Map<String, Any>> = runCatching {
+        val payload = hashMapOf<String, Any>(
+            "bookingId" to bookingId.trim(),
+            "idempotencyKey" to idempotencyKey.trim()
+        )
+        val result = try {
+            functions.getHttpsCallable("settleSecurityDeposit").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Settle Security Deposit",
+                    throwable = fnEx,
+                    functionName = "settleSecurityDeposit"
+                ).userFriendlyMessage
+            )
+        }
+        @Suppress("UNCHECKED_CAST")
+        result.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    suspend fun createDisputeBackend(
+        bookingId: String,
+        category: String,
+        reason: String,
+        description: String,
+        disputedAmountPaise: Long,
+        evidenceImages: List<String> = emptyList()
+    ): Result<Map<String, Any>> = runCatching {
+        val payload = hashMapOf<String, Any>(
+            "bookingId" to bookingId.trim(),
+            "category" to category.trim().uppercase(),
+            "reason" to reason.trim(),
+            "description" to description.trim().ifBlank { reason.trim() },
+            "disputedAmountPaise" to disputedAmountPaise.coerceAtLeast(0L),
+            "evidenceImages" to evidenceImages
+        )
+        val result = try {
+            functions.getHttpsCallable("createDispute").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Create Dispute",
+                    throwable = fnEx,
+                    functionName = "createDispute"
+                ).userFriendlyMessage
+            )
+        }
+        @Suppress("UNCHECKED_CAST")
+        result.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    suspend fun submitDisputeEvidenceBackend(
+        disputeId: String,
+        notes: String,
+        evidenceImages: List<String> = emptyList()
+    ): Result<Map<String, Any>> = runCatching {
+        val payload = hashMapOf<String, Any>(
+            "disputeId" to disputeId.trim(),
+            "notes" to notes.trim(),
+            "evidenceImages" to evidenceImages
+        )
+        val result = try {
+            functions.getHttpsCallable("submitDisputeEvidence").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Submit Dispute Evidence",
+                    throwable = fnEx,
+                    functionName = "submitDisputeEvidence"
+                ).userFriendlyMessage
+            )
+        }
+        @Suppress("UNCHECKED_CAST")
+        result.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    suspend fun respondToDisputeBackend(
+        disputeId: String,
+        response: String,
+        evidenceImages: List<String> = emptyList()
+    ): Result<Map<String, Any>> = runCatching {
+        val payload = hashMapOf<String, Any>(
+            "disputeId" to disputeId.trim(),
+            "response" to response.trim(),
+            "evidenceImages" to evidenceImages
+        )
+        val result = try {
+            functions.getHttpsCallable("respondToDispute").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Respond to Dispute",
+                    throwable = fnEx,
+                    functionName = "respondToDispute"
+                ).userFriendlyMessage
+            )
+        }
+        @Suppress("UNCHECKED_CAST")
+        result.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    suspend fun resolveDisputeBackend(
+        disputeId: String,
+        decision: String,
+        approvedDeductionPaise: Long = 0L,
+        resolutionSummary: String
+    ): Result<Map<String, Any>> = runCatching {
+        val payload = hashMapOf<String, Any>(
+            "disputeId" to disputeId.trim(),
+            "decision" to decision.trim().uppercase(),
+            "approvedDeductionPaise" to approvedDeductionPaise.coerceAtLeast(0L),
+            "resolutionSummary" to resolutionSummary.trim()
+        )
+        val result = try {
+            functions.getHttpsCallable("resolveDispute").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Resolve Dispute",
+                    throwable = fnEx,
+                    functionName = "resolveDispute"
+                ).userFriendlyMessage
+            )
+        }
+        @Suppress("UNCHECKED_CAST")
+        result.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    fun observeDisputesForBooking(bookingId: String): Flow<List<DisputeRecord>> = callbackFlow {
+        if (bookingId.isBlank()) {
+            trySend(emptyList())
+            awaitClose {}
+            return@callbackFlow
+        }
+        val reg = db.collection("disputes")
+            .whereEqualTo("bookingId", bookingId)
+            .addSnapshotListener { snap, _ ->
+                val list = snap?.documents?.mapNotNull { doc ->
+                    runCatching { doc.toObject(DisputeRecord::class.java)?.copy(id = doc.id) }.getOrNull()
+                }?.sortedByDescending { it.createdAt }.orEmpty()
+                trySend(list)
+            }
+        awaitClose { reg.remove() }
+    }
+
+    fun observeDisputesForBorrower(borrowerUid: String): Flow<List<DisputeRecord>> = callbackFlow {
+        if (borrowerUid.isBlank()) {
+            trySend(emptyList())
+            awaitClose {}
+            return@callbackFlow
+        }
+        val reg = db.collection("disputes")
+            .whereEqualTo("takerId", borrowerUid)
+            .addSnapshotListener { snap, _ ->
+                val list = snap?.documents?.mapNotNull { doc ->
+                    runCatching { doc.toObject(DisputeRecord::class.java)?.copy(id = doc.id) }.getOrNull()
+                }?.sortedByDescending { it.createdAt }.orEmpty()
+                trySend(list)
+            }
+        awaitClose { reg.remove() }
+    }
+
+    fun observeAllDisputesForAdmin(): Flow<List<DisputeRecord>> = callbackFlow {
+        val reg = db.collection("disputes")
+            .addSnapshotListener { snap, _ ->
+                val list = snap?.documents?.mapNotNull { doc ->
+                    runCatching { doc.toObject(DisputeRecord::class.java)?.copy(id = doc.id) }.getOrNull()
+                }?.sortedByDescending { it.createdAt }.orEmpty()
+                trySend(list)
+            }
+        awaitClose { reg.remove() }
+    }
+
+    // ==========================================
+    // PHASE 13: ADMIN SUPPORT TICKETS, PLATFORM CONFIG & FINANCIAL REPORTS
+    // ==========================================
+
+    fun observeSupportTicketsForAdmin(): Flow<List<SupportTicket>> = callbackFlow {
+        val reg = ticketsCollection
+            .addSnapshotListener { snap, _ ->
+                val list = snap?.documents?.mapNotNull { doc ->
+                    runCatching { doc.toObject(SupportTicket::class.java)?.copy(id = doc.id) }.getOrNull()
+                }?.sortedByDescending { it.timestamp }.orEmpty()
+                trySend(list)
+            }
+        awaitClose { reg.remove() }
+    }
+
+    suspend fun updateSupportTicketBackend(
+        ticketId: String,
+        status: String,
+        resolutionNotes: String,
+        assignedAdminUid: String = "",
+        internalNote: String = ""
+    ): Result<Map<String, Any>> = runCatching {
+        val payload = hashMapOf<String, Any>(
+            "ticketId" to ticketId.trim(),
+            "status" to status.trim().uppercase(),
+            "resolutionNotes" to resolutionNotes.trim()
+        )
+        if (assignedAdminUid.isNotBlank()) payload["assignedAdminUid"] = assignedAdminUid.trim()
+        if (internalNote.isNotBlank()) payload["internalNote"] = internalNote.trim()
+        val res = try {
+            functions.getHttpsCallable("updateSupportTicket").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Update Support Ticket",
+                    throwable = fnEx,
+                    functionName = "updateSupportTicket"
+                ).userFriendlyMessage
+            )
+        }
+        @Suppress("UNCHECKED_CAST")
+        res.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    suspend fun getPlatformConfigBackend(): Result<PlatformConfigRecord> = runCatching {
+        val res = try {
+            functions.getHttpsCallable("getPlatformConfig").call().await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Load Platform Config",
+                    throwable = fnEx,
+                    functionName = "getPlatformConfig"
+                ).userFriendlyMessage
+            )
+        }
+        @Suppress("UNCHECKED_CAST")
+        val data = res.data as? Map<String, Any> ?: emptyMap()
+        @Suppress("UNCHECKED_CAST")
+        val cfg = data["config"] as? Map<String, Any> ?: emptyMap()
+        val templates = (cfg["notificationTemplates"] as? Map<*, *>)
+            ?.mapNotNull { (k, v) ->
+                val key = k as? String ?: return@mapNotNull null
+                val value = v as? String ?: return@mapNotNull null
+                key to value
+            }?.toMap() ?: PlatformConfigRecord().notificationTemplates
+        PlatformConfigRecord(
+            platformFeePercent = (cfg["platformFeePercent"] as? Number)?.toDouble() ?: 10.0,
+            taxRatePercent = (cfg["taxRatePercent"] as? Number)?.toDouble() ?: 0.0,
+            codMaxLimitInr = (cfg["codMaxLimitInr"] as? Number)?.toInt() ?: 15000,
+            allowedCategories = (cfg["allowedCategories"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
+            serviceableCities = (cfg["serviceableCities"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
+            serviceablePinCodes = (cfg["serviceablePinCodes"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
+            deliveryZones = (cfg["deliveryZones"] as? List<*>)?.mapNotNull { it as? String } ?: PlatformConfigRecord().deliveryZones,
+            cancellationPolicyText = (cfg["cancellationPolicyText"] as? String).orEmpty().ifBlank { PlatformConfigRecord().cancellationPolicyText },
+            damagePolicyText = (cfg["damagePolicyText"] as? String).orEmpty().ifBlank { PlatformConfigRecord().damagePolicyText },
+            notificationTemplates = templates,
+            maintenanceMode = cfg["maintenanceMode"] as? Boolean ?: false,
+            updatedBy = (cfg["updatedBy"] as? String).orEmpty(),
+            updatedAt = (cfg["updatedAt"] as? Number)?.toLong() ?: 0L
+        )
+    }
+
+    suspend fun updatePlatformConfigBackend(
+        config: PlatformConfigRecord,
+        reason: String
+    ): Result<PlatformConfigRecord> = runCatching {
+        val payload = hashMapOf<String, Any>(
+            "platformFeePercent" to config.platformFeePercent,
+            "taxRatePercent" to config.taxRatePercent,
+            "codMaxLimitInr" to config.codMaxLimitInr,
+            "allowedCategories" to config.allowedCategories,
+            "serviceableCities" to config.serviceableCities,
+            "serviceablePinCodes" to config.serviceablePinCodes,
+            "deliveryZones" to config.deliveryZones,
+            "cancellationPolicyText" to config.cancellationPolicyText,
+            "damagePolicyText" to config.damagePolicyText,
+            "notificationTemplates" to config.notificationTemplates,
+            "maintenanceMode" to config.maintenanceMode,
+            "reason" to reason.trim().ifBlank { "Platform configuration update" }
+        )
+        try {
+            functions.getHttpsCallable("updatePlatformConfig").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Update Platform Config",
+                    throwable = fnEx,
+                    functionName = "updatePlatformConfig"
+                ).userFriendlyMessage
+            )
+        }
+        config.copy(updatedAt = System.currentTimeMillis())
+    }
+
+    suspend fun getAdminFinancialReportBackend(
+        startDateMs: Long = 0L,
+        endDateMs: Long = 0L
+    ): Result<AdminFinancialReport> = runCatching {
+        val payload = hashMapOf<String, Any>()
+        if (startDateMs > 0L) payload["startDateMs"] = startDateMs
+        if (endDateMs > 0L) payload["endDateMs"] = endDateMs
+        val res = try {
+            functions.getHttpsCallable("getAdminFinancialReport").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Load Financial Report",
+                    throwable = fnEx,
+                    functionName = "getAdminFinancialReport"
+                ).userFriendlyMessage
+            )
+        }
+        @Suppress("UNCHECKED_CAST")
+        val data = res.data as? Map<String, Any> ?: emptyMap()
+        @Suppress("UNCHECKED_CAST")
+        val rep = data["report"] as? Map<String, Any> ?: emptyMap()
+        val recentPayments = (rep["recentPayments"] as? List<*>)?.mapNotNull { entry ->
+            val m = entry as? Map<*, *> ?: return@mapNotNull null
+            AdminPaymentSummary(
+                id = (m["id"] as? String).orEmpty(),
+                bookingId = (m["bookingId"] as? String).orEmpty(),
+                amountPaise = (m["amountPaise"] as? Number)?.toLong() ?: 0L,
+                status = (m["status"] as? String).orEmpty(),
+                paymentMethod = (m["paymentMethod"] as? String).orEmpty(),
+                providerReference = (m["providerReference"] as? String).orEmpty(),
+                timestamp = (m["timestamp"] as? Number)?.toLong() ?: 0L
+            )
+        } ?: emptyList()
+        val recentRefunds = (rep["recentRefunds"] as? List<*>)?.mapNotNull { entry ->
+            val m = entry as? Map<*, *> ?: return@mapNotNull null
+            AdminRefundSummary(
+                id = (m["id"] as? String).orEmpty(),
+                bookingId = (m["bookingId"] as? String).orEmpty(),
+                amountPaise = (m["amountPaise"] as? Number)?.toLong() ?: 0L,
+                status = (m["status"] as? String).orEmpty(),
+                reason = (m["reason"] as? String).orEmpty(),
+                timestamp = (m["timestamp"] as? Number)?.toLong() ?: 0L
+            )
+        } ?: emptyList()
+
+        AdminFinancialReport(
+            grossBookingVolumePaise = (rep["grossBookingVolumePaise"] as? Number)?.toLong() ?: 0L,
+            platformRevenuePaise = (rep["platformRevenuePaise"] as? Number)?.toLong() ?: 0L,
+            totalCapturedPaise = (rep["totalCapturedPaise"] as? Number)?.toLong() ?: 0L,
+            totalRefundedPaise = (rep["totalRefundedPaise"] as? Number)?.toLong() ?: 0L,
+            settledPayoutsPaise = (rep["settledPayoutsPaise"] as? Number)?.toLong() ?: 0L,
+            pendingPayoutsPaise = (rep["pendingPayoutsPaise"] as? Number)?.toLong() ?: 0L,
+            pendingTransactionsPaise = (rep["pendingTransactionsPaise"] as? Number)?.toLong() ?: 0L,
+            pendingTransactionsCount = (rep["pendingTransactionsCount"] as? Number)?.toInt() ?: 0,
+            codExpectedPaise = (rep["codExpectedPaise"] as? Number)?.toLong() ?: 0L,
+            codCollectedPaise = (rep["codCollectedPaise"] as? Number)?.toLong() ?: 0L,
+            failedPaymentsCount = (rep["failedPaymentsCount"] as? Number)?.toInt() ?: 0,
+            pendingRefundsCount = (rep["pendingRefundsCount"] as? Number)?.toInt() ?: 0,
+            openDisputesCount = (rep["openDisputesCount"] as? Number)?.toInt() ?: 0,
+            openDisputesEscrowPaise = (rep["openDisputesEscrowPaise"] as? Number)?.toLong() ?: 0L,
+            recentPayments = recentPayments,
+            recentRefunds = recentRefunds,
+            periodStartMs = (rep["periodStartMs"] as? Number)?.toLong() ?: startDateMs,
+            periodEndMs = (rep["periodEndMs"] as? Number)?.toLong() ?: endDateMs,
+            generatedAt = (rep["generatedAt"] as? Number)?.toLong() ?: System.currentTimeMillis()
+        )
+    }
+
+    suspend fun updateAdminPermissionsBackend(
+        targetUid: String,
+        role: String,
+        permissions: List<String>,
+        assignedArea: String = "",
+        reason: String = "Updated by Super Admin",
+        revokeSession: Boolean = false
+    ): Result<Map<String, Any>> = runCatching {
+        val payload = hashMapOf<String, Any>(
+            "targetUid" to targetUid.trim(),
+            "role" to role.trim(),
+            "permissions" to permissions,
+            "reason" to reason.trim(),
+            "revokeSession" to revokeSession
+        )
+        if (assignedArea.isNotBlank()) payload["assignedArea"] = assignedArea.trim()
+        val res = try {
+            functions.getHttpsCallable("updateAdminPermissions").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Update Admin Permissions",
+                    throwable = fnEx,
+                    functionName = "updateAdminPermissions"
+                ).userFriendlyMessage
+            )
+        }
+        @Suppress("UNCHECKED_CAST")
+        res.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    suspend fun revokeAdminSessionBackend(
+        targetUid: String,
+        reason: String = "Session revoked by Super Admin"
+    ): Result<Map<String, Any>> = runCatching {
+        val payload = hashMapOf<String, Any>(
+            "targetUid" to targetUid.trim(),
+            "reason" to reason.trim()
+        )
+        val res = try {
+            functions.getHttpsCallable("revokeAdminSession").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Revoke Admin Session",
+                    throwable = fnEx,
+                    functionName = "revokeAdminSession"
+                ).userFriendlyMessage
+            )
+        }
+        @Suppress("UNCHECKED_CAST")
+        res.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    suspend fun inviteAdminBackend(
+        email: String,
+        fullName: String,
+        role: String,
+        permissions: List<String>,
+        assignedArea: String = "All India"
+    ): Result<Map<String, Any>> = runCatching {
+        val payload = hashMapOf<String, Any>(
+            "email" to email.trim().lowercase(),
+            "fullName" to fullName.trim(),
+            "role" to role.trim(),
+            "permissions" to permissions,
+            "assignedArea" to assignedArea.trim()
+        )
+        val res = try {
+            functions.getHttpsCallable("inviteAdmin").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Invite Administrator",
+                    throwable = fnEx,
+                    functionName = "inviteAdmin"
+                ).userFriendlyMessage
+            )
+        }
+        @Suppress("UNCHECKED_CAST")
+        res.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    suspend fun getAdminAuditLogsBackend(
+        limit: Int = 100,
+        actionFilter: String = "",
+        resultFilter: String = ""
+    ): Result<List<AdminAuditEntry>> = runCatching {
+        val payload = hashMapOf<String, Any>("limit" to limit)
+        if (actionFilter.isNotBlank()) payload["actionFilter"] = actionFilter.trim()
+        if (resultFilter.isNotBlank()) payload["resultFilter"] = resultFilter.trim()
+        val res = try {
+            functions.getHttpsCallable("getAdminAuditLogs").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Load Audit Logs",
+                    throwable = fnEx,
+                    functionName = "getAdminAuditLogs"
+                ).userFriendlyMessage
+            )
+        }
+        @Suppress("UNCHECKED_CAST")
+        val data = res.data as? Map<String, Any> ?: emptyMap()
+        (data["logs"] as? List<*>)?.mapNotNull { entry ->
+            val m = entry as? Map<*, *> ?: return@mapNotNull null
+            AdminAuditEntry(
+                id = (m["id"] as? String).orEmpty(),
+                adminId = (m["adminId"] as? String).orEmpty(),
+                adminEmail = (m["adminEmail"] as? String).orEmpty(),
+                adminRole = (m["adminRole"] as? String).orEmpty(),
+                action = (m["action"] as? String).orEmpty(),
+                targetId = (m["targetId"] as? String).orEmpty(),
+                targetType = (m["targetType"] as? String).orEmpty(),
+                details = (m["details"] as? String).orEmpty(),
+                result = (m["result"] as? String).orEmpty().ifBlank { "SUCCESS" },
+                correlationId = (m["correlationId"] as? String).orEmpty(),
+                timestamp = (m["timestamp"] as? Number)?.toLong() ?: 0L
+            )
+        } ?: emptyList()
+    }
+
+    suspend fun runSecurityHardeningMigrationBackend(
+        dryRun: Boolean = true
+    ): Result<Map<String, Any>> = runCatching {
+        val payload = hashMapOf<String, Any>("dryRun" to dryRun)
+        val res = try {
+            functions.getHttpsCallable("runSecurityHardeningMigration").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = if (dryRun) "Security Migration Dry-Run" else "Apply Security Migration",
+                    throwable = fnEx,
+                    functionName = "runSecurityHardeningMigration"
+                ).userFriendlyMessage
+            )
+        }
+        @Suppress("UNCHECKED_CAST")
+        res.data as? Map<String, Any> ?: emptyMap()
     }
 }

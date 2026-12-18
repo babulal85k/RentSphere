@@ -61,12 +61,25 @@ fun GeoScope.getLocalizedSubtitle(lang: AppLanguage): String = when (lang) {
 
 fun BookingStatus.getLocalizedTitle(lang: AppLanguage): String = when (lang) {
     AppLanguage.HINDI -> when (this) {
+        BookingStatus.PENDING_PAYMENT -> "भुगतान प्रतीक्षारत"
         BookingStatus.PENDING_APPROVAL -> "स्वीकृति प्रतीक्षारत"
         BookingStatus.APPROVED_AWAITING_PICKUP -> "स्वीकृत • पिकअप के लिए तैयार"
+        BookingStatus.READY_FOR_HANDOVER -> "हैंडओवर के लिए तैयार"
         BookingStatus.ACTIVE_IN_USE -> "सक्रिय • उपयोग में"
-        BookingStatus.COMPLETED_RETURNED -> "पूर्ण • वापस किया गया"
+        BookingStatus.RETURN_REQUESTED -> "वापसी अनुरोधित"
+        BookingStatus.RETURN_SCHEDULED -> "वापसी निर्धारित"
+        BookingStatus.RETURN_IN_TRANSIT -> "वापसी मार्ग में"
+        BookingStatus.RETURN_RECEIVED -> "वापसी प्राप्त"
+        BookingStatus.RETURN_INSPECTION_PENDING -> "निरीक्षण लंबित"
+        BookingStatus.RETURN_INSPECTED -> "वापसी निरीक्षण पूर्ण"
         BookingStatus.DISPUTED -> "विवाद मध्यस्थता में"
+        BookingStatus.DEPOSIT_SETTLEMENT_PENDING -> "जमा निपटान लंबित"
+        BookingStatus.COMPLETED -> "पूर्ण"
+        BookingStatus.COMPLETED_RETURNED -> "पूर्ण • वापस किया गया"
         BookingStatus.DECLINED -> "अस्वीकृत और रिफंड किया गया"
+        BookingStatus.CANCELLED -> "रद्द किया गया"
+        BookingStatus.PAYMENT_FAILED -> "भुगतान विफल"
+        BookingStatus.EXPIRED -> "समय समाप्त"
     }
     AppLanguage.ENGLISH -> this.displayTitle
 }
@@ -273,7 +286,7 @@ object AppStrings {
         "Welcome Back" to "वापसी पर स्वागत है",
         "Welcome to RentSphere" to "रेंटस्फ़ेयर में आपका स्वागत है",
         "Rent premium cameras, drones, and gear" to "प्रीमियम कैमरा, ड्रोन और उपकरण किराये पर लें",
-        "Sign in to access your rentals, catalog and escrow wallet." to "अपने किराये, कैटलॉग और एस्क्रो वॉलेट तक पहुँचने के लिए साइन इन करें।",
+        "Sign in to access your rentals, listings and security deposits." to "अपने किराये, लिस्टिंग और सुरक्षा जमा तक पहुँचने के लिए साइन इन करें।",
         "Email or Mobile Number" to "ईमेल या मोबाइल नंबर",
         "Email or Phone" to "ईमेल या फ़ोन नंबर",
         "Password" to "पासवर्ड",

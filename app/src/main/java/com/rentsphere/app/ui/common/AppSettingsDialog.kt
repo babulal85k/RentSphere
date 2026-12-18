@@ -1,6 +1,7 @@
 package com.rentsphere.app.ui.common
 
 import android.net.Uri
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -21,6 +22,7 @@ import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.rentsphere.app.data.model.IndianPinCodeDirectory
 import com.rentsphere.app.data.model.UserProfile
+import com.rentsphere.app.data.model.UserRole
 import com.rentsphere.app.ui.theme.AppThemeMode
 import com.rentsphere.app.ui.theme.LocalThemeMode
 import com.rentsphere.app.util.DeviceNotificationHelper
@@ -35,14 +37,44 @@ fun AppSettingsDialog(
     onUploadImage: (suspend (Uri, String) -> Result<String>)? = null,
     onUpdateLocation: (city: String, state: String, lat: Double, lng: Double) -> Unit = { _, _, _, _ -> },
     onUpdateProfile: (name: String, phone: String, email: String, city: String, state: String, address: String, bio: String, photoUrl: String) -> Unit = { _, _, _, _, _, _, _, _ -> },
+    onUpdateProfileWithPin: ((name: String, phone: String, email: String, city: String, state: String, pinCode: String, district: String, address: String, bio: String, photoUrl: String) -> Unit)? = null,
+    onSwitchRole: ((UserRole) -> Unit)? = null,
+    isEmailVerified: Boolean = true,
+    onSendEmailVerification: (() -> Unit)? = null,
+    onCheckEmailVerified: (() -> Unit)? = null,
+    onSaveNotificationPreferences: ((Map<String, Boolean>) -> Unit)? = null,
     onDeleteAccount: () -> Unit = {},
     onDismiss: () -> Unit,
     onLogout: () -> Unit
 ) {
-    var alertsOnBooked by remember { mutableStateOf(true) }
-    var alertsOnApproved by remember { mutableStateOf(true) }
-    var alertsOnDelivered by remember { mutableStateOf(true) }
-    var alertsOnRejected by remember { mutableStateOf(true) }
+    var alertsOnBooked by remember(user.uid, user.notificationPreferences) {
+        mutableStateOf(user.notificationPref("booked", true))
+    }
+    var alertsOnApproved by remember(user.uid, user.notificationPreferences) {
+        mutableStateOf(user.notificationPref("approved", true))
+    }
+    var alertsOnDelivered by remember(user.uid, user.notificationPreferences) {
+        mutableStateOf(user.notificationPref("delivered", true))
+    }
+    var alertsOnRejected by remember(user.uid, user.notificationPreferences) {
+        mutableStateOf(user.notificationPref("rejected", true))
+    }
+
+    fun persistPrefs(
+        booked: Boolean = alertsOnBooked,
+        approved: Boolean = alertsOnApproved,
+        delivered: Boolean = alertsOnDelivered,
+        rejected: Boolean = alertsOnRejected
+    ) {
+        onSaveNotificationPreferences?.invoke(
+            mapOf(
+                "booked" to booked,
+                "approved" to approved,
+                "delivered" to delivered,
+                "rejected" to rejected
+            )
+        )
+    }
 
     var showKycDialog by remember { mutableStateOf(false) }
     var showLocationDialog by remember { mutableStateOf(false) }
@@ -52,13 +84,15 @@ fun AppSettingsDialog(
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 32.dp)
+                .padding(bottom = 24.dp)
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
@@ -82,7 +116,8 @@ fun AppSettingsDialog(
             // User Profile Summary Card
             Card(
                 shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.background)
             ) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -124,8 +159,42 @@ fun AppSettingsDialog(
 
                         AssistChip(
                             onClick = {},
-                            label = { Text(user.role.getLocalizedLabel(LocalAppLanguage.current).substringBefore(" ")) }
+                            label = { Text(user.effectiveRole.getLocalizedLabel(LocalAppLanguage.current).substringBefore(" ")) }
                         )
+                    }
+
+                    if (!user.isAdminOrSuper && !user.isGuest && onSwitchRole != null) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Active Workspace Mode (Single Account)",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            SegmentedButton(
+                                selected = user.effectiveRole == UserRole.TAKER,
+                                onClick = {
+                                    if (user.effectiveRole != UserRole.TAKER) {
+                                        onSwitchRole(UserRole.TAKER)
+                                    }
+                                },
+                                shape = SegmentedButtonDefaults.itemShape(0, 2)
+                            ) {
+                                Text("Borrower", fontWeight = FontWeight.SemiBold)
+                            }
+                            SegmentedButton(
+                                selected = user.effectiveRole == UserRole.RENTER,
+                                onClick = {
+                                    if (user.effectiveRole != UserRole.RENTER) {
+                                        onSwitchRole(UserRole.RENTER)
+                                    }
+                                },
+                                shape = SegmentedButtonDefaults.itemShape(1, 2)
+                            ) {
+                                Text("Owner Studio", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
                     }
 
                     if (user.bio.isNotBlank()) {
@@ -146,7 +215,12 @@ fun AppSettingsDialog(
                     ) {
                         Icon(Icons.Rounded.LocationOn, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
-                        val locText = if (user.address.isNotBlank()) "${user.address}, ${user.city}, ${user.state}" else "${user.city}, ${user.state}"
+                        val locBase = listOfNotNull(
+                            user.address.takeIf { it.isNotBlank() },
+                            user.city.takeIf { it.isNotBlank() },
+                            user.state.takeIf { it.isNotBlank() }
+                        ).joinToString(", ").ifBlank { "Not set" }
+                        val locText = if (user.pinCode.isNotBlank()) "$locBase (${user.pinCode})" else locBase
                         Text("${"Location".tr()}: $locText", style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
                         TextButton(
                             onClick = { showLocationDialog = true },
@@ -164,11 +238,41 @@ fun AppSettingsDialog(
                             Text("${"Phone".tr()}: ${user.phoneNumber}", style = MaterialTheme.typography.bodySmall)
                         }
                     }
-                    if (user.email.isNotBlank()) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (user.effectiveEmail.isNotBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
                             Icon(Icons.Rounded.Email, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text("${"Email".tr()}: ${user.email}", style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                "${"Email".tr()}: ${user.effectiveEmail}",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (isEmailVerified) {
+                                Text(
+                                    "Verified",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                            } else if (onSendEmailVerification != null) {
+                                TextButton(
+                                    onClick = onSendEmailVerification,
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Text("Verify", style = MaterialTheme.typography.labelSmall)
+                                }
+                                if (onCheckEmailVerified != null) {
+                                    TextButton(
+                                        onClick = onCheckEmailVerified,
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("Check", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -251,7 +355,7 @@ fun AppSettingsDialog(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                "Verified ID: ${user.kycDocumentType.ifBlank { "Government ID" }} (${user.kycDocumentNumber.take(4)}****)",
+                                "Verified ID: ${user.kycDocumentType.ifBlank { "Government ID" }} (${user.maskedKycNumber})",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -277,28 +381,40 @@ fun AppSettingsDialog(
                         title = "Booking Requests & Escrow Alerts".tr(),
                         subtitle = "Alert breakdown when item is booked or requested".tr(),
                         checked = alertsOnBooked,
-                        onCheckedChange = { alertsOnBooked = it }
+                        onCheckedChange = {
+                            alertsOnBooked = it
+                            persistPrefs(booked = it)
+                        }
                     )
                     HorizontalDivider()
                     NotificationToggleRow(
                         title = "Booking Approval & Pickup OTP".tr(),
                         subtitle = "Handover OTP alert when booking is approved".tr(),
                         checked = alertsOnApproved,
-                        onCheckedChange = { alertsOnApproved = it }
+                        onCheckedChange = {
+                            alertsOnApproved = it
+                            persistPrefs(approved = it)
+                        }
                     )
                     HorizontalDivider()
                     NotificationToggleRow(
                         title = "Delivery & Return OTP Updates".tr(),
                         subtitle = "Handover delivery confirmation & return OTP alert".tr(),
                         checked = alertsOnDelivered,
-                        onCheckedChange = { alertsOnDelivered = it }
+                        onCheckedChange = {
+                            alertsOnDelivered = it
+                            persistPrefs(delivered = it)
+                        }
                     )
                     HorizontalDivider()
                     NotificationToggleRow(
                         title = "Decline & Refund Alerts".tr(),
                         subtitle = "Instant alert when booking is declined & refunded".tr(),
                         checked = alertsOnRejected,
-                        onCheckedChange = { alertsOnRejected = it }
+                        onCheckedChange = {
+                            alertsOnRejected = it
+                            persistPrefs(rejected = it)
+                        }
                     )
                     HorizontalDivider()
                     val context = LocalContext.current
@@ -321,8 +437,8 @@ fun AppSettingsDialog(
                             onClick = {
                                 DeviceNotificationHelper.showDeviceNotification(
                                     context = context,
-                                    title = "RentSphere Alert: Handover Ready",
-                                    body = "Your Pickup OTP is 4821. Present this to the owner upon receiving the asset.",
+                                    title = "RentSphere Push Notifications Active",
+                                    body = "Booking approvals, payment receipts, and return status updates will appear here.",
                                     eventType = "TEST"
                                 )
                                 testSent = true
@@ -389,8 +505,13 @@ fun AppSettingsDialog(
                         Text("Danger Zone".tr(), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.error)
                     }
                     Text(
-                        "Deactivate your RentSphere account and delist all items. Your account will become inactive and you will be signed out. Historical transactions and identity records remain securely archived for regulatory and security compliance.",
+                        "Permanently close your account, unpublish listings, scrub personal contact details, and revoke Firebase Auth login credentials. Financial ledgers, active disputes, and compliance audit references are lawfully retained where required.",
                         style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        "External deletion portal: https://rentsphere.in/account-deletion (or support@rentsphere.in)",
+                        style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     OutlinedButton(
@@ -401,7 +522,7 @@ fun AppSettingsDialog(
                     ) {
                         Icon(Icons.Rounded.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Deactivate / Delete My Account".tr())
+                        Text("Request Account Deletion".tr())
                     }
                 }
             }
@@ -411,8 +532,9 @@ fun AppSettingsDialog(
     // KYC Submission Dialog
     if (showKycDialog) {
         var docType by remember { mutableStateOf(user.kycDocumentType.ifBlank { "Aadhaar Card" }) }
-        var docNumber by remember { mutableStateOf(user.kycDocumentNumber) }
+        var docNumber by remember { mutableStateOf("") }
         var docUrl by remember { mutableStateOf(user.kycDocumentImageUrl) }
+        var kycError by remember { mutableStateOf<String?>(null) }
         val docTypes = listOf("Aadhaar Card", "PAN Card", "Passport", "Driving License")
 
         AlertDialog(
@@ -430,13 +552,20 @@ fun AppSettingsDialog(
                         "Submit official government ID to get KYC verified for borrowing and renting on RentSphere.",
                         style = MaterialTheme.typography.bodySmall
                     )
+                    if (user.maskedKycNumber.isNotBlank()) {
+                        Text(
+                            "Currently on file: ${user.kycDocumentType.ifBlank { "ID" }} (${user.maskedKycNumber})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
 
                     Text("Document Type", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                     SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                         docTypes.forEachIndexed { index, type ->
                             SegmentedButton(
                                 selected = docType == type,
-                                onClick = { docType = type },
+                                onClick = { docType = type; kycError = null },
                                 shape = SegmentedButtonDefaults.itemShape(index, docTypes.size)
                             ) {
                                 Text(type.substringBefore(" "), style = MaterialTheme.typography.labelSmall)
@@ -446,20 +575,29 @@ fun AppSettingsDialog(
 
                     OutlinedTextField(
                         value = docNumber,
-                        onValueChange = { docNumber = it },
-                        label = { Text("$docType Number") },
-                        placeholder = { Text("e.g. 1234-5678-9012") },
+                        onValueChange = { docNumber = it; kycError = null },
+                        label = { Text("$docType Number *") },
+                        placeholder = {
+                            Text(
+                                when (docType) {
+                                    "PAN Card" -> "e.g. ABCDE1234F"
+                                    "Passport" -> "e.g. K1234567"
+                                    "Driving License" -> "e.g. KA0120201234567"
+                                    else -> "12-digit Aadhaar number"
+                                }
+                            )
+                        },
                         singleLine = true,
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    Text("Document Photo / Scan Proof", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    Text("Document Photo / Scan Proof *", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                     SingleImagePickerButton(
                         buttonText = if (docUrl.isBlank()) "Upload ID Photo from Device" else "Replace ID Photo",
                         folder = "kyc_documents",
                         onUploadImage = onUploadImage,
-                        onImageUploaded = { docUrl = it }
+                        onImageUploaded = { docUrl = it; kycError = null }
                     )
 
                     if (docUrl.isNotBlank()) {
@@ -484,18 +622,16 @@ fun AppSettingsDialog(
                         }
                     }
 
-                    OutlinedTextField(
-                        value = docUrl,
-                        onValueChange = { docUrl = it },
-                        label = { Text("Or Image Link (HTTPS)") },
-                        placeholder = { Text("https://...") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    if (!kycError.isNullOrBlank()) {
+                        Text(
+                            kycError ?: "",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
 
                     Text(
-                        "🔒 Your sensitive credentials are encrypted and visible only to Platform Administrators during verification.",
+                        "🔒 Stored in private Storage scoped to your UID. Full ID numbers are never exposed in public profiles or logs — only the masked last 4 digits are retained for display.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -504,12 +640,25 @@ fun AppSettingsDialog(
             confirmButton = {
                 Button(
                     onClick = {
-                        if (docNumber.isNotBlank()) {
-                            onSubmitKyc(docType, docNumber, docUrl)
-                            showKycDialog = false
+                        val compact = docNumber.trim().replace(" ", "").uppercase()
+                        val validFormat = when (docType) {
+                            "Aadhaar Card" -> compact.replace("-", "").matches(Regex("^[0-9]{12}$"))
+                            "PAN Card" -> compact.matches(Regex("^[A-Z]{5}[0-9]{4}[A-Z]{1}$"))
+                            "Passport" -> compact.matches(Regex("^[A-Z0-9]{6,12}$"))
+                            else -> compact.replace("-", "").length in 6..20
                         }
+                        if (!validFormat) {
+                            kycError = "Please enter a valid $docType number."
+                            return@Button
+                        }
+                        if (!docUrl.startsWith("https://") && !docUrl.startsWith("http://127.0.0.1:") && !docUrl.startsWith("http://10.0.2.2:")) {
+                            kycError = "Please upload a clear ID photo to private Cloud Storage first."
+                            return@Button
+                        }
+                        onSubmitKyc(docType, docNumber.trim(), docUrl.trim())
+                        showKycDialog = false
                     },
-                    enabled = docNumber.isNotBlank()
+                    enabled = docNumber.isNotBlank() && docUrl.isNotBlank()
                 ) {
                     Text("Submit for Verification")
                 }
@@ -664,8 +813,9 @@ fun AppSettingsDialog(
         var editPhone by remember { mutableStateOf(user.phoneNumber.ifBlank { if (!user.phoneOrEmail.contains("@")) user.phoneOrEmail else "" }) }
         var editEmail by remember { mutableStateOf(user.email.ifBlank { if (user.phoneOrEmail.contains("@")) user.phoneOrEmail else "" }) }
         var editCity by remember { mutableStateOf(user.city) }
+        var editDistrict by remember { mutableStateOf(user.district) }
         var editState by remember { mutableStateOf(user.state) }
-        var editPinCode by remember { mutableStateOf("") }
+        var editPinCode by remember { mutableStateOf(user.pinCode) }
         var editAddress by remember { mutableStateOf(user.address) }
         var editBio by remember { mutableStateOf(user.bio) }
         var editPhotoUrl by remember { mutableStateOf(user.photoUrl) }
@@ -766,6 +916,7 @@ fun AppSettingsDialog(
                                 if (it.length == 6) {
                                     IndianPinCodeDirectory.lookup(it)?.let { info ->
                                         editCity = info.city
+                                        editDistrict = info.district
                                         editState = info.state
                                     }
                                 }
@@ -830,16 +981,35 @@ fun AppSettingsDialog(
                             editError = "City and state are required."
                             return@Button
                         }
-                        onUpdateProfile(
-                            editName.trim(),
-                            editPhone.trim(),
-                            editEmail.trim(),
-                            editCity.trim(),
-                            editState.trim(),
-                            editAddress.trim(),
-                            editBio.trim(),
-                            editPhotoUrl.trim()
-                        )
+                        if (editPinCode.isNotBlank() && !editPinCode.trim().matches(Regex("^[1-9][0-9]{5}$"))) {
+                            editError = "PIN code must be a valid 6-digit Indian PIN."
+                            return@Button
+                        }
+                        if (onUpdateProfileWithPin != null) {
+                            onUpdateProfileWithPin(
+                                editName.trim(),
+                                editPhone.trim(),
+                                editEmail.trim(),
+                                editCity.trim(),
+                                editState.trim(),
+                                editPinCode.trim(),
+                                editDistrict.trim(),
+                                editAddress.trim(),
+                                editBio.trim(),
+                                editPhotoUrl.trim()
+                            )
+                        } else {
+                            onUpdateProfile(
+                                editName.trim(),
+                                editPhone.trim(),
+                                editEmail.trim(),
+                                editCity.trim(),
+                                editState.trim(),
+                                editAddress.trim(),
+                                editBio.trim(),
+                                editPhotoUrl.trim()
+                            )
+                        }
                         showEditProfileDialog = false
                     },
                     shape = RoundedCornerShape(10.dp)
@@ -863,22 +1033,22 @@ fun AppSettingsDialog(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Rounded.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error)
                     Spacer(Modifier.width(8.dp))
-                    Text("Deactivate Account", color = MaterialTheme.colorScheme.error)
+                    Text("Delete RentSphere Account", color = MaterialTheme.colorScheme.error)
                 }
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Are you sure you want to delete/deactivate your account (${user.fullName})? Your account will become inactive immediately, your listings will be delisted, and you will be logged out.",
+                        "Confirm permanent closure of (${user.fullName}). Your Firebase Auth sign-in credentials will be deleted, your personal profile details scrubbed, and all active listings unpublished immediately.",
                         style = MaterialTheme.typography.bodyMedium
                     )
                     Text(
-                        "🔒 Security & Legal Notice: In accordance with financial regulations, anti-fraud policies, and platform safety rules, your transaction records and identity history will remain securely archived for security audit and dispute resolution.",
+                        "🔒 Lawful Retention Policy: In accordance with Indian tax, anti-fraud, and dispute regulations, historical booking records, payment/deposit ledgers, and compliance audit logs remain securely retained even after account deletion.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        "⚠️ Note: Accounts with active ongoing rentals or unresolved disputes cannot be deactivated until rentals are completed.",
+                        "⚠️ Blocked if Obligations Exist: Accounts with ongoing rentals, unsettled deposits, or open disputes cannot be deleted until resolved.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error
                     )
@@ -900,9 +1070,9 @@ fun AppSettingsDialog(
                     if (isDeletingAccount) {
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), color = MaterialTheme.colorScheme.onError, strokeWidth = 2.dp)
                         Spacer(Modifier.width(6.dp))
-                        Text("Deactivating...")
+                        Text("Deleting...")
                     } else {
-                        Text("Yes, Deactivate Account")
+                        Text("Yes, Delete Account")
                     }
                 }
             },

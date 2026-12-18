@@ -14,6 +14,7 @@ import com.google.firebase.functions.FirebaseFunctions
 import com.rentsphere.app.data.model.*
 import com.rentsphere.app.util.DeviceNotificationHelper
 import com.rentsphere.app.util.RentSphereErrorHandler
+import com.rentsphere.app.util.RentSphereFirebaseMessagingService
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -49,12 +50,10 @@ class AuthRepository(
             return digits.length in 10..13
         }
 
-        const val DEFAULT_MASTER_PIN = "998877"
         const val OTP_COOLDOWN_SECONDS = 60
     }
 
     private val usersCollection = db.collection("users")
-    private val notificationsCollection = db.collection("notifications")
     private val adminUsersCollection = db.collection("adminUsers")
     private val platformSettingsCollection = db.collection("platformSettings")
     private val functions = FirebaseFunctions.getInstance("us-central1")
@@ -365,8 +364,8 @@ class AuthRepository(
         enteredOtp: String,
         fullName: String = "",
         role: UserRole = UserRole.TAKER,
-        city: String = "Bengaluru",
-        state: String = "Karnataka"
+        city: String = "",
+        state: String = ""
     ): Result<UserProfile> = runCatching {
         val cleanPhone = formatPhoneNumber(phone)
         logDiagnostic("PHONE_SIGN_IN_START", details = "Attempting phone sign-in for $cleanPhone")
@@ -435,23 +434,24 @@ class AuthRepository(
         phone: String,
         enteredOtp: String,
         role: UserRole = UserRole.TAKER,
-        city: String = "Bengaluru",
-        state: String = "Karnataka"
+        city: String = "",
+        state: String = ""
     ): Result<UserProfile> = runCatching {
         require(fullName.trim().isNotBlank()) { "Full legal name is required for registration." }
         signInWithPhone(phone, enteredOtp, fullName, role, city, state).getOrThrow()
     }
 
     // =========================================================================
-    // 3. GOOGLE SIGN-IN
+    // 3. GOOGLE SIGN-IN (CREDENTIAL MANAGER ID TOKEN)
     // =========================================================================
 
     suspend fun signInWithGoogleCredential(
         credential: AuthCredential,
         displayName: String = "",
         role: UserRole = UserRole.TAKER,
-        city: String = "Bengaluru",
-        state: String = "Karnataka"
+        city: String = "",
+        state: String = "",
+        pinCode: String = ""
     ): Result<UserProfile> = runCatching {
         try {
             val result = auth.signInWithCredential(credential).await()
@@ -469,38 +469,31 @@ class AuthRepository(
                 photoUrl = photo,
                 role = role,
                 city = city,
-                state = state
+                state = state,
+                pinCode = pinCode
             )
         } catch (e: Throwable) {
             throw Exception(mapAuthException(e))
         }
     }
 
-    suspend fun signInWithGoogle(
-        googleEmail: String,
-        displayName: String,
+    suspend fun signInWithGoogleIdToken(
+        idToken: String,
+        displayName: String = "",
         role: UserRole = UserRole.TAKER,
-        city: String = "Bengaluru",
-        state: String = "Karnataka"
-    ): Result<UserProfile> = runCatching {
-        val cleanEmail = googleEmail.trim().lowercase()
-        require(isValidEmail(cleanEmail)) { "Invalid Google Account email." }
-
-        if (auth.currentUser == null) {
-            auth.signInAnonymously().await()
-        }
-
-        val uid = auth.currentUser?.uid ?: "google_${cleanEmail.substringBefore("@")}"
-
-        getOrCreateUserProfile(
-            uid = uid,
-            fullName = displayName.ifBlank { cleanEmail.substringBefore("@").replaceFirstChar { it.uppercase() } },
-            email = cleanEmail,
-            phone = "",
-            photoUrl = "",
+        city: String = "",
+        state: String = "",
+        pinCode: String = ""
+    ): Result<UserProfile> {
+        require(idToken.isNotBlank()) { "Google ID token is required for federated sign-in." }
+        val credential = GoogleAuthProvider.getCredential(idToken, null)
+        return signInWithGoogleCredential(
+            credential = credential,
+            displayName = displayName,
             role = role,
             city = city,
-            state = state
+            state = state,
+            pinCode = pinCode
         )
     }
 
@@ -543,8 +536,8 @@ class AuthRepository(
                 phone = cleanPhone,
                 photoUrl = "",
                 role = role,
-                city = city.trim().ifBlank { "Bengaluru" },
-                state = state.trim().ifBlank { "Karnataka" }
+                city = city.trim(),
+                state = state.trim()
             )
 
             // Attempt to dispatch Firebase email verification link
@@ -652,10 +645,45 @@ class AuthRepository(
         phone: String = "",
         photoUrl: String = "",
         role: UserRole = UserRole.TAKER,
-        city: String = "Bengaluru",
-        state: String = "Karnataka",
+        city: String = "",
+        state: String = "",
+        pinCode: String = "",
+        district: String = "",
         preferredLanguage: String = "en"
     ): UserProfile {
+        val safeRole = if (role == UserRole.ADMIN || role == UserRole.SUPER_ADMIN) UserRole.TAKER else role
+        val cleanEmail = email.trim().lowercase()
+        val cleanPhone = if (phone.isNotBlank()) formatPhoneNumber(phone) else ""
+
+        // Primary path: Backend-authoritative profile completion & dual-role initialization
+        try {
+            val payload = hashMapOf<String, Any>(
+                "initialRole" to safeRole.name,
+                "fullName" to fullName.trim(),
+                "email" to cleanEmail,
+                "phoneNumber" to cleanPhone,
+                "city" to city.trim(),
+                "district" to district.trim(),
+                "state" to state.trim(),
+                "pinCode" to pinCode.trim(),
+                "photoUrl" to photoUrl.trim(),
+                "preferredLanguage" to preferredLanguage
+            )
+            functions.getHttpsCallable("completeUserProfile").call(payload).await()
+            val refreshed = usersCollection.document(uid).get().await()
+                .toObject(UserProfile::class.java)?.copy(uid = uid)
+            if (refreshed != null) {
+                return refreshed
+            }
+        } catch (fnEx: Exception) {
+            val isNotDeployed = fnEx is com.google.firebase.functions.FirebaseFunctionsException &&
+                    fnEx.code == com.google.firebase.functions.FirebaseFunctionsException.Code.NOT_FOUND
+            if (!isNotDeployed) {
+                Log.w(TAG, "completeUserProfile callable notice: ${fnEx.message}")
+            }
+        }
+
+        // Local/offline fallback if callable endpoint is unreachable during local development
         val docRef = usersCollection.document(uid)
         val snapshot = docRef.get().await()
 
@@ -665,8 +693,8 @@ class AuthRepository(
                 val updates = mutableMapOf<String, Any>(
                     "updatedAt" to System.currentTimeMillis()
                 )
-                if (existing.email.isBlank() && email.isNotBlank()) updates["email"] = email.trim().lowercase()
-                if (existing.phoneNumber.isBlank() && phone.isNotBlank()) updates["phoneNumber"] = formatPhoneNumber(phone)
+                if (existing.email.isBlank() && cleanEmail.isNotBlank()) updates["email"] = cleanEmail
+                if (existing.phoneNumber.isBlank() && cleanPhone.isNotBlank()) updates["phoneNumber"] = cleanPhone
                 if (existing.fullName.isBlank() && fullName.isNotBlank()) updates["fullName"] = fullName.trim()
                 if (existing.photoUrl.isBlank() && photoUrl.isNotBlank()) updates["photoUrl"] = photoUrl.trim()
                 if (updates.size > 1) {
@@ -676,10 +704,7 @@ class AuthRepository(
             }
         }
 
-        val cleanEmail = email.trim().lowercase()
-        val cleanPhone = if (phone.isNotBlank()) formatPhoneNumber(phone) else ""
         val identifier = cleanEmail.ifBlank { cleanPhone }
-        val safeRole = if (role == UserRole.ADMIN || role == UserRole.SUPER_ADMIN) UserRole.TAKER else role
         val safeAccountType = if (safeRole == UserRole.RENTER) "vendor" else "customer"
         val now = System.currentTimeMillis()
 
@@ -696,14 +721,80 @@ class AuthRepository(
             updatedAt = now,
             phoneOrEmail = identifier,
             role = safeRole,
-            city = city.trim().ifBlank { "Bengaluru" },
-            state = state.trim().ifBlank { "Karnataka" },
+            activeRole = safeRole.name,
+            borrowerEnabled = true,
+            renterEnabled = safeRole == UserRole.RENTER,
+            borrowerPermissions = listOf("BROWSE", "BOOK", "REVIEW"),
+            renterPermissions = if (safeRole == UserRole.RENTER) listOf("LIST_ASSET", "MANAGE_BOOKINGS") else emptyList(),
+            city = city.trim(),
+            district = district.trim(),
+            state = state.trim(),
+            pinCode = pinCode.trim(),
             kycVerified = false,
             kycStatus = "NOT_SUBMITTED"
         )
         docRef.set(newProfile, SetOptions.merge()).await()
         return newProfile
     }
+
+    /**
+     * Switches or activates the active workspace role (TAKER <-> RENTER) on the same authenticated UID
+     * via the authoritative Cloud Function so role capability & history persist across restarts.
+     */
+    suspend fun switchActiveRole(
+        targetRole: UserRole,
+        city: String = "",
+        state: String = "",
+        pinCode: String = "",
+        address: String = ""
+    ): Result<UserProfile> = runCatching {
+        val firebaseUser = auth.currentUser
+            ?: throw IllegalStateException("Please sign in to switch between Borrower and Owner modes.")
+        require(targetRole == UserRole.TAKER || targetRole == UserRole.RENTER) {
+            "Only Borrower and Owner workspace roles can be switched."
+        }
+
+        val payload = hashMapOf<String, Any>("targetRole" to targetRole.name)
+        if (city.isNotBlank()) payload["city"] = city.trim()
+        if (state.isNotBlank()) payload["state"] = state.trim()
+        if (pinCode.isNotBlank()) payload["pinCode"] = pinCode.trim()
+        if (address.isNotBlank()) payload["address"] = address.trim()
+
+        val result = try {
+            functions.getHttpsCallable("switchActiveRole")
+                .call(payload)
+                .await()
+        } catch (e: Throwable) {
+            throw Exception(
+                RentSphereErrorHandler.formatUserMessage(
+                    operationName = "Switch Role",
+                    throwable = e,
+                    targetUid = firebaseUser.uid,
+                    functionName = "switchActiveRole"
+                )
+            )
+        }
+
+        val dataMap = result.data as? Map<*, *>
+        val success = dataMap?.get("success") as? Boolean ?: false
+        if (!success) {
+            throw IllegalStateException("Backend refused role switch request.")
+        }
+
+        val snapshot = usersCollection.document(firebaseUser.uid).get().await()
+        val updated = snapshot.toObject(UserProfile::class.java)?.copy(uid = firebaseUser.uid)
+            ?: throw IllegalStateException("Updated user profile could not be loaded.")
+        _authState.value = RentSphereAuthState.Authenticated(updated)
+        updated
+    }
+
+    suspend fun reloadEmailVerification(): Result<Boolean> = runCatching {
+        val user = auth.currentUser ?: throw IllegalStateException("No active session.")
+        user.reload().await()
+        user.isEmailVerified
+    }
+
+    fun isCurrentUserEmailVerified(): Boolean = auth.currentUser?.isEmailVerified == true
 
     // =========================================================================
     // 8. DEDICATED SUPER ADMIN & PLATFORM ADMIN AUTHENTICATION
@@ -846,8 +937,10 @@ class AuthRepository(
     }
 
     fun logout() {
-        auth.signOut()
-        _authState.value = RentSphereAuthState.Unauthenticated
+        RentSphereFirebaseMessagingService.unregisterCurrentTokenBeforeLogout {
+            auth.signOut()
+            _authState.value = RentSphereAuthState.Unauthenticated
+        }
     }
 
     fun formatPhoneNumber(phone: String): String {
@@ -870,21 +963,7 @@ class AuthRepository(
             )
         }
 
-        // Only persist to Firestore if an authenticated user session is active (avoids unauthenticated PERMISSION_DENIED)
-        if (auth.currentUser != null) {
-            runCatching {
-                val doc = notificationsCollection.document()
-                val notif = EmailNotification(
-                    id = doc.id,
-                    recipientEmail = recipient.lowercase(),
-                    subject = title,
-                    body = body,
-                    eventType = eventType,
-                    timestamp = System.currentTimeMillis()
-                )
-                doc.set(notif)
-            }
-        }
+        // System Firestore notifications are strictly backend-created via Cloud Functions.
     }
 
     private fun logDiagnostic(operationName: String, path: String? = null, details: String = "") {

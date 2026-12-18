@@ -56,6 +56,82 @@ object AdminSystemRole {
     )
 }
 
+data class AdminPermissionDef(
+    val code: String,
+    val category: String,
+    val name: String,
+    val description: String
+)
+
+object AdminPermissionCatalog {
+    val categories: List<String> = listOf(
+        "Users", "Owners", "Listings", "Stores", "Bookings", "Payments",
+        "Refunds", "Support", "Reports", "Configuration", "Administrators", "Security"
+    )
+
+    val all: List<AdminPermissionDef> = listOf(
+        AdminPermissionDef("USERS_VIEW", "Users", "View Users", "View user profiles & history"),
+        AdminPermissionDef("USERS_MANAGE", "Users", "Manage Users", "Suspend, ban, or reinstate users"),
+        AdminPermissionDef("OWNERS_VIEW", "Owners", "View Owners", "View owner profiles & KYC"),
+        AdminPermissionDef("OWNERS_VERIFY", "Owners", "Verify KYC", "Approve/reject KYC & Re-KYC"),
+        AdminPermissionDef("LISTINGS_VIEW", "Listings", "View Listings", "Inspect listings & queues"),
+        AdminPermissionDef("LISTINGS_MODERATE", "Listings", "Moderate Listings", "Approve, reject, suspend listings"),
+        AdminPermissionDef("STORES_VIEW", "Stores", "View Stores", "View storefront directory"),
+        AdminPermissionDef("STORES_MANAGE", "Stores", "Manage Stores", "Manage store & payout review"),
+        AdminPermissionDef("BOOKINGS_VIEW", "Bookings", "View Bookings", "Search & investigate bookings"),
+        AdminPermissionDef("BOOKINGS_MANAGE", "Bookings", "Manage Bookings", "Review cancellations & disputes"),
+        AdminPermissionDef("PAYMENTS_VIEW", "Payments", "View Payments", "Inspect verified payment records"),
+        AdminPermissionDef("REFUNDS_MANAGE", "Refunds", "Manage Refunds", "Initiate & reconcile refunds"),
+        AdminPermissionDef("SUPPORT_VIEW", "Support", "View Support", "View tickets & complaints"),
+        AdminPermissionDef("SUPPORT_MANAGE", "Support", "Manage Support", "Assign tickets, notes & disputes"),
+        AdminPermissionDef("REPORTS_VIEW", "Reports", "View Reports", "View verified financial reports"),
+        AdminPermissionDef("REPORTS_EXPORT", "Reports", "Export Reports", "Export verified report summaries"),
+        AdminPermissionDef("CONFIG_VIEW", "Configuration", "View Config", "View platform fees & zones"),
+        AdminPermissionDef("CONFIG_MANAGE", "Configuration", "Manage Config", "Edit fees, zones & policies (Super Admin)"),
+        AdminPermissionDef("ADMINS_VIEW", "Administrators", "View Admins", "View admin directory & scopes"),
+        AdminPermissionDef("ADMINS_MANAGE", "Administrators", "Manage Admins", "Invite, edit & suspend admins (Super Admin)"),
+        AdminPermissionDef("SECURITY_AUDIT", "Security", "View Audit Logs", "Inspect immutable audit logs"),
+        AdminPermissionDef("SECURITY_SESSIONS", "Security", "Manage Sessions", "Revoke active admin sessions")
+    )
+
+    private val legacyAliases: Map<String, Set<String>> = mapOf(
+        "USERS_VIEW" to setOf("VIEW_DASHBOARD", "BAN_USERS"),
+        "USERS_MANAGE" to setOf("BAN_USERS"),
+        "OWNERS_VIEW" to setOf("MANAGE_VENDORS", "APPROVE_KYC", "VIEW_DASHBOARD"),
+        "OWNERS_VERIFY" to setOf("APPROVE_KYC", "REQUEST_RE_KYC", "MANAGE_VENDORS"),
+        "LISTINGS_VIEW" to setOf("MODERATE_INVENTORY", "MODERATE_ITEMS", "VIEW_DASHBOARD"),
+        "LISTINGS_MODERATE" to setOf("MODERATE_INVENTORY", "MODERATE_ITEMS"),
+        "STORES_VIEW" to setOf("MANAGE_VENDORS", "VIEW_DASHBOARD"),
+        "STORES_MANAGE" to setOf("MANAGE_VENDORS"),
+        "BOOKINGS_VIEW" to setOf("MANAGE_BOOKINGS", "OVERRIDE_BOOKING", "VIEW_DASHBOARD"),
+        "BOOKINGS_MANAGE" to setOf("MANAGE_BOOKINGS", "OVERRIDE_BOOKING"),
+        "PAYMENTS_VIEW" to setOf("MANAGE_FINANCE", "VIEW_COMMISSIONS", "REPORTS_VIEW"),
+        "REFUNDS_MANAGE" to setOf("MANAGE_FINANCE", "PROCESS_PAYOUTS"),
+        "SUPPORT_VIEW" to setOf("SUPPORT_TICKETS", "RESOLVE_DISPUTES"),
+        "SUPPORT_MANAGE" to setOf("SUPPORT_TICKETS", "RESOLVE_DISPUTES"),
+        "REPORTS_VIEW" to setOf("MANAGE_FINANCE", "VIEW_COMMISSIONS", "PAYMENTS_VIEW"),
+        "REPORTS_EXPORT" to setOf("MANAGE_FINANCE", "REPORTS_VIEW"),
+        "CONFIG_VIEW" to setOf("VIEW_DASHBOARD"),
+        "CONFIG_MANAGE" to setOf("ALL_ACCESS"),
+        "ADMINS_VIEW" to setOf("MANAGE_ADMINS", "ASSIGN_ROLES"),
+        "ADMINS_MANAGE" to setOf("MANAGE_ADMINS", "ASSIGN_ROLES", "SUSPEND_ADMINS"),
+        "SECURITY_AUDIT" to setOf("VIEW_AUDIT_LOGS"),
+        "SECURITY_SESSIONS" to setOf("SUSPEND_ADMINS", "MANAGE_ADMINS")
+    )
+
+    fun hasPermission(user: UserProfile, required: String): Boolean {
+        if (user.role == UserRole.SUPER_ADMIN) return true
+        val held = user.adminPermissions.map { it.uppercase() }.toSet()
+        if (held.contains("ALL_ACCESS") || held.contains(required.uppercase())) return true
+        val aliases = legacyAliases[required.uppercase()].orEmpty()
+        return held.any { it in aliases }
+    }
+
+    fun hasAnyPermission(user: UserProfile, vararg required: String): Boolean {
+        return required.any { hasPermission(user, it) }
+    }
+}
+
 @IgnoreExtraProperties
 data class AdminUserRecord(
     val uid: String = "",
@@ -63,9 +139,11 @@ data class AdminUserRecord(
     val fullName: String = "",
     val role: String = AdminSystemRole.PLATFORM_ADMIN,
     val department: String = "Operations",
+    val assignedArea: String = "",
     val permissions: List<String> = emptyList(),
     val status: String = "ACTIVE", // ACTIVE, SUSPENDED
     val mfaEnrolled: Boolean = false,
+    val sessionRevokedAt: Long = 0L,
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
     val lastLoginAt: Long = 0L,
@@ -84,11 +162,24 @@ data class AdminUserRecord(
 data class AdminDashboardStats(
     val totalVendors: Int = 0,
     val totalCustomers: Int = 0,
+    val totalStores: Int = 0,
+    val activeListings: Int = 0,
+    val pendingListings: Int = 0,
+    val totalBookings: Int = 0,
     val activeBookings: Int = 0,
+    val bookingStatusBreakdown: Map<String, Int> = emptyMap(),
     val pendingVendorApprovals: Int = 0,
     val totalPlatformCommission: Int = 0,
+    val grossBookingVolumePaise: Long = 0L,
+    val platformRevenuePaise: Long = 0L,
+    val totalRefundedPaise: Long = 0L,
+    val pendingPaymentsCount: Int = 0,
     val pendingPayouts: Int = 0,
     val openDisputes: Int = 0,
+    val openSupportTickets: Int = 0,
+    val securityAlertsCount: Int = 0,
+    val periodStartMs: Long = 0L,
+    val periodEndMs: Long = 0L,
     val retrievedAt: Long = System.currentTimeMillis()
 )
 
@@ -156,12 +247,29 @@ enum class GeoScope(
 }
 
 enum class BookingStatus(val displayTitle: String) {
+    PENDING_PAYMENT("Awaiting Payment"),
     PENDING_APPROVAL("Pending Approval"),
     APPROVED_AWAITING_PICKUP("Approved • Ready for Pickup"),
+    READY_FOR_HANDOVER("Ready for Handover"),
     ACTIVE_IN_USE("Active • In Use"),
-    COMPLETED_RETURNED("Completed • Returned"),
+    RETURN_REQUESTED("Return Requested"),
+    RETURN_SCHEDULED("Return Scheduled"),
+    RETURN_IN_TRANSIT("Return In Transit"),
+    RETURN_RECEIVED("Return Received"),
+    RETURN_INSPECTION_PENDING("Inspection Pending"),
+    RETURN_INSPECTED("Return Inspected"),
     DISPUTED("In Dispute Arbitration"),
-    DECLINED("Declined & Refunded")
+    DEPOSIT_SETTLEMENT_PENDING("Deposit Settlement Pending"),
+    COMPLETED("Completed"),
+    COMPLETED_RETURNED("Completed • Returned"), // Legacy compatibility
+    DECLINED("Declined & Refunded"),
+    CANCELLED("Cancelled"),
+    PAYMENT_FAILED("Payment Failed"),
+    EXPIRED("Expired");
+
+    @get:Exclude
+    val isCompletedState: Boolean
+        get() = this == COMPLETED || this == COMPLETED_RETURNED
 }
 
 enum class RentalDurationMode(val title: String) {
@@ -184,8 +292,8 @@ enum class ReturnInspectionCondition(val title: String, val description: String)
 }
 
 enum class PaymentMethod(val id: String, val title: String, val description: String) {
-    CASH_ON_DELIVERY("CASH_ON_DELIVERY", "Cash on Delivery", "Pay in cash or direct UPI to the host upon item delivery & OTP verification"),
-    ONLINE_ESCROW("ONLINE_ESCROW", "RentSphere Escrow", "100% Secure online pre-authorization held safely in escrow until return")
+    CASH_ON_DELIVERY("CASH_ON_DELIVERY", "Cash on Delivery", "Pay cash directly at confirmed handover; collection & settlement tracked separately"),
+    ONLINE_ESCROW("ONLINE_ESCROW", "Online Payment (UPI / Card)", "Verified payment gateway checkout; deposits refunded per return inspection")
 }
 
 @IgnoreExtraProperties
@@ -203,17 +311,30 @@ data class ProductRentalSettings(
 
 @IgnoreExtraProperties
 data class BookingPricingSnapshot(
-    val rentalDurationMode: String = "twenty_four_hour_periods",
+    val durationMode: String = "twenty_four_hour_periods",
     val agreedDurationMs: Long = 0L,
     val numberOfPeriods: Int = 1,
     val rentalChargePaise: Long = 0L,
     val securityDepositPaise: Long = 0L,
     val deliveryFeePaise: Long = 0L,
+    val taxesPaise: Long = 0L,
+    val discountsPaise: Long = 0L,
+    val grandTotalPaise: Long = 0L,
+    val platformCommissionPaise: Long = 0L,
+    val currency: String = "INR",
+    val calculatedAt: Long = 0L,
+    // Legacy compatibility aliases for reading older snapshots
+    val rentalDurationMode: String = "",
     val taxPaise: Long = 0L,
     val discountPaise: Long = 0L,
-    val totalAmountPaise: Long = 0L,
-    val platformCommissionPaise: Long = 0L
+    val totalAmountPaise: Long = 0L
 ) {
+    @get:Exclude
+    val effectiveTaxesPaise: Long get() = if (taxesPaise > 0L) taxesPaise else taxPaise
+    @get:Exclude
+    val effectiveDiscountsPaise: Long get() = if (discountsPaise > 0L) discountsPaise else discountPaise
+    @get:Exclude
+    val effectiveGrandTotalPaise: Long get() = if (grandTotalPaise > 0L) grandTotalPaise else totalAmountPaise
     @get:Exclude
     val rentalChargeInr: Double get() = rentalChargePaise / 100.0
     @get:Exclude
@@ -221,58 +342,68 @@ data class BookingPricingSnapshot(
     @get:Exclude
     val deliveryFeeInr: Double get() = deliveryFeePaise / 100.0
     @get:Exclude
-    val taxInr: Double get() = taxPaise / 100.0
+    val taxInr: Double get() = effectiveTaxesPaise / 100.0
     @get:Exclude
-    val discountInr: Double get() = discountPaise / 100.0
+    val discountInr: Double get() = effectiveDiscountsPaise / 100.0
     @get:Exclude
-    val totalAmountInr: Double get() = totalAmountPaise / 100.0
+    val totalAmountInr: Double get() = effectiveGrandTotalPaise / 100.0
 }
 
 @IgnoreExtraProperties
 data class HandoverRecord(
-    val handoverId: String = "",
+    val id: String = "",
     val bookingId: String = "",
-    val takerId: String = "",
-    val renterId: String = "",
-    val actorUid: String = "",
-    val actorRole: String = "",
-    val verifiedAt: Long = 0L,
-    val conditionNotes: String = "",
-    val accessoriesConfirmed: List<String> = emptyList(),
-    val handoverProofPhotoUrl: String = ""
+    val vendorId: String = "",
+    val customerId: String = "",
+    val handoverType: String = "vendor_delivery",
+    val verifiedBy: String = "",
+    val qrVerified: Boolean = false,
+    val otpVerified: Boolean = false,
+    val customerConfirmed: Boolean = false,
+    val handoverAt: Long = 0L,
+    val productCondition: String = "",
+    val accessories: List<String> = emptyList(),
+    val evidenceImages: List<String> = emptyList(),
+    val serialNumber: String = "",
+    val notes: String = "",
+    val status: String = "completed",
+    val createdAt: Long = 0L
 )
 
 @IgnoreExtraProperties
 data class ReturnRequest(
-    val requestId: String = "",
+    val id: String = "",
     val bookingId: String = "",
     val customerId: String = "",
     val vendorId: String = "",
-    val method: String = "VENDOR_PICKUP",
-    val scheduledTime: Long = 0L,
-    val status: String = "REQUESTED", // REQUESTED, APPROVED, SCHEDULED, ASSIGNED, COMPLETED, CANCELLED
-    val pickupAddress: String = "",
-    val returnHubId: String = "",
-    val assignedRiderUid: String = "",
-    val riderName: String = "",
-    val riderPhone: String = "",
-    val createdAt: Long = System.currentTimeMillis()
+    val returnMethod: String = "vendor_pickup",
+    val requestedDate: String = "",
+    val requestedTimeSlot: String = "",
+    val pickupLocation: String = "",
+    val customerNotes: String = "",
+    val assignedStaffId: String = "",
+    val assignedStaffName: String = "",
+    val status: String = "PENDING", // PENDING, APPROVED, SCHEDULED, IN_TRANSIT, RECEIVED, INSPECTED, COMPLETED
+    val createdAt: Long = System.currentTimeMillis(),
+    val approvedAt: Long = 0L,
+    val scheduledAt: Long = 0L,
+    val returnReceivedAt: Long = 0L,
+    val responsibleDelayParty: String = ""
 )
 
 @IgnoreExtraProperties
 data class ReturnInspection(
-    val inspectionId: String = "",
+    val id: String = "",
     val bookingId: String = "",
-    val inspectorUid: String = "",
-    val customerId: String = "",
-    val vendorId: String = "",
-    val condition: String = "SAME_CONDITION",
-    val damageNotes: String = "",
-    val evidencePhotoUrls: List<String> = emptyList(),
-    val claimedDeductionPaise: Long = 0L,
-    val approvedDeductionPaise: Long = 0L,
-    val status: String = "COMPLETED", // PENDING, COMPLETED, DISPUTED
-    val completedAt: Long = System.currentTimeMillis()
+    val returnRequestId: String = "",
+    val inspectedBy: String = "",
+    val condition: String = "same_condition",
+    val evidenceImages: List<String> = emptyList(),
+    val missingAccessories: List<String> = emptyList(),
+    val vendorNotes: String = "",
+    val claimAmountPaise: Long = 0L,
+    val status: String = "PASSED", // PASSED, CLAIM_OPENED, DISPUTED, RESOLVED
+    val inspectedAt: Long = System.currentTimeMillis()
 )
 
 @IgnoreExtraProperties
@@ -324,25 +455,77 @@ data class UserProfile(
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
     val role: UserRole = UserRole.TAKER,
-    val city: String = "Bengaluru",
-    val state: String = "Karnataka",
+    val activeRole: String = "",
+    val borrowerEnabled: Boolean = true,
+    val renterEnabled: Boolean = false,
+    val pinCode: String = "",
+    val district: String = "",
+    val city: String = "",
+    val state: String = "",
     val address: String = "",
     val bio: String = "",
-    val latitude: Double = 12.9716,
-    val longitude: Double = 77.5946,
+    val latitude: Double = 0.0,
+    val longitude: Double = 0.0,
     val kycVerified: Boolean = false,
     val kycStatus: String = "NOT_SUBMITTED", // NOT_SUBMITTED, PENDING, VERIFIED, REJECTED
     val kycDocumentType: String = "", // Aadhaar, PAN, Passport, Driving License
     val kycDocumentNumber: String = "",
+    val kycDocumentNumberMasked: String = "",
+    val kycSubmissionId: String = "",
+    val kycReviewedAt: Long = 0L,
     val kycDocumentImageUrl: String = "",
     val kycSubmittedTimestamp: Long = 0L,
     val kycRejectionReason: String = "",
+    val deletionState: String = "",
+    val deletionRequestId: String = "",
+    val retentionPolicySummary: String = "",
     val isBanned: Boolean = false,
     val banReason: String = "",
+    val borrowerPermissions: List<String> = emptyList(),
+    val renterPermissions: List<String> = emptyList(),
+    val notificationPreferences: Map<String, Boolean> = mapOf(
+        "booked" to true,
+        "approved" to true,
+        "delivered" to true,
+        "rejected" to true
+    ),
     val adminPermissions: List<String> = emptyList(),
     val adminLevel: String = "LEVEL_1", // LEVEL_1, LEVEL_2, FULL_OPERATIONS, MASTER_ROOT
-    val assignedArea: String = "" // Assigned Geographic Jurisdiction set by Super Super Admin
+    val assignedArea: String = "", // Assigned Geographic Jurisdiction set by Super Super Admin
+    val payoutOnboardingStatus: String = "NOT_SUBMITTED",
+    val payoutAccountHolderName: String = "",
+    val payoutBankSummary: String = "",
+    val linkedPayoutAccountId: String = "",
+    val payoutRejectionReason: String = ""
 ) {
+    @get:Exclude
+    val maskedKycNumber: String
+        get() {
+            val raw = kycDocumentNumberMasked.ifBlank { kycDocumentNumber }.replace(" ", "").trim()
+            if (raw.isBlank()) return ""
+            if (raw.contains("X", ignoreCase = true) || raw.contains("*")) return raw
+            val clean = raw.replace("-", "")
+            if (clean.length <= 4) return "XXXX"
+            return "X".repeat(clean.length - 4) + clean.takeLast(4)
+        }
+
+    @get:Exclude
+    val isGuest: Boolean
+        get() = uid.isBlank()
+
+    @get:Exclude
+    val effectiveRole: UserRole
+        get() = when {
+            role == UserRole.SUPER_ADMIN -> UserRole.SUPER_ADMIN
+            role == UserRole.ADMIN -> UserRole.ADMIN
+            activeRole.equals("RENTER", ignoreCase = true) || activeRole.equals("OWNER", ignoreCase = true) -> UserRole.RENTER
+            activeRole.equals("TAKER", ignoreCase = true) || activeRole.equals("BORROWER", ignoreCase = true) -> UserRole.TAKER
+            else -> role
+        }
+
+    fun notificationPref(key: String, defaultValue: Boolean = true): Boolean =
+        notificationPreferences[key] ?: defaultValue
+
     @get:Exclude
     val effectiveEmail: String
         get() = email.trim().ifBlank { if (phoneOrEmail.contains("@")) phoneOrEmail.trim() else "" }
@@ -424,6 +607,17 @@ data class UserProfile(
 
         return areaWords.any { aWord -> userWords.any { uWord -> aWord == uWord || aWord.contains(uWord) || uWord.contains(aWord) } }
     }
+
+    companion object {
+        fun guest(): UserProfile = UserProfile(
+            uid = "",
+            fullName = "Guest Visitor",
+            role = UserRole.TAKER,
+            activeRole = "TAKER",
+            borrowerEnabled = true,
+            renterEnabled = false
+        )
+    }
 }
 
 @IgnoreExtraProperties
@@ -456,16 +650,25 @@ data class RentalItem(
     val ownerEmail: String = "",
     val title: String = "",
     val category: String = "Electronics",
+    val brand: String = "",
+    val model: String = "",
+    val condition: String = "GOOD",
     val description: String = "",
+    val pricingUnit: String = "PER_DAY",
     val dailyRateInr: Int = 0,
+    val dailyRatePaise: Long = 0L,
     val securityDepositInr: Int = 0,
+    val securityDepositPaise: Long = 0L,
     val city: String = "",
     val state: String = "",
+    val pinCode: String = "",
     val latitude: Double = 0.0,
     val longitude: Double = 0.0,
     val maxSupportedScope: GeoScope = GeoScope.CITY_WIDE,
-    val isAvailable: Boolean = true,
-    val isApprovedByAdmin: Boolean = true,
+    val isAvailable: Boolean = false,
+    val isApprovedByAdmin: Boolean = false,
+    val moderationStatus: String = "",
+    val moderationReason: String = "",
     val rating: Double = 4.8,
     val reviewCount: Int = 5,
     val imageUrl: String = "",
@@ -473,10 +676,13 @@ data class RentalItem(
     val recentConditionImageUrl: String = "",
     val recentConditionTimestamp: Long = 0L,
     val rentalSettings: ProductRentalSettings? = null,
-    // Inventory Management
+    // Inventory Management (Server Authority)
     val totalStock: Int = 1,
+    val reservedStock: Int = 0,
+    val activeRentalStock: Int = 0,
     val underMaintenanceStock: Int = 0,
     val damagedUnavailableStock: Int = 0,
+    val availableStock: Int = 1,
     val inventoryLocation: String = "",
     val inventoryStatus: String = "ACTIVE", // ACTIVE, INACTIVE, ARCHIVED
     // Delivery & Coverage Controls
@@ -494,15 +700,27 @@ data class RentalItem(
     val serviceableDistricts: List<String> = emptyList(),
     val serviceableStates: List<String> = emptyList(),
     val allowDistrictWideDelivery: Boolean = false,
-    val allowStateWideDelivery: Boolean = false
+    val allowStateWideDelivery: Boolean = false,
+    val supportedReturnMethods: List<String> = listOf("VENDOR_PICKUP", "CUSTOMER_DROP_OFF"),
+    val cancellationPolicy: String = "Flexible: Free cancellation 24h before handover",
+    val damagePolicy: String = "Refundable security deposit covers verified physical damage",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
 ) {
     @get:Exclude
+    val effectiveModerationStatus: String
+        get() = moderationStatus.ifBlank { if (isApprovedByAdmin) "APPROVED" else "PENDING_REVIEW" }
+
+    @get:Exclude
     val usableStock: Int
-        get() = maxOf(0, totalStock - underMaintenanceStock - damagedUnavailableStock)
+        get() = maxOf(0, totalStock - reservedStock - activeRentalStock - underMaintenanceStock - damagedUnavailableStock)
 
     @get:Exclude
     val isStockAvailable: Boolean
-        get() = isAvailable && inventoryStatus.equals("ACTIVE", ignoreCase = true) && usableStock > 0
+        get() = isAvailable && isApprovedByAdmin &&
+            effectiveModerationStatus.equals("APPROVED", ignoreCase = true) &&
+            inventoryStatus.equals("ACTIVE", ignoreCase = true) &&
+            usableStock > 0
 
     fun calculateAvailableQuantity(activeCommittedQuantity: Int): Int {
         return maxOf(0, usableStock - activeCommittedQuantity)
@@ -557,8 +775,7 @@ data class BookingRequest(
     val logisticsFeeInr: Int = 0,
     val refundableDepositInr: Int = 0,
     val status: BookingStatus = BookingStatus.PENDING_APPROVAL,
-    val pickupOtp: String = (1000..9999).random().toString(),
-    val returnOtp: String = (1000..9999).random().toString(),
+    val handoverRecordId: String? = null,
     val deliveryPartner: DeliveryPartner? = null,
     val trackingNumber: String? = null,
     val returnDeliveryPartner: DeliveryPartner? = null,
@@ -591,6 +808,23 @@ data class BookingRequest(
     val returnMethod: String = "VENDOR_PICKUP",
     val returnStatus: String = "NOT_REQUESTED",
     val paymentMethod: String = "CASH_ON_DELIVERY",
+    val quantity: Int = 1,
+    val checkoutId: String? = null,
+    val paymentStatus: String = "PENDING",
+    val paymentId: String? = null,
+    val deliveryMethod: String = "VENDOR_DELIVERY",
+    val deliveryAddress: String = "",
+    val destinationPinCode: String? = null,
+    val activeReturnRequestId: String? = null,
+    val cancellationReason: String = "",
+    val deliveryTrackingStatus: String = "",
+    val trackingSource: String = "",
+    val deliveryProofImageUrl: String? = null,
+    val deliveryFailureReason: String = "",
+    val deliveryNotes: String = "",
+    val deliveryUpdatedAt: Long = 0L,
+    val reservationId: String = "",
+    val reservationExpiresAt: Long = 0L,
     val handoverChallengeToken: String? = null
 ) {
     @get:Exclude
@@ -602,8 +836,8 @@ data class BookingRequest(
 
     @get:Exclude
     val grandTotalInr: Int
-        get() = if (pricingSnapshot != null && pricingSnapshot.totalAmountPaise > 0L) {
-            (pricingSnapshot.totalAmountPaise / 100L).toInt()
+        get() = if (pricingSnapshot != null && pricingSnapshot.effectiveGrandTotalPaise > 0L) {
+            (pricingSnapshot.effectiveGrandTotalPaise / 100L).toInt()
         } else {
             rentalSubtotalInr + damageShieldInr + logisticsFeeInr + refundableDepositInr
         }
@@ -686,6 +920,310 @@ data class BookingRequest(
 }
 
 @IgnoreExtraProperties
+data class PaymentRecord(
+    val id: String = "",
+    val bookingId: String = "",
+    val takerId: String = "",
+    val ownerId: String = "",
+    val provider: String = "RAZORPAY",
+    val gatewayOrderId: String? = null,
+    val gatewayPaymentId: String? = null,
+    val amountPaise: Long = 0L,
+    val capturedAmountPaise: Long = 0L,
+    val refundedAmountPaise: Long = 0L,
+    val currency: String = "INR",
+    val paymentMethod: String = "UPI",
+    val depositMode: String = "COLLECTED_DEPOSIT",
+    val status: String = "CREATED", // CREATED, PENDING, AUTHORIZED, CAPTURED, REFUND_PENDING, PARTIALLY_REFUNDED, REFUNDED, FAILED
+    val refundStatus: String = "NONE",
+    val providerReference: String? = null,
+    val createdAt: Long = 0L,
+    val capturedAt: Long = 0L,
+    val updatedAt: Long = 0L
+)
+
+@IgnoreExtraProperties
+data class RefundRecord(
+    val id: String = "",
+    val paymentId: String = "",
+    val bookingId: String = "",
+    val takerId: String = "",
+    val ownerId: String = "",
+    val gatewayRefundId: String = "",
+    val amountPaise: Long = 0L,
+    val currency: String = "INR",
+    val reason: String = "",
+    val status: String = "PENDING", // PENDING, PROCESSED, FAILED
+    val createdAt: Long = 0L,
+    val processedAt: Long = 0L
+)
+
+@IgnoreExtraProperties
+data class SecurityDepositRecord(
+    val id: String = "",
+    val bookingId: String = "",
+    val takerId: String = "",
+    val ownerId: String = "",
+    val amountPaise: Long = 0L,
+    val depositMode: String = "COLLECTED_DEPOSIT", // AUTH_HOLD, COLLECTED_DEPOSIT, COD
+    val isAuthHoldSupported: Boolean = false,
+    val disclosure: String = "",
+    val status: String = "PENDING",
+    val refundedAmountPaise: Long = 0L,
+    val deductedAmountPaise: Long = 0L
+)
+
+@IgnoreExtraProperties
+data class OwnerSettlementRecord(
+    val id: String = "",
+    val ownerId: String = "",
+    val linkedAccountId: String = "",
+    val provider: String = "RAZORPAY",
+    val providerTransferId: String = "",
+    val providerReference: String = "",
+    val amountPaise: Long = 0L,
+    val status: String = "PENDING_PROVIDER_CONFIRMATION",
+    val createdAt: Long = 0L,
+    val settledAt: Long = 0L
+)
+
+@IgnoreExtraProperties
+data class OwnerEarningsSummary(
+    val ownerId: String = "",
+    val grossRentalPaise: Long = 0L,
+    val platformFeesPaise: Long = 0L,
+    val taxesPaise: Long = 0L,
+    val recognizedPayablePaise: Long = 0L,
+    val pendingSettlementPaise: Long = 0L,
+    val completedPayoutsPaise: Long = 0L,
+    val eligibleSettlementPaise: Long = 0L
+)
+
+// ==========================================
+// PHASE 9: CART, MULTI-OWNER CHECKOUT, TIMELINE & SERVER PRICING MODELS
+// ==========================================
+
+@IgnoreExtraProperties
+data class CartItem(
+    val id: String = "",
+    val uid: String = "",
+    val itemId: String = "",
+    val itemTitle: String = "",
+    val itemImageUrl: String = "",
+    val ownerId: String = "",
+    val ownerName: String = "",
+    val quantity: Int = 1,
+    val dailyRateInr: Int = 0,
+    val securityDepositInr: Int = 0,
+    val durationMode: String = "TWENTY_FOUR_HOUR_PERIODS",
+    val numberOfPeriods: Int = 3,
+    val requestedStartAt: Long = System.currentTimeMillis(),
+    val requestedEndAt: Long = System.currentTimeMillis() + (3L * 24L * 3600L * 1000L),
+    val deliveryMethod: String = "VENDOR_DELIVERY",
+    val returnMethod: String = "VENDOR_PICKUP",
+    val selectedScope: String = "CITY_WIDE",
+    val deliveryPartner: String? = null,
+    val destinationPinCode: String = "",
+    val deliveryAddress: String = "",
+    val instructions: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+data class ServerPricingBreakdown(
+    val durationMode: String = "twenty_four_hour_periods",
+    val agreedDurationMs: Long = 0L,
+    val numberOfPeriods: Int = 1,
+    val rentalChargePaise: Long = 0L,
+    val securityDepositPaise: Long = 0L,
+    val deliveryFeePaise: Long = 0L,
+    val taxesPaise: Long = 0L,
+    val platformCommissionPaise: Long = 0L,
+    val discountsPaise: Long = 0L,
+    val grandTotalPaise: Long = 0L,
+    val currency: String = "INR"
+)
+
+data class ValidatedCartLine(
+    val cartItemId: String = "",
+    val itemId: String = "",
+    val itemTitle: String = "",
+    val ownerId: String = "",
+    val ownerName: String = "",
+    val quantity: Int = 1,
+    val durationMode: String = "twenty_four_hour_periods",
+    val numberOfPeriods: Int = 1,
+    val requestedStartAt: Long = 0L,
+    val requestedEndAt: Long = 0L,
+    val deliveryMethod: String = "VENDOR_DELIVERY",
+    val returnMethod: String = "vendor_pickup",
+    val selectedScope: String = "CITY_WIDE",
+    val destinationPinCode: String = "",
+    val isValid: Boolean = false,
+    val failureReason: String? = null,
+    val pricing: ServerPricingBreakdown? = null
+)
+
+data class ValidatedCartOwnerGroup(
+    val ownerId: String = "",
+    val ownerName: String = "",
+    val lines: List<ValidatedCartLine> = emptyList(),
+    val subtotalPayablePaise: Long = 0L
+)
+
+data class ValidatedCartSummary(
+    val allValid: Boolean = false,
+    val empty: Boolean = true,
+    val lines: List<ValidatedCartLine> = emptyList(),
+    val ownerGroups: List<ValidatedCartOwnerGroup> = emptyList(),
+    val totalRentalChargePaise: Long = 0L,
+    val totalDiscountsPaise: Long = 0L,
+    val totalDeliveryFeePaise: Long = 0L,
+    val totalTaxesPaise: Long = 0L,
+    val totalDepositPaise: Long = 0L,
+    val totalPayablePaise: Long = 0L
+)
+
+@IgnoreExtraProperties
+data class CheckoutOrderRecord(
+    val id: String = "",
+    val takerId: String = "",
+    val bookingIds: List<String> = emptyList(),
+    val ownerIds: List<String> = emptyList(),
+    val itemCount: Int = 0,
+    val paymentMethod: String = "ONLINE_ESCROW",
+    val status: String = "PENDING_PAYMENT",
+    val paymentStatus: String = "PENDING",
+    val paymentId: String? = null,
+    val totalPayablePaise: Long = 0L,
+    val totalDepositPaise: Long = 0L,
+    val destinationPinCode: String? = null,
+    val deliveryAddress: String = "",
+    val reservationExpiresAt: Long = 0L,
+    val createdAt: Long = 0L
+)
+
+data class BookingEventRecord(
+    val id: String = "",
+    val bookingId: String = "",
+    val eventType: String = "",
+    val fromStatus: String? = null,
+    val toStatus: String = "",
+    val actorRole: String = "",
+    val summary: String = "",
+    val createdAt: Long = 0L
+) {
+    @get:Exclude
+    val formattedDate: String
+        get() = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(createdAt))
+}
+
+@IgnoreExtraProperties
+data class ReturnRequestRecord(
+    val id: String = "",
+    val bookingId: String = "",
+    val returnMethod: String = "",
+    val requestedDate: String = "",
+    val requestedTimeSlot: String = "",
+    val pickupLocation: String = "",
+    val customerNotes: String = "",
+    val status: String = "PENDING",
+    val createdAt: Long = 0L
+)
+
+@IgnoreExtraProperties
+data class ReturnInspectionRecord(
+    val id: String = "",
+    val bookingId: String = "",
+    val returnRequestId: String = "",
+    val handoverRecordId: String = "",
+    val beforeCondition: String = "",
+    val condition: String = "",
+    val conditionGrade: String = "",
+    val evidenceImages: List<String> = emptyList(),
+    val missingAccessories: List<String> = emptyList(),
+    val vendorNotes: String = "",
+    val notes: String = "",
+    val claimAmountPaise: Long = 0L,
+    val deductionPaise: Long = 0L,
+    val borrowerResponse: String = "PENDING",
+    val borrowerResponseNotes: String = "",
+    val borrowerRespondedAt: Long = 0L,
+    val inspectedBy: String = "",
+    val inspectedAt: Long = 0L,
+    val status: String = "",
+    val createdAt: Long = 0L
+)
+
+@IgnoreExtraProperties
+data class InventoryAuditLogRecord(
+    val id: String = "",
+    val itemId: String = "",
+    val ownerId: String = "",
+    val actorUid: String = "",
+    val action: String = "",
+    val reason: String = "",
+    val createdAt: Long = 0L
+) {
+    @get:Exclude
+    val formattedDate: String
+        get() = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(createdAt))
+}
+
+@IgnoreExtraProperties
+data class DisputeEvidenceEntry(
+    val id: String = "",
+    val submittedByUid: String = "",
+    val submittedByRole: String = "",
+    val notes: String = "",
+    val evidenceImages: List<String> = emptyList(),
+    val createdAt: Long = 0L
+) {
+    @get:Exclude
+    val formattedDate: String
+        get() = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(createdAt))
+}
+
+@IgnoreExtraProperties
+data class DisputeRecord(
+    val id: String = "",
+    val bookingId: String = "",
+    val itemId: String = "",
+    val itemTitle: String = "",
+    val takerId: String = "",
+    val customerId: String = "",
+    val ownerId: String = "",
+    val vendorId: String = "",
+    val returnRequestId: String = "",
+    val inspectionId: String = "",
+    val claimId: String = "",
+    val raisedByUid: String = "",
+    val raisedByRole: String = "",
+    val category: String = "DAMAGE_CLAIM",
+    val reason: String = "",
+    val description: String = "",
+    val claimedAmountPaise: Long = 0L,
+    val disputedAmountPaise: Long = 0L,
+    val evidenceImages: List<String> = emptyList(),
+    val evidenceEntries: List<DisputeEvidenceEntry> = emptyList(),
+    val borrowerResponse: String = "",
+    val ownerResponse: String = "",
+    val status: String = "OPEN",
+    val resolutionDecision: String = "",
+    val approvedDeductionPaise: Long = 0L,
+    val refundToBorrowerPaise: Long = 0L,
+    val resolutionSummary: String = "",
+    val resolvedBy: String = "",
+    val resolvedAt: Long = 0L,
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L
+) {
+    @get:Exclude
+    val formattedDate: String
+        get() = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(createdAt))
+}
+
+@IgnoreExtraProperties
 data class ItemReview(
     val id: String = "",
     val itemId: String = "",
@@ -728,12 +1266,101 @@ data class SupportTicket(
     val id: String = "",
     val authorId: String = "",
     val authorName: String = "",
+    val authorEmail: String = "",
     val authorRole: UserRole = UserRole.TAKER,
     val category: String = "General",
     val subject: String = "",
     val message: String = "",
+    val bookingId: String = "",
     val status: String = "OPEN",
-    val timestamp: Long = System.currentTimeMillis()
+    val assignedAdminUid: String = "",
+    val resolutionNotes: String = "",
+    val timestamp: Long = System.currentTimeMillis(),
+    val updatedAt: Long = 0L
+) {
+    @get:Exclude
+    val formattedTime: String
+        get() = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(timestamp))
+}
+
+@IgnoreExtraProperties
+data class PlatformConfigRecord(
+    val platformFeePercent: Double = 10.0,
+    val taxRatePercent: Double = 0.0,
+    val codMaxLimitInr: Int = 15000,
+    val allowedCategories: List<String> = listOf("Cameras", "Drones", "Electronics", "Audio & Sound", "Tools", "Mobility", "Camping"),
+    val serviceableCities: List<String> = listOf("Bengaluru", "Mumbai", "Delhi", "Hyderabad", "Pune", "Chennai"),
+    val serviceablePinCodes: List<String> = emptyList(),
+    val deliveryZones: List<String> = listOf("HYPER_LOCAL", "CITY_WIDE", "STATE_LEVEL", "NATIONAL"),
+    val cancellationPolicyText: String = "Free cancellation before owner approval or handover. Verified refunds are processed via payment gateway.",
+    val damagePolicyText: String = "Security deposit deductions require documented return inspection evidence and allow borrower dispute arbitration.",
+    val notificationTemplates: Map<String, String> = mapOf(
+        "bookingApproved" to "Your booking has been approved by the owner. Prepare for secure handover.",
+        "returnReminder" to "Your rental return window is approaching. Schedule return pickup or drop-off.",
+        "refundProcessed" to "Your security deposit refund has been processed by the payment gateway."
+    ),
+    val maintenanceMode: Boolean = false,
+    val updatedBy: String = "",
+    val updatedAt: Long = 0L
+)
+
+@IgnoreExtraProperties
+data class AdminPaymentSummary(
+    val id: String = "",
+    val bookingId: String = "",
+    val amountPaise: Long = 0L,
+    val status: String = "",
+    val paymentMethod: String = "",
+    val providerReference: String = "",
+    val timestamp: Long = 0L
+)
+
+@IgnoreExtraProperties
+data class AdminRefundSummary(
+    val id: String = "",
+    val bookingId: String = "",
+    val amountPaise: Long = 0L,
+    val status: String = "",
+    val reason: String = "",
+    val timestamp: Long = 0L
+)
+
+@IgnoreExtraProperties
+data class AdminAuditEntry(
+    val id: String = "",
+    val adminId: String = "",
+    val adminEmail: String = "",
+    val adminRole: String = "",
+    val action: String = "",
+    val targetId: String = "",
+    val targetType: String = "",
+    val details: String = "",
+    val result: String = "SUCCESS",
+    val correlationId: String = "",
+    val timestamp: Long = 0L
+)
+
+@IgnoreExtraProperties
+data class AdminFinancialReport(
+    val grossBookingVolumePaise: Long = 0L,
+    val platformRevenuePaise: Long = 0L,
+    val totalCapturedPaise: Long = 0L,
+    val totalRefundedPaise: Long = 0L,
+    val settledPayoutsPaise: Long = 0L,
+    val pendingPayoutsPaise: Long = 0L,
+    val pendingTransactionsPaise: Long = 0L,
+    val pendingTransactionsCount: Int = 0,
+    val codExpectedPaise: Long = 0L,
+    val codCollectedPaise: Long = 0L,
+    val failedPaymentsCount: Int = 0,
+    val pendingRefundsCount: Int = 0,
+    val openDisputesCount: Int = 0,
+    val openDisputesEscrowPaise: Long = 0L,
+    val recentPayments: List<AdminPaymentSummary> = emptyList(),
+    val recentRefunds: List<AdminRefundSummary> = emptyList(),
+    val periodStartMs: Long = 0L,
+    val periodEndMs: Long = 0L,
+    val generatedAt: Long = 0L
 )
 
 object GeoAvailabilityEngine {

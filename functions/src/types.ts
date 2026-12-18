@@ -25,13 +25,92 @@ export const ALL_ROLES: AdminRole[] = [
 
 export interface AdminPermissionDefinition {
   code: string;
+  category: string;
   name: string;
   description: string;
 }
 
+export const ADMIN_PERMISSION_CATALOG: AdminPermissionDefinition[] = [
+  { code: "USERS_VIEW", category: "Users", name: "View Users", description: "View customer profiles and account history" },
+  { code: "USERS_MANAGE", category: "Users", name: "Manage Users", description: "Suspend, ban, or reactivate user accounts" },
+  { code: "OWNERS_VIEW", category: "Owners", name: "View Owners", description: "View owner accounts and verification records" },
+  { code: "OWNERS_VERIFY", category: "Owners", name: "Verify Owner KYC", description: "Approve or reject KYC submissions and trigger Re-KYC" },
+  { code: "LISTINGS_VIEW", category: "Listings", name: "View Listings", description: "Inspect all marketplace listings and review queues" },
+  { code: "LISTINGS_MODERATE", category: "Listings", name: "Moderate Listings", description: "Approve, reject, suspend, or remove listings" },
+  { code: "STORES_VIEW", category: "Stores", name: "View Stores", description: "View owner storefront directories and performance" },
+  { code: "STORES_MANAGE", category: "Stores", name: "Manage Stores", description: "Manage store status and payout onboarding review" },
+  { code: "BOOKINGS_VIEW", category: "Bookings", name: "View Bookings", description: "Search and investigate booking timelines and events" },
+  { code: "BOOKINGS_MANAGE", category: "Bookings", name: "Manage Bookings", description: "Review cancellations and coordinate booking disputes" },
+  { code: "PAYMENTS_VIEW", category: "Payments", name: "View Payments", description: "Inspect verified payment records and transaction statuses" },
+  { code: "REFUNDS_MANAGE", category: "Refunds", name: "Manage Refunds", description: "Initiate or reconcile verified deposit and payment refunds" },
+  { code: "SUPPORT_VIEW", category: "Support", name: "View Support", description: "View customer tickets and dispute queues" },
+  { code: "SUPPORT_MANAGE", category: "Support", name: "Manage Support", description: "Assign tickets, post internal notes, and resolve disputes" },
+  { code: "REPORTS_VIEW", category: "Reports", name: "View Reports", description: "Access verified financial summaries and analytics" },
+  { code: "REPORTS_EXPORT", category: "Reports", name: "Export Reports", description: "Export verified financial and compliance summaries" },
+  { code: "CONFIG_VIEW", category: "Configuration", name: "View Configuration", description: "Read platform fees, categories, and service zones" },
+  { code: "CONFIG_MANAGE", category: "Configuration", name: "Manage Configuration", description: "Modify platform configuration and policies (Super Admin)" },
+  { code: "ADMINS_VIEW", category: "Administrators", name: "View Admins", description: "View administrator directory and assigned scopes" },
+  { code: "ADMINS_MANAGE", category: "Administrators", name: "Manage Admins", description: "Invite, suspend, or update administrator permissions (Super Admin)" },
+  { code: "SECURITY_AUDIT", category: "Security", name: "View Audit Logs", description: "Read immutable audit logs and security alerts" },
+  { code: "SECURITY_SESSIONS", category: "Security", name: "Manage Sessions", description: "Revoke administrator refresh tokens and review security events" },
+];
+
+export const PERMISSION_LEGACY_ALIASES: Record<string, string[]> = {
+  USERS_VIEW: ["VIEW_DASHBOARD", "BAN_USERS"],
+  USERS_MANAGE: ["BAN_USERS"],
+  OWNERS_VIEW: ["MANAGE_VENDORS", "APPROVE_KYC", "VIEW_DASHBOARD"],
+  OWNERS_VERIFY: ["APPROVE_KYC", "REQUEST_RE_KYC", "MANAGE_VENDORS"],
+  LISTINGS_VIEW: ["MODERATE_INVENTORY", "MODERATE_ITEMS", "VIEW_DASHBOARD"],
+  LISTINGS_MODERATE: ["MODERATE_INVENTORY", "MODERATE_ITEMS"],
+  STORES_VIEW: ["MANAGE_VENDORS", "VIEW_DASHBOARD"],
+  STORES_MANAGE: ["MANAGE_VENDORS"],
+  BOOKINGS_VIEW: ["MANAGE_BOOKINGS", "OVERRIDE_BOOKING", "VIEW_DASHBOARD"],
+  BOOKINGS_MANAGE: ["MANAGE_BOOKINGS", "OVERRIDE_BOOKING"],
+  PAYMENTS_VIEW: ["MANAGE_FINANCE", "VIEW_COMMISSIONS", "REPORTS_VIEW"],
+  REFUNDS_MANAGE: ["MANAGE_FINANCE", "PROCESS_PAYOUTS"],
+  SUPPORT_VIEW: ["SUPPORT_TICKETS", "RESOLVE_DISPUTES"],
+  SUPPORT_MANAGE: ["SUPPORT_TICKETS", "RESOLVE_DISPUTES"],
+  REPORTS_VIEW: ["MANAGE_FINANCE", "VIEW_COMMISSIONS", "PAYMENTS_VIEW"],
+  REPORTS_EXPORT: ["MANAGE_FINANCE", "REPORTS_VIEW"],
+  CONFIG_VIEW: ["VIEW_DASHBOARD"],
+  CONFIG_MANAGE: ["ALL_ACCESS"],
+  ADMINS_VIEW: ["MANAGE_ADMINS", "ASSIGN_ROLES"],
+  ADMINS_MANAGE: ["MANAGE_ADMINS", "ASSIGN_ROLES", "SUSPEND_ADMINS"],
+  SECURITY_AUDIT: ["VIEW_AUDIT_LOGS"],
+  SECURITY_SESSIONS: ["SUSPEND_ADMINS", "MANAGE_ADMINS"],
+  // Reverse legacy mappings so legacy checks also match canonical codes
+  BAN_USERS: ["USERS_MANAGE"],
+  APPROVE_KYC: ["OWNERS_VERIFY"],
+  REQUEST_RE_KYC: ["OWNERS_VERIFY"],
+  MANAGE_VENDORS: ["OWNERS_VIEW", "STORES_MANAGE"],
+  MODERATE_INVENTORY: ["LISTINGS_MODERATE"],
+  MODERATE_ITEMS: ["LISTINGS_MODERATE"],
+  MANAGE_BOOKINGS: ["BOOKINGS_MANAGE"],
+  OVERRIDE_BOOKING: ["BOOKINGS_MANAGE"],
+  MANAGE_FINANCE: ["PAYMENTS_VIEW", "REFUNDS_MANAGE", "REPORTS_VIEW"],
+  PROCESS_PAYOUTS: ["REFUNDS_MANAGE"],
+  RESOLVE_DISPUTES: ["SUPPORT_MANAGE"],
+  SUPPORT_TICKETS: ["SUPPORT_MANAGE", "SUPPORT_VIEW"],
+  VIEW_AUDIT_LOGS: ["SECURITY_AUDIT"],
+  MANAGE_ADMINS: ["ADMINS_MANAGE"],
+  ASSIGN_ROLES: ["ADMINS_MANAGE"],
+  SUSPEND_ADMINS: ["ADMINS_MANAGE", "SECURITY_SESSIONS"],
+};
+
 export const ROLE_PERMISSIONS: Record<AdminRole, string[]> = {
   super_admin: [
     "ALL_ACCESS",
+    "USERS_VIEW", "USERS_MANAGE",
+    "OWNERS_VIEW", "OWNERS_VERIFY",
+    "LISTINGS_VIEW", "LISTINGS_MODERATE",
+    "STORES_VIEW", "STORES_MANAGE",
+    "BOOKINGS_VIEW", "BOOKINGS_MANAGE",
+    "PAYMENTS_VIEW", "REFUNDS_MANAGE",
+    "SUPPORT_VIEW", "SUPPORT_MANAGE",
+    "REPORTS_VIEW", "REPORTS_EXPORT",
+    "CONFIG_VIEW", "CONFIG_MANAGE",
+    "ADMINS_VIEW", "ADMINS_MANAGE",
+    "SECURITY_AUDIT", "SECURITY_SESSIONS",
     "MANAGE_ADMINS",
     "ASSIGN_ROLES",
     "SUSPEND_ADMINS",
@@ -50,6 +129,14 @@ export const ROLE_PERMISSIONS: Record<AdminRole, string[]> = {
   ],
   platform_admin: [
     "VIEW_DASHBOARD",
+    "USERS_VIEW", "USERS_MANAGE",
+    "OWNERS_VIEW", "OWNERS_VERIFY",
+    "LISTINGS_VIEW", "LISTINGS_MODERATE",
+    "STORES_VIEW", "STORES_MANAGE",
+    "BOOKINGS_VIEW", "BOOKINGS_MANAGE",
+    "PAYMENTS_VIEW", "REFUNDS_MANAGE",
+    "SUPPORT_VIEW", "SUPPORT_MANAGE",
+    "REPORTS_VIEW", "SECURITY_AUDIT",
     "VIEW_AUDIT_LOGS",
     "MANAGE_VENDORS",
     "APPROVE_KYC",
@@ -64,6 +151,9 @@ export const ROLE_PERMISSIONS: Record<AdminRole, string[]> = {
   ],
   vendor_manager: [
     "VIEW_DASHBOARD",
+    "OWNERS_VIEW", "OWNERS_VERIFY",
+    "STORES_VIEW", "STORES_MANAGE",
+    "LISTINGS_VIEW", "SECURITY_AUDIT",
     "MANAGE_VENDORS",
     "APPROVE_KYC",
     "REQUEST_RE_KYC",
@@ -71,23 +161,31 @@ export const ROLE_PERMISSIONS: Record<AdminRole, string[]> = {
   ],
   booking_manager: [
     "VIEW_DASHBOARD",
+    "BOOKINGS_VIEW", "BOOKINGS_MANAGE",
+    "SUPPORT_VIEW", "SUPPORT_MANAGE",
     "MANAGE_BOOKINGS",
     "OVERRIDE_BOOKING",
     "RESOLVE_DISPUTES",
   ],
   finance_manager: [
     "VIEW_DASHBOARD",
+    "PAYMENTS_VIEW", "REFUNDS_MANAGE",
+    "REPORTS_VIEW", "REPORTS_EXPORT",
     "MANAGE_FINANCE",
     "PROCESS_PAYOUTS",
     "VIEW_COMMISSIONS",
   ],
   support_manager: [
     "VIEW_DASHBOARD",
+    "SUPPORT_VIEW", "SUPPORT_MANAGE",
+    "BOOKINGS_VIEW",
     "SUPPORT_TICKETS",
     "RESOLVE_DISPUTES",
   ],
   trust_safety_manager: [
     "VIEW_DASHBOARD",
+    "USERS_VIEW", "USERS_MANAGE",
+    "OWNERS_VERIFY", "SUPPORT_MANAGE", "SECURITY_AUDIT",
     "BAN_USERS",
     "RESOLVE_DISPUTES",
     "APPROVE_KYC",
@@ -95,12 +193,18 @@ export const ROLE_PERMISSIONS: Record<AdminRole, string[]> = {
   ],
   inventory_manager: [
     "VIEW_DASHBOARD",
+    "LISTINGS_VIEW", "LISTINGS_MODERATE",
+    "STORES_VIEW",
     "MODERATE_INVENTORY",
   ],
   support_agent: [
+    "VIEW_DASHBOARD",
+    "SUPPORT_VIEW", "SUPPORT_MANAGE",
     "SUPPORT_TICKETS",
   ],
   verification_officer: [
+    "VIEW_DASHBOARD",
+    "OWNERS_VIEW", "OWNERS_VERIFY",
     "APPROVE_KYC",
     "REQUEST_RE_KYC",
   ],
@@ -197,6 +301,10 @@ export interface AdminAuditLog {
   targetId: string;
   targetType: string;
   details: string;
+  previousState?: Record<string, any> | null;
+  newState?: Record<string, any> | null;
+  result?: "SUCCESS" | "DENIED" | "FAILED";
+  correlationId?: string;
   metadata?: Record<string, any>;
   timestamp: number;
 }
@@ -212,11 +320,24 @@ export interface PlatformSettingsBootstrap {
 export interface AdminDashboardStats {
   totalVendors: number;
   totalCustomers: number;
+  totalStores?: number;
+  activeListings?: number;
+  pendingListings?: number;
+  totalBookings?: number;
   activeBookings: number;
+  bookingStatusBreakdown?: Record<string, number>;
   pendingVendorApprovals: number;
   totalPlatformCommission: number;
+  grossBookingVolumePaise?: number;
+  platformRevenuePaise?: number;
+  totalRefundedPaise?: number;
+  pendingPaymentsCount?: number;
   pendingPayouts: number;
   openDisputes: number;
+  openSupportTickets?: number;
+  securityAlertsCount?: number;
+  periodStartMs?: number;
+  periodEndMs?: number;
   retrievedAt: number;
 }
 
@@ -382,14 +503,81 @@ export interface ReturnInspection {
   id: string;
   bookingId: string;
   returnRequestId: string;
+  takerId?: string;
+  customerId?: string;
+  ownerId?: string;
+  vendorId?: string;
   inspectedBy: string;
+  handoverRecordId?: string;
+  beforeCondition?: string;
   condition: InspectionCondition;
+  conditionGrade?: string;
   evidenceImages: string[];
   missingAccessories: string[];
   vendorNotes: string;
+  notes?: string;
   claimAmountPaise: number;
+  deductionPaise?: number;
+  borrowerResponse?: "PENDING" | "ACCEPTED" | "CONTESTED";
+  borrowerResponseNotes?: string;
+  borrowerRespondedAt?: number;
   status: "PASSED" | "CLAIM_OPENED" | "DISPUTED" | "RESOLVED";
   inspectedAt: number;
+  createdAt?: number;
+}
+
+export interface DisputeEvidenceEntry {
+  id: string;
+  submittedByUid: string;
+  submittedByRole: "TAKER" | "RENTER" | "ADMIN";
+  notes: string;
+  evidenceImages: string[];
+  createdAt: number;
+}
+
+export interface DisputeRecord {
+  id: string;
+  bookingId: string;
+  itemId: string;
+  itemTitle?: string;
+  takerId: string;
+  customerId: string;
+  ownerId: string;
+  vendorId: string;
+  returnRequestId?: string;
+  inspectionId?: string;
+  claimId?: string;
+  raisedByUid: string;
+  raisedByRole: "TAKER" | "RENTER" | "ADMIN";
+  category:
+    | "DAMAGE_CLAIM"
+    | "MISSING_PARTS"
+    | "LATE_FEE"
+    | "ITEM_NOT_AS_DESCRIBED"
+    | "RETURN_DELAY"
+    | "OTHER";
+  reason: string;
+  description: string;
+  claimedAmountPaise: number;
+  disputedAmountPaise: number;
+  evidenceImages: string[];
+  evidenceEntries: DisputeEvidenceEntry[];
+  borrowerResponse?: string;
+  ownerResponse?: string;
+  respondedAt?: number;
+  status: "OPEN" | "UNDER_REVIEW" | "AWAITING_EVIDENCE" | "RESOLVED";
+  resolutionDecision?:
+    | "FULL_REFUND_TO_BORROWER"
+    | "PARTIAL_DEDUCTION"
+    | "FULL_CLAIM_TO_OWNER"
+    | "DISMISSED";
+  approvedDeductionPaise?: number;
+  refundToBorrowerPaise?: number;
+  resolutionSummary?: string;
+  resolvedBy?: string;
+  resolvedAt?: number;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface LedgerEntry {

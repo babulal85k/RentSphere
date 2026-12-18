@@ -5,6 +5,10 @@
 *.pem
 *.p12
 *.key
+*.jks
+*.keystore
+keystore.properties
+migration-*-report.json
 .env
 .env.local
 *.bb.json

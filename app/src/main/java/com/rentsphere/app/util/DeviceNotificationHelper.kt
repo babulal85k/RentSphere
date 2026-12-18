@@ -19,7 +19,7 @@ import kotlin.random.Random
 object DeviceNotificationHelper {
     const val CHANNEL_ID = "rentsphere_device_alerts"
     private const val CHANNEL_NAME = "RentSphere Alerts"
-    private const val CHANNEL_DESCRIPTION = "Real-time updates for bookings, handover OTPs, and escrow transactions"
+    private const val CHANNEL_DESCRIPTION = "Real-time updates for bookings, handovers, returns, payments, and disputes"
 
     fun initNotificationChannel(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

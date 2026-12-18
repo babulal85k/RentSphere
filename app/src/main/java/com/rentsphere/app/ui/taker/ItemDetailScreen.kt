@@ -39,7 +39,12 @@ fun ItemDetailScreen(
     onConfirmBooking: (days: Int, delayStart: Int, partner: DeliveryPartner?, scope: GeoScope) -> Unit = { _, _, _, _ -> },
     onConfirmBookingAdv: ((durationMode: String, periods: Int, startMs: Long, endMs: Long, partner: DeliveryPartner?, scope: GeoScope, returnMethod: String, paymentMethod: String) -> Unit)? = null,
     onSubmitReview: (rating: Int, comment: String) -> Unit = { _, _ -> },
-    onEditItem: (() -> Unit)? = null
+    onRequireAuth: ((reason: String) -> Unit)? = null,
+    onEditItem: (() -> Unit)? = null,
+    initialPinCode: String = user.pinCode,
+    onCalculatePrice: (suspend (itemId: String, durationMode: String, startAt: Long, endAt: Long, periods: Int, deliveryFeePaise: Long, qty: Int) -> Result<ServerPricingBreakdown>)? = null,
+    onAddToCart: ((quantity: Int, durationMode: String, periods: Int, startMs: Long, endMs: Long, deliveryMethod: String, returnMethod: String, scope: GeoScope, partner: DeliveryPartner?, pinCode: String, address: String, instructions: String) -> Unit)? = null,
+    onReportListing: ((reason: String) -> Unit)? = null
 ) {
     BackHandler(onBack = onDismiss)
 
@@ -52,124 +57,201 @@ fun ItemDetailScreen(
             if (isLocalScope) PaymentMethod.CASH_ON_DELIVERY else PaymentMethod.ONLINE_ESCROW
         )
     }
+    var selectedDeliveryMethod by remember(selectedScope) {
+        mutableStateOf(
+            when {
+                isLocalScope && item.allowCustomerPickup -> "CUSTOMER_PICKUP"
+                item.allowVendorDelivery -> "VENDOR_DELIVERY"
+                else -> "COURIER_DELIVERY"
+            }
+        )
+    }
     var selectedDurationMode by remember { mutableStateOf(RentalDurationMode.TWENTY_FOUR_HOUR_PERIODS) }
     var selectedReturnMethod by remember { mutableStateOf(ReturnMethod.VENDOR_PICKUP) }
     var rentalDays by remember { mutableIntStateOf(3) }
     var fixedHours by remember { mutableIntStateOf(48) }
     var delayStartDays by remember { mutableIntStateOf(0) }
+    var customStartMillis by remember { mutableStateOf<Long?>(null) }
+    var showDatePicker by remember { mutableStateOf(false) }
+    var quantity by remember { mutableIntStateOf(1) }
+    var deliveryPinCode by remember { mutableStateOf(initialPinCode.ifBlank { user.pinCode }) }
+    var deliveryAddress by remember { mutableStateOf(user.address) }
+    var deliveryInstructions by remember { mutableStateOf("") }
     var selectedPartner by remember { mutableStateOf<DeliveryPartner?>(DeliveryPartner.BLUEDART_AIR) }
 
     val allImages = item.allDisplayImages()
     var selectedImageIndex by remember { mutableIntStateOf(0) }
+    var showGalleryFullscreen by remember { mutableStateOf(false) }
+    var showReportDialog by remember { mutableStateOf(false) }
+    var reportReason by remember { mutableStateOf("") }
+    var isSubmittingBooking by remember { mutableStateOf(false) }
 
     var isAddingReview by remember { mutableStateOf(false) }
     var reviewRating by remember { mutableIntStateOf(5) }
     var reviewComment by remember { mutableStateOf("") }
 
-    val baseRentalPaise = if (selectedDurationMode == RentalDurationMode.TWENTY_FOUR_HOUR_PERIODS) {
+    val effectiveStartMs = customStartMillis ?: (System.currentTimeMillis() + (delayStartDays * 24L * 3600L * 1000L))
+    val agreedMs = if (selectedDurationMode == RentalDurationMode.TWENTY_FOUR_HOUR_PERIODS) {
+        rentalDays * 24L * 3600L * 1000L
+    } else {
+        fixedHours * 3600L * 1000L
+    }
+    val effectiveEndMs = effectiveStartMs + agreedMs
+
+    val deliveryFeePaise = if (selectedDeliveryMethod == "CUSTOMER_PICKUP") 0L else {
+        when (selectedScope) {
+            GeoScope.HYPER_LOCAL -> 0L
+            GeoScope.CITY_WIDE -> maxOf(149, item.vendorDeliveryFeeInr) * 100L
+            GeoScope.STATE_LEVEL -> 399 * 100L
+            GeoScope.NATIONAL -> 799 * 100L
+        }
+    }
+
+    var serverPricing by remember { mutableStateOf<ServerPricingBreakdown?>(null) }
+    LaunchedEffect(
+        item.id,
+        selectedDurationMode,
+        rentalDays,
+        fixedHours,
+        effectiveStartMs,
+        deliveryFeePaise,
+        quantity
+    ) {
+        onCalculatePrice?.invoke(
+            item.id,
+            selectedDurationMode.name,
+            effectiveStartMs,
+            effectiveEndMs,
+            rentalDays,
+            deliveryFeePaise,
+            quantity
+        )?.onSuccess { serverPricing = it }
+    }
+
+    val unitBaseRentalPaise = if (selectedDurationMode == RentalDurationMode.TWENTY_FOUR_HOUR_PERIODS) {
         rentalDays * item.dailyRateInr * 100L
     } else {
         (fixedHours * item.dailyRateInr * 100L) / 24L
     }
-
-    val discountPaise = if (selectedDurationMode == RentalDurationMode.TWENTY_FOUR_HOUR_PERIODS && rentalDays >= 14) {
-        (baseRentalPaise * 10L) / 100L
+    val unitDiscountPaise = if (selectedDurationMode == RentalDurationMode.TWENTY_FOUR_HOUR_PERIODS && rentalDays >= 30) {
+        (unitBaseRentalPaise * 20L) / 100L
     } else if (selectedDurationMode == RentalDurationMode.TWENTY_FOUR_HOUR_PERIODS && rentalDays >= 7) {
-        (baseRentalPaise * 5L) / 100L
+        (unitBaseRentalPaise * 10L) / 100L
     } else {
         0L
     }
 
-    val netRentalChargePaise = baseRentalPaise - discountPaise
-    val securityDepositPaise = item.securityDepositInr * 100L
-    val deliveryFeePaise = selectedScope.logisticsFeeInr * 100L
-    val taxPaise = (netRentalChargePaise * 18L) / 100L
-    val totalEscrowPaise = netRentalChargePaise + securityDepositPaise + deliveryFeePaise + taxPaise
-    val totalPayable = (totalEscrowPaise / 100L).toInt()
+    val rentalChargePaise = serverPricing?.rentalChargePaise ?: (unitBaseRentalPaise * quantity)
+    val discountPaise = serverPricing?.discountsPaise ?: (unitDiscountPaise * quantity)
+    val netRentalChargePaise = maxOf(0L, rentalChargePaise - discountPaise)
+    val securityDepositPaise = serverPricing?.securityDepositPaise ?: (item.securityDepositInr * 100L * quantity)
+    val activeDeliveryFeePaise = serverPricing?.deliveryFeePaise ?: deliveryFeePaise
+    val taxPaise = serverPricing?.taxesPaise ?: (((netRentalChargePaise + activeDeliveryFeePaise) * 18L) / 100L)
+    val totalPayablePaise = serverPricing?.grandTotalPaise ?: (netRentalChargePaise + securityDepositPaise + activeDeliveryFeePaise + taxPaise)
+    val totalPayable = (totalPayablePaise / 100L).toInt()
     val subtotal = (netRentalChargePaise / 100L).toInt()
-    val damageShield = ((subtotal * 0.05).toInt())
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(
-                title = {
-                    Text(
-                        item.title,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                },
-                navigationIcon = {
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
-                    }
-                },
-                actions = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(end = 12.dp)
-                    ) {
-                        if (isOwner) {
+            Column {
+                TopAppBar(
+                    title = {
+                        Text(
+                            item.title,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    },
+                    navigationIcon = {
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                        }
+                    },
+                    actions = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(end = 12.dp)
+                        ) {
+                            if (isOwner) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                                    modifier = Modifier.padding(end = 6.dp)
+                                ) {
+                                    Text(
+                                        if (user.role == UserRole.ADMIN) "Admin Mode" else "Owner Mode",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                            if (!isOwner && onReportListing != null) {
+                                IconButton(
+                                    onClick = {
+                                        if (user.isGuest) {
+                                            onRequireAuth?.invoke("Sign in to report a listing.")
+                                        } else {
+                                            showReportDialog = true
+                                        }
+                                    }
+                                ) {
+                                    Icon(Icons.Rounded.Flag, contentDescription = "Report Listing")
+                                }
+                            }
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
-                                color = MaterialTheme.colorScheme.tertiaryContainer,
-                                modifier = Modifier.padding(end = 6.dp)
+                                color = MaterialTheme.colorScheme.primaryContainer
                             ) {
                                 Text(
-                                    if (user.role == UserRole.ADMIN) "Admin Mode" else "Owner Mode",
-                                    style = MaterialTheme.typography.labelSmall,
+                                    "₹${item.dailyRateInr}/day",
+                                    style = MaterialTheme.typography.labelMedium,
                                     fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                                 )
                             }
                         }
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = MaterialTheme.colorScheme.primaryContainer
-                        ) {
-                            Text(
-                                "₹${item.dailyRateInr}/day",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                            )
-                        }
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        titleContentColor = MaterialTheme.colorScheme.onSurface
+                    )
                 )
-            )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+            }
         },
         bottomBar = {
             Surface(
-                tonalElevation = 6.dp,
-                shadowElevation = 16.dp,
+                tonalElevation = 0.dp,
+                shadowElevation = 8.dp,
                 color = MaterialTheme.colorScheme.surface
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                Column {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            if (isOwner) "₹${item.dailyRateInr}/day" else "Total Escrow: ₹$totalPayable",
+                            if (isOwner) "₹${item.dailyRateInr}/day" else "Total: ₹$totalPayable",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.ExtraBold,
                             color = MaterialTheme.colorScheme.primary
                         )
                         Text(
                             if (isOwner) "Your Active Listing • Dep: ₹${item.securityDepositInr}"
-                            else "$rentalDays days • ₹${item.securityDepositInr} deposit",
+                            else "${quantity}u × ${rentalDays}d • Dep ₹${securityDepositPaise / 100L}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -197,22 +279,51 @@ fun ItemDetailScreen(
                             val maxH = item.rentalSettings?.maximumDurationHours ?: 720
                             fixedHours in minH..maxH
                         }
-                        val canBook = item.isStockAvailable && isDurationValid
+                        val canBook = item.isStockAvailable && isDurationValid && quantity <= item.usableStock && !isSubmittingBooking
+
+                        if (onAddToCart != null) {
+                            OutlinedButton(
+                                onClick = {
+                                    if (user.isGuest) {
+                                        onRequireAuth?.invoke("Sign in or create an account to save items to your cart.")
+                                        return@OutlinedButton
+                                    }
+                                    onAddToCart(
+                                        quantity,
+                                        selectedDurationMode.name,
+                                        rentalDays,
+                                        effectiveStartMs,
+                                        effectiveEndMs,
+                                        selectedDeliveryMethod,
+                                        selectedReturnMethod.name,
+                                        selectedScope,
+                                        selectedPartner,
+                                        deliveryPinCode,
+                                        deliveryAddress,
+                                        deliveryInstructions
+                                    )
+                                },
+                                enabled = user.isGuest || canBook,
+                                shape = RoundedCornerShape(12.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp)
+                            ) {
+                                Icon(Icons.Rounded.AddShoppingCart, contentDescription = "Add to Cart", modifier = Modifier.size(18.dp))
+                            }
+                        }
 
                         Button(
                             onClick = {
+                                if (user.isGuest) {
+                                    onRequireAuth?.invoke("Sign in or create a free RentSphere account to book equipment.")
+                                    return@Button
+                                }
+                                isSubmittingBooking = true
                                 if (onConfirmBookingAdv != null) {
-                                    val startMs = System.currentTimeMillis() + (delayStartDays * 24L * 3600L * 1000L)
-                                    val agreedMs = if (selectedDurationMode == RentalDurationMode.TWENTY_FOUR_HOUR_PERIODS) {
-                                        rentalDays * 24L * 3600L * 1000L
-                                    } else {
-                                        fixedHours * 3600L * 1000L
-                                    }
                                     onConfirmBookingAdv(
                                         selectedDurationMode.name,
                                         rentalDays,
-                                        startMs,
-                                        startMs + agreedMs,
+                                        effectiveStartMs,
+                                        effectiveEndMs,
                                         selectedPartner,
                                         selectedScope,
                                         selectedReturnMethod.name,
@@ -223,23 +334,24 @@ fun ItemDetailScreen(
                                 }
                                 onDismiss()
                             },
-                            enabled = canBook,
+                            enabled = user.isGuest || canBook,
                             shape = RoundedCornerShape(12.dp),
-                            colors = if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) ButtonDefaults.buttonColors(containerColor = SuccessGreen) else ButtonDefaults.buttonColors(),
-                            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp)
+                            colors = if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY && !user.isGuest) ButtonDefaults.buttonColors(containerColor = SuccessGreen) else ButtonDefaults.buttonColors(),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
                         ) {
                             Icon(
-                                if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) Icons.Rounded.Payments else Icons.Rounded.Shield,
+                                if (user.isGuest) Icons.Rounded.Lock else if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) Icons.Rounded.Payments else Icons.Rounded.Shield,
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp)
                             )
-                            Spacer(Modifier.width(8.dp))
+                            Spacer(Modifier.width(6.dp))
                             Text(
                                 when {
+                                    user.isGuest -> "Sign In to Rent"
                                     !item.isStockAvailable -> "Out of Stock"
                                     !isDurationValid -> "Duration Invalid"
-                                    selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY -> "Rent (Cash on Delivery)"
-                                    else -> "Rent & Get OTP"
+                                    selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY -> "Book COD"
+                                    else -> "Book Now"
                                 },
                                 fontWeight = FontWeight.Bold
                             )
@@ -252,6 +364,7 @@ fun ItemDetailScreen(
                             Text("Close")
                         }
                     }
+                }
                 }
             }
         }
@@ -272,6 +385,7 @@ fun ItemDetailScreen(
                             .fillMaxWidth()
                             .height(270.dp)
                             .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .clickable { showGalleryFullscreen = true }
                     ) {
                         AsyncImage(
                             model = currentImageUrl,
@@ -567,14 +681,105 @@ fun ItemDetailScreen(
                         lineHeight = MaterialTheme.typography.bodyMedium.lineHeight * 1.3
                     )
 
+                    Spacer(Modifier.height(10.dp))
+                    Card(
+                        shape = RoundedCornerShape(12.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            val specs = listOfNotNull(
+                                item.brand.takeIf { it.isNotBlank() }?.let { "Brand: $it" },
+                                item.model.takeIf { it.isNotBlank() }?.let { "Model: $it" },
+                                "Condition: ${item.condition}",
+                                "Available Stock: ${item.usableStock} / ${item.totalStock} unit(s)"
+                            ).joinToString(" • ")
+                            Text(specs, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                            Text("Cancellation Policy: ${item.cancellationPolicy}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Damage & Deposit Policy: ${item.damagePolicy}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+
                     Spacer(Modifier.height(20.dp))
                     HorizontalDivider()
                     Spacer(Modifier.height(16.dp))
 
                     // ==========================================
-                    // 3. ALL RENT OPTIONS & ESCROW CONFIGURATION
+                    // 3. ALL RENT OPTIONS & PRICING CONFIGURATION
                     // ==========================================
                     Text("Rental Configuration & Options", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(12.dp))
+
+                    // Quantity Selector
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Quantity", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                            Text("${item.usableStock} unit(s) available", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        OutlinedIconButton(
+                            onClick = { if (quantity > 1) quantity-- },
+                            enabled = quantity > 1,
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Icon(Icons.Rounded.Remove, contentDescription = "Decrease quantity")
+                        }
+                        Text("  $quantity  ", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        OutlinedIconButton(
+                            onClick = { if (quantity < item.usableStock.coerceAtLeast(1) && quantity < 50) quantity++ },
+                            enabled = quantity < item.usableStock.coerceAtLeast(1) && quantity < 50,
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = "Increase quantity")
+                        }
+                    }
+
+                    // Delivery vs Pickup Method Selector
+                    Text("Fulfillment Method", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(6.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val options = listOfNotNull(
+                            if (item.allowVendorDelivery) "VENDOR_DELIVERY" to "Owner Delivery" else null,
+                            if (item.allowCourierDelivery) "COURIER_DELIVERY" to "Courier Delivery" else null,
+                            if (item.allowCustomerPickup) "CUSTOMER_PICKUP" to "Store Pickup (Free)" else null
+                        )
+                        items(options) { (code, label) ->
+                            FilterChip(
+                                selected = selectedDeliveryMethod == code,
+                                onClick = { selectedDeliveryMethod = code },
+                                label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                    }
+                    if (selectedDeliveryMethod != "CUSTOMER_PICKUP") {
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                            OutlinedTextField(
+                                value = deliveryPinCode,
+                                onValueChange = { if (it.length <= 6 && it.all { c -> c.isDigit() }) deliveryPinCode = it },
+                                label = { Text("Delivery PIN") },
+                                singleLine = true,
+                                modifier = Modifier.weight(0.38f)
+                            )
+                            OutlinedTextField(
+                                value = deliveryAddress,
+                                onValueChange = { deliveryAddress = it },
+                                label = { Text("Delivery Street Address") },
+                                singleLine = true,
+                                modifier = Modifier.weight(0.62f)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = deliveryInstructions,
+                        onValueChange = { deliveryInstructions = it },
+                        label = { Text("Additional Instructions (Optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     Spacer(Modifier.height(12.dp))
 
                     // A. GeoScope Selection
@@ -744,22 +949,37 @@ fun ItemDetailScreen(
 
                     Spacer(Modifier.height(14.dp))
 
-                    // D. Delay Start Options
-                    Text("4. Handover Schedule", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.height(6.dp))
+                    // D. Start Date Calendar & Preset Schedule
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("4. Handover Schedule & Calendar", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                        TextButton(onClick = { showDatePicker = true }) {
+                            Icon(Icons.Rounded.CalendarMonth, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Pick Calendar Date", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    LazyRow(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        listOf(
-                            0 to "Start Today",
-                            1 to "Tomorrow (+1d)",
-                            2 to "In 2 Days (+2d)",
-                            3 to "In 3 Days (+3d)"
-                        ).forEach { (delay, label) ->
+                        items(
+                            listOf(
+                                0 to "Start Today",
+                                1 to "Tomorrow (+1d)",
+                                2 to "In 2 Days (+2d)",
+                                3 to "In 3 Days (+3d)"
+                            )
+                        ) { (delay, label) ->
                             FilterChip(
-                                selected = delayStartDays == delay,
-                                onClick = { delayStartDays = delay },
+                                selected = customStartMillis == null && delayStartDays == delay,
+                                onClick = {
+                                    customStartMillis = null
+                                    delayStartDays = delay
+                                },
                                 label = { Text(label, style = MaterialTheme.typography.labelSmall) },
                                 shape = RoundedCornerShape(8.dp)
                             )
@@ -873,7 +1093,7 @@ fun ItemDetailScreen(
 
                     Spacer(Modifier.height(16.dp))
 
-                    // Escrow / Cash Breakdown Card
+                    // Payment & Deposit Breakdown Card
                     Card(
                         shape = RoundedCornerShape(14.dp),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)),
@@ -882,7 +1102,7 @@ fun ItemDetailScreen(
                         Column(modifier = Modifier.padding(16.dp)) {
                             Text(
                                 if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) "Cash on Delivery & Handover Summary"
-                                else "Escrow Protection Summary",
+                                else "Authoritative Pricing & Deposit Summary",
                                 fontWeight = FontWeight.Bold,
                                 style = MaterialTheme.typography.titleSmall
                             )
@@ -891,21 +1111,21 @@ fun ItemDetailScreen(
                                 Text("Payment Settlement", style = MaterialTheme.typography.bodySmall)
                                 Spacer(Modifier.weight(1f))
                                 Text(
-                                    if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) "💵 Cash on Delivery (Pay at Handover)"
-                                    else "🛡️ Prepaid Online Escrow",
+                                    if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) "Cash on Delivery (Pay at Handover)"
+                                    else "Online Payment (Collected Deposit)",
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.Bold,
                                     color = if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) SuccessGreen else MaterialTheme.colorScheme.primary
                                 )
                             }
                             Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-                                Text("Rental Charge (${if (selectedDurationMode == RentalDurationMode.TWENTY_FOUR_HOUR_PERIODS) "$rentalDays × 24h" else "${fixedHours}h"})", style = MaterialTheme.typography.bodySmall)
+                                Text("Rental Charge (${quantity}u × ${if (selectedDurationMode == RentalDurationMode.TWENTY_FOUR_HOUR_PERIODS) "$rentalDays × 24h" else "${fixedHours}h"})", style = MaterialTheme.typography.bodySmall)
                                 Spacer(Modifier.weight(1f))
-                                Text("₹$subtotal", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                                Text("₹${rentalChargePaise / 100L}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                             }
                             if (discountPaise > 0L) {
                                 Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-                                    Text("Duration Period Discount", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary)
+                                    Text("Duration Volume Discount", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary)
                                     Spacer(Modifier.weight(1f))
                                     Text("-₹${discountPaise / 100L}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.tertiary)
                                 }
@@ -916,20 +1136,20 @@ fun ItemDetailScreen(
                                 Text("₹${taxPaise / 100L}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                             }
                             Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-                                Text("${selectedScope.title} Logistics (${selectedPartner?.displayName?.substringBefore(" ") ?: "Standard"})", style = MaterialTheme.typography.bodySmall)
+                                Text("Logistics (${selectedDeliveryMethod.replace('_', ' ')})", style = MaterialTheme.typography.bodySmall)
                                 Spacer(Modifier.weight(1f))
-                                Text("₹${selectedScope.logisticsFeeInr}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                                Text("₹${activeDeliveryFeePaise / 100L}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                             }
                             Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-                                Text("100% Refundable Deposit (Commission Excluded)", style = MaterialTheme.typography.bodySmall)
+                                Text("Refundable Security Deposit", style = MaterialTheme.typography.bodySmall)
                                 Spacer(Modifier.weight(1f))
-                                Text("₹${item.securityDepositInr}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                                Text("₹${securityDepositPaise / 100L}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
                             }
                             HorizontalDivider(Modifier.padding(vertical = 6.dp))
                             Row(modifier = Modifier.fillMaxWidth()) {
                                 Text(
                                     if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) "Payable on Delivery"
-                                    else "Total Escrow Payable",
+                                    else "Total Payable",
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -952,45 +1172,80 @@ fun ItemDetailScreen(
                                     Text("Edit Listing Details & Pricing", fontWeight = FontWeight.Bold)
                                 }
                             } else if (!isOwner) {
-                                Button(
-                                    onClick = {
-                                        if (onConfirmBookingAdv != null) {
-                                            val startMs = System.currentTimeMillis() + (delayStartDays * 24L * 3600L * 1000L)
-                                            val agreedMs = if (selectedDurationMode == RentalDurationMode.TWENTY_FOUR_HOUR_PERIODS) {
-                                                rentalDays * 24L * 3600L * 1000L
-                                            } else {
-                                                fixedHours * 3600L * 1000L
-                                            }
-                                            onConfirmBookingAdv(
-                                                selectedDurationMode.name,
-                                                rentalDays,
-                                                startMs,
-                                                startMs + agreedMs,
-                                                selectedPartner,
-                                                selectedScope,
-                                                selectedReturnMethod.name,
-                                                selectedPaymentMethod.id
-                                            )
-                                        } else {
-                                            onConfirmBooking(rentalDays, delayStartDays, selectedPartner, selectedScope)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                    if (onAddToCart != null) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                if (user.isGuest) {
+                                                    onRequireAuth?.invoke("Sign in or register to save items to cart.")
+                                                    return@OutlinedButton
+                                                }
+                                                onAddToCart(
+                                                    quantity,
+                                                    selectedDurationMode.name,
+                                                    rentalDays,
+                                                    effectiveStartMs,
+                                                    effectiveEndMs,
+                                                    selectedDeliveryMethod,
+                                                    selectedReturnMethod.name,
+                                                    selectedScope,
+                                                    selectedPartner,
+                                                    deliveryPinCode,
+                                                    deliveryAddress,
+                                                    deliveryInstructions
+                                                )
+                                            },
+                                            shape = RoundedCornerShape(12.dp),
+                                            modifier = Modifier.weight(1f).height(48.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.AddShoppingCart, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Add to Cart", fontWeight = FontWeight.Bold)
                                         }
-                                        onDismiss()
-                                    },
-                                    shape = RoundedCornerShape(12.dp),
-                                    colors = if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) ButtonDefaults.buttonColors(containerColor = SuccessGreen) else ButtonDefaults.buttonColors(),
-                                    modifier = Modifier.fillMaxWidth().height(48.dp)
-                                ) {
-                                    Icon(
-                                        if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) Icons.Rounded.Payments else Icons.Rounded.Shield,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(
-                                        if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) "Book with Cash on Delivery & Get OTP"
-                                        else "Pay Escrow & Generate Pickup OTP",
-                                        fontWeight = FontWeight.Bold
-                                    )
+                                    }
+                                    Button(
+                                        onClick = {
+                                            if (user.isGuest) {
+                                                onRequireAuth?.invoke("Sign in or register to create a rental booking.")
+                                                return@Button
+                                            }
+                                            isSubmittingBooking = true
+                                            if (onConfirmBookingAdv != null) {
+                                                onConfirmBookingAdv(
+                                                    selectedDurationMode.name,
+                                                    rentalDays,
+                                                    effectiveStartMs,
+                                                    effectiveEndMs,
+                                                    selectedPartner,
+                                                    selectedScope,
+                                                    selectedReturnMethod.name,
+                                                    selectedPaymentMethod.id
+                                                )
+                                            } else {
+                                                onConfirmBooking(rentalDays, delayStartDays, selectedPartner, selectedScope)
+                                            }
+                                            onDismiss()
+                                        },
+                                        enabled = user.isGuest || !isSubmittingBooking,
+                                        shape = RoundedCornerShape(12.dp),
+                                        colors = if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY && !user.isGuest) ButtonDefaults.buttonColors(containerColor = SuccessGreen) else ButtonDefaults.buttonColors(),
+                                        modifier = Modifier.weight(1.2f).height(48.dp)
+                                    ) {
+                                        Icon(
+                                            if (user.isGuest) Icons.Rounded.Lock else if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) Icons.Rounded.Payments else Icons.Rounded.Shield,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            when {
+                                                user.isGuest -> "Sign In"
+                                                selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY -> "Book COD"
+                                                else -> "Book Now"
+                                            },
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1013,7 +1268,13 @@ fun ItemDetailScreen(
                             Text("★ ${item.rating} • ${reviews.size} verified borrower reviews", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Button(
-                            onClick = { isAddingReview = !isAddingReview },
+                            onClick = {
+                                if (user.isGuest) {
+                                    onRequireAuth?.invoke("Sign in to write verified rental reviews.")
+                                } else {
+                                    isAddingReview = !isAddingReview
+                                }
+                            },
                             shape = RoundedCornerShape(10.dp)
                         ) {
                             Icon(Icons.Rounded.RateReview, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -1136,4 +1397,91 @@ fun ItemDetailScreen(
                 }
             }
         }
+
+    if (showDatePicker) {
+        val pickerState = rememberDatePickerState(initialSelectedDateMillis = effectiveStartMs)
+        DatePickerDialog(
+            onDismissRequest = { showDatePicker = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pickerState.selectedDateMillis?.let { chosen ->
+                            if (chosen >= System.currentTimeMillis() - 86_400_000L) {
+                                customStartMillis = chosen
+                            }
+                        }
+                        showDatePicker = false
+                    }
+                ) { Text("Select Start Date") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDatePicker = false }) { Text("Cancel") }
+            }
+        ) {
+            DatePicker(state = pickerState)
+        }
+    }
+
+    if (showGalleryFullscreen && allImages.isNotEmpty()) {
+        AlertDialog(
+            onDismissRequest = { showGalleryFullscreen = false },
+            title = { Text("Image ${selectedImageIndex + 1} of ${allImages.size}") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AsyncImage(
+                        model = allImages.getOrElse(selectedImageIndex) { allImages.first() },
+                        contentDescription = item.title,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxWidth().height(320.dp).clip(RoundedCornerShape(12.dp))
+                    )
+                    if (allImages.size > 1) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            TextButton(
+                                onClick = { if (selectedImageIndex > 0) selectedImageIndex-- },
+                                enabled = selectedImageIndex > 0
+                            ) { Text("Previous") }
+                            TextButton(
+                                onClick = { if (selectedImageIndex < allImages.lastIndex) selectedImageIndex++ },
+                                enabled = selectedImageIndex < allImages.lastIndex
+                            ) { Text("Next") }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showGalleryFullscreen = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showReportDialog) {
+        AlertDialog(
+            onDismissRequest = { showReportDialog = false },
+            title = { Text("Report Listing") },
+            text = {
+                OutlinedTextField(
+                    value = reportReason,
+                    onValueChange = { reportReason = it },
+                    label = { Text("Describe policy violation, inaccurate photos, or safety concern") },
+                    minLines = 2,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (reportReason.isNotBlank()) {
+                            onReportListing?.invoke(reportReason.trim())
+                            reportReason = ""
+                            showReportDialog = false
+                        }
+                    },
+                    enabled = reportReason.isNotBlank()
+                ) { Text("Submit Report") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showReportDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
 }

@@ -1,0 +1,277 @@
+rules_version = '2';
+
+// =============================================================================
+// RENTSPHERE — PRODUCTION FIREBASE STORAGE SECURITY RULES (REBUILT)
+// Project: rentsphere-9a9a2
+// =============================================================================
+// Separate least-privilege policies for:
+//   1. User profile images (/avatars/{userId}/{fileName})
+//   2. Product listing & condition images (/items/{ownerId}/{fileName}, /recent_photos/{ownerId}/{fileName})
+//   3. Storefront images (/stores/{ownerId}/{fileName})
+//   4. Private KYC documents (/kyc_documents/{userId}/{fileName}, /kyc/{userId}/{fileName})
+//   5. Booking condition photos (/booking_condition/{userId}/{fileName})
+//   6. Handover evidence (/handover/{userId}/{fileName}, /handover_proofs/{userId}/{fileName})
+//   7. Return evidence (/return_proofs/{userId}/{fileName})
+//   8. Dispute & damage claim evidence (/dispute_evidence/{userId}/{fileName}, /damage_claims/{userId}/{fileName})
+//   9. Support attachments (/support_attachments/{userId}/{fileName})
+//
+// Security guarantees:
+//   - Suspended/banned users blocked from uploads (isActiveUser)
+//   - Suspended admins with stale claims blocked from reading private files (isActiveAdmin)
+//   - Strict MIME type & file size validation on every upload
+//   - Evidence & KYC paths allow create only (prevents post-submission tampering/deletion)
+//   - Private documents & evidence never publicly readable or readable by unrelated users
+//   - Default deny on all unmatched paths
+// =============================================================================
+
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isActiveUser() {
+      return isAuthenticated() && (
+        !firestore.exists(/databases/(default)/documents/users/$(request.auth.uid)) || (
+          firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.get('isBanned', false) != true &&
+          !(firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.get('status', 'ACTIVE') in ['SUSPENDED', 'BANNED', 'DELETED', 'INACTIVE'])
+        )
+      );
+    }
+
+    function isSuperAdmin() {
+      return isAuthenticated() &&
+        (!firestore.exists(/databases/(default)/documents/adminUsers/$(request.auth.uid)) ||
+          firestore.get(/databases/(default)/documents/adminUsers/$(request.auth.uid)).data.status == 'ACTIVE') && (
+        request.auth.token.get('superAdmin', false) == true ||
+        (
+          firestore.exists(/databases/(default)/documents/adminUsers/$(request.auth.uid)) &&
+          firestore.get(/databases/(default)/documents/adminUsers/$(request.auth.uid)).data.status == 'ACTIVE' &&
+          firestore.get(/databases/(default)/documents/adminUsers/$(request.auth.uid)).data.role == 'super_admin'
+        )
+      );
+    }
+
+    function isActiveAdmin() {
+      return isAuthenticated() &&
+        (!firestore.exists(/databases/(default)/documents/adminUsers/$(request.auth.uid)) ||
+          firestore.get(/databases/(default)/documents/adminUsers/$(request.auth.uid)).data.status == 'ACTIVE') && (
+        request.auth.token.get('admin', false) == true ||
+        request.auth.token.get('superAdmin', false) == true ||
+        (
+          firestore.exists(/databases/(default)/documents/adminUsers/$(request.auth.uid)) &&
+          firestore.get(/databases/(default)/documents/adminUsers/$(request.auth.uid)).data.status == 'ACTIVE'
+        )
+      );
+    }
+
+    function hasAdminPermission(permissions) {
+      return isSuperAdmin() || (
+        isActiveAdmin() &&
+        firestore.exists(/databases/(default)/documents/adminUsers/$(request.auth.uid)) &&
+        (
+          firestore.get(/databases/(default)/documents/adminUsers/$(request.auth.uid)).data.get('permissions', []).hasAny(permissions) ||
+          firestore.get(/databases/(default)/documents/adminUsers/$(request.auth.uid)).data.get('permissions', []).hasAny(['ALL_ACCESS'])
+        )
+      );
+    }
+
+    function isValidFileName(fileName) {
+      return fileName.size() >= 1 && fileName.size() <= 180 && !fileName.matches('.*\\.\\..*');
+    }
+
+    function isValidImageUpload(maxSizeBytes) {
+      return request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= maxSizeBytes
+        && request.resource.contentType != null
+        && request.resource.contentType.matches('image/(jpeg|jpg|png|webp)');
+    }
+
+    function isValidDocumentUpload(maxSizeBytes) {
+      return request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= maxSizeBytes
+        && request.resource.contentType != null
+        && (
+          request.resource.contentType.matches('image/(jpeg|jpg|png|webp)') ||
+          request.resource.contentType == 'application/pdf'
+        );
+    }
+
+    // 1. User profile photographs (authenticated read; active owner write <= 3 MB)
+    match /avatars/{userId}/{fileName} {
+      allow read: if isAuthenticated();
+      allow create, update: if isActiveUser()
+        && request.auth.uid == userId
+        && isValidFileName(fileName)
+        && isValidImageUpload(3 * 1024 * 1024);
+      allow delete: if isActiveUser() && request.auth.uid == userId;
+    }
+
+    // 2. Product listing & recent condition images (public read; active owner write <= 5 MB)
+    match /items/{ownerId}/{fileName} {
+      allow read: if true;
+      allow create, update: if isActiveUser()
+        && request.auth.uid == ownerId
+        && isValidFileName(fileName)
+        && isValidImageUpload(5 * 1024 * 1024);
+      allow delete: if (isActiveUser() && request.auth.uid == ownerId)
+        || hasAdminPermission(['LISTINGS_MODERATE', 'MODERATE_INVENTORY']);
+    }
+
+    match /recent_photos/{ownerId}/{fileName} {
+      allow read: if true;
+      allow create: if resource == null
+        && isActiveUser()
+        && request.auth.uid == ownerId
+        && isValidFileName(fileName)
+        && isValidImageUpload(5 * 1024 * 1024);
+      allow update, delete: if false;
+    }
+
+    // 3. Storefront branding images (public read; active owner write <= 5 MB)
+    match /stores/{ownerId}/{fileName} {
+      allow read: if true;
+      allow create, update: if isActiveUser()
+        && request.auth.uid == ownerId
+        && isValidFileName(fileName)
+        && isValidImageUpload(5 * 1024 * 1024);
+      allow delete: if (isActiveUser() && request.auth.uid == ownerId)
+        || hasAdminPermission(['STORES_MANAGE', 'MANAGE_VENDORS']);
+    }
+
+    // Legacy non-UID product photos remain readable; direct client writes blocked
+    match /items/{legacyFile} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /recent_photos/{legacyFile} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // 4. Private KYC documents (strictly owner or active KYC-authorized admin; create-only, no overwrites)
+    match /kyc_documents/{userId}/{fileName} {
+      allow read: if (isAuthenticated() && request.auth.uid == userId)
+        || hasAdminPermission(['OWNERS_VERIFY', 'OWNERS_VIEW', 'APPROVE_KYC']);
+      allow create: if resource == null
+        && isActiveUser()
+        && request.auth.uid == userId
+        && isValidFileName(fileName)
+        && isValidDocumentUpload(5 * 1024 * 1024);
+      allow update, delete: if false;
+    }
+
+    match /kyc/{userId}/{fileName} {
+      allow read: if (isAuthenticated() && request.auth.uid == userId)
+        || hasAdminPermission(['OWNERS_VERIFY', 'OWNERS_VIEW', 'APPROVE_KYC']);
+      allow create: if resource == null
+        && isActiveUser()
+        && request.auth.uid == userId
+        && isValidFileName(fileName)
+        && isValidDocumentUpload(5 * 1024 * 1024);
+      allow update, delete: if false;
+    }
+
+    // Legacy non-UID KYC files strictly locked to active KYC-authorized admins
+    match /kyc_documents/{legacyFile} {
+      allow read: if hasAdminPermission(['OWNERS_VERIFY', 'OWNERS_VIEW', 'APPROVE_KYC']);
+      allow write: if false;
+    }
+
+    match /kyc/{legacyFile} {
+      allow read: if hasAdminPermission(['OWNERS_VERIFY', 'OWNERS_VIEW', 'APPROVE_KYC']);
+      allow write: if false;
+    }
+
+    // 5. Booking condition photographs (private: uploader or booking-authorized admin; create-only, no overwrites)
+    match /booking_condition/{userId}/{fileName} {
+      allow read: if (isAuthenticated() && request.auth.uid == userId)
+        || hasAdminPermission(['BOOKINGS_VIEW', 'BOOKINGS_MANAGE', 'MANAGE_BOOKINGS']);
+      allow create: if resource == null
+        && isActiveUser()
+        && request.auth.uid == userId
+        && isValidFileName(fileName)
+        && isValidImageUpload(5 * 1024 * 1024);
+      allow update, delete: if false;
+    }
+
+    // 6. Handover evidence (private: uploader or booking-authorized admin; create-only immutable evidence)
+    match /handover/{userId}/{fileName} {
+      allow read: if (isAuthenticated() && request.auth.uid == userId)
+        || hasAdminPermission(['BOOKINGS_VIEW', 'BOOKINGS_MANAGE', 'SUPPORT_VIEW', 'MANAGE_BOOKINGS']);
+      allow create: if resource == null
+        && isActiveUser()
+        && request.auth.uid == userId
+        && isValidFileName(fileName)
+        && isValidImageUpload(5 * 1024 * 1024);
+      allow update, delete: if false;
+    }
+
+    match /handover_proofs/{userId}/{fileName} {
+      allow read: if (isAuthenticated() && request.auth.uid == userId)
+        || hasAdminPermission(['BOOKINGS_VIEW', 'BOOKINGS_MANAGE', 'SUPPORT_VIEW', 'MANAGE_BOOKINGS']);
+      allow create: if resource == null
+        && isActiveUser()
+        && request.auth.uid == userId
+        && isValidFileName(fileName)
+        && isValidImageUpload(5 * 1024 * 1024);
+      allow update, delete: if false;
+    }
+
+    // 7. Return evidence (private: uploader or booking/support-authorized admin; create-only, no overwrites)
+    match /return_proofs/{userId}/{fileName} {
+      allow read: if (isAuthenticated() && request.auth.uid == userId)
+        || hasAdminPermission(['BOOKINGS_VIEW', 'BOOKINGS_MANAGE', 'SUPPORT_VIEW', 'MANAGE_BOOKINGS']);
+      allow create: if resource == null
+        && isActiveUser()
+        && request.auth.uid == userId
+        && isValidFileName(fileName)
+        && isValidImageUpload(5 * 1024 * 1024);
+      allow update, delete: if false;
+    }
+
+    // 8. Dispute & damage claim evidence (private: uploader or support-authorized admin; create-only, no overwrites)
+    match /dispute_evidence/{userId}/{fileName} {
+      allow read: if (isAuthenticated() && request.auth.uid == userId)
+        || hasAdminPermission(['SUPPORT_VIEW', 'SUPPORT_MANAGE', 'RESOLVE_DISPUTES']);
+      allow create: if resource == null
+        && isActiveUser()
+        && request.auth.uid == userId
+        && isValidFileName(fileName)
+        && isValidDocumentUpload(5 * 1024 * 1024);
+      allow update, delete: if false;
+    }
+
+    match /damage_claims/{userId}/{fileName} {
+      allow read: if (isAuthenticated() && request.auth.uid == userId)
+        || hasAdminPermission(['SUPPORT_VIEW', 'SUPPORT_MANAGE', 'RESOLVE_DISPUTES']);
+      allow create: if resource == null
+        && isActiveUser()
+        && request.auth.uid == userId
+        && isValidFileName(fileName)
+        && isValidDocumentUpload(5 * 1024 * 1024);
+      allow update, delete: if false;
+    }
+
+    // 9. Support ticket attachments (private: uploader or support-authorized admin; create-only, no overwrites)
+    match /support_attachments/{userId}/{fileName} {
+      allow read: if (isAuthenticated() && request.auth.uid == userId)
+        || hasAdminPermission(['SUPPORT_VIEW', 'SUPPORT_MANAGE', 'SUPPORT_TICKETS']);
+      allow create: if resource == null
+        && isActiveUser()
+        && request.auth.uid == userId
+        && isValidFileName(fileName)
+        && isValidDocumentUpload(5 * 1024 * 1024);
+      allow update, delete: if false;
+    }
+
+    // 10. Default Deny — zero arbitrary directory access
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
