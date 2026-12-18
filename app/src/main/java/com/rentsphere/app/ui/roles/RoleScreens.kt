@@ -78,8 +78,10 @@ fun RenterStudioScreen(
     onAssignReturnPartner: (String, DeliveryPartner) -> Unit = { _, _ -> },
     onUploadRecentPhoto: (itemId: String, bookingId: String?, url: String) -> Unit = { _, _, _ -> },
     onUploadImage: (suspend (Uri, String) -> Result<String>)? = null,
+    onUploadKycDocument: (suspend (Uri, String, (Float) -> Unit) -> Result<com.rentsphere.app.data.repository.RentalRepository.KycUploadResult>)? = null,
     onSubmitTicket: (String, String, String) -> Unit = { _, _, _ -> },
     onSubmitKyc: (String, String, String) -> Unit = { _, _, _ -> },
+    onSubmitKycResult: (suspend (docType: String, docNumber: String, storagePath: String, mimeType: String, sizeBytes: Long) -> Result<Unit>)? = null,
     onUpdateLocation: (String, String, Double, Double) -> Unit = { _, _, _, _ -> },
     onUpdateProfile: (name: String, phone: String, email: String, city: String, state: String, address: String, bio: String, photoUrl: String) -> Unit = { _, _, _, _, _, _, _, _ -> },
     onUpdateProfileWithPin: ((name: String, phone: String, email: String, city: String, state: String, pinCode: String, district: String, address: String, bio: String, photoUrl: String) -> Unit)? = null,
@@ -93,6 +95,17 @@ fun RenterStudioScreen(
     onDeleteAccount: () -> Unit = {},
     onDeleteNotification: (String) -> Unit = {},
     onClearAllNotifications: () -> Unit = {},
+    onMarkNotificationAsRead: ((String) -> Unit)? = null,
+    onMarkAllNotificationsAsRead: (() -> Unit)? = null,
+    hasOsNotificationPermission: Boolean = true,
+    onRequestNotificationPermission: (() -> Unit)? = null,
+    pendingNotificationCommand: com.rentsphere.app.ui.common.PendingNotificationCommand? = null,
+    onConsumeNotificationCommand: (() -> Unit)? = null,
+    onOpenNotification: (suspend (EmailNotification) -> com.rentsphere.app.ui.common.NotificationNavDestination.Unavailable?)? = null,
+    onOpenSafeFallback: ((com.rentsphere.app.ui.common.SafeFallbackDestination) -> Unit)? = null,
+    onLoadOwnerAutoAcceptSettings: (suspend () -> Result<OwnerAutoAcceptSettingsRecord>)? = null,
+    onSaveOwnerAutoAcceptSettings: (suspend (OwnerAutoAcceptSettingsRecord) -> Result<OwnerAutoAcceptSettingsRecord>)? = null,
+    onSubmitListingAppeal: (suspend (itemId: String, reason: String) -> Result<Unit>)? = null,
     currentThemeMode: com.rentsphere.app.ui.theme.AppThemeMode = com.rentsphere.app.ui.theme.LocalThemeMode.current,
     onThemeModeChange: (com.rentsphere.app.ui.theme.AppThemeMode) -> Unit = {},
     currentLanguage: AppLanguage = LocalAppLanguage.current,
@@ -156,6 +169,56 @@ fun RenterStudioScreen(
     var returnWorkflowBooking by remember { mutableStateOf<BookingRequest?>(null) }
     var showOwnerDisputeCentre by remember { mutableStateOf(false) }
     var ownerDisputeTarget by remember { mutableStateOf<BookingRequest?>(null) }
+
+    // Structured notification deep-navigation state
+    var highlightedListingBanner by remember { mutableStateOf<Pair<RentalItem, Boolean>?>(null) }
+    var focusedOwnerBooking by remember { mutableStateOf<BookingRequest?>(null) }
+    var focusedSupportTicket by remember { mutableStateOf<SupportTicket?>(null) }
+    var appealTargetItem by remember { mutableStateOf<RentalItem?>(null) }
+
+    LaunchedEffect(pendingNotificationCommand?.nonce) {
+        val cmd = pendingNotificationCommand ?: return@LaunchedEffect
+        when (val dest = cmd.destination) {
+            is com.rentsphere.app.ui.common.NotificationNavDestination.OpenOwnerListing -> {
+                showNotifications = false
+                isAddingItem = false
+                selectedTab = 1 // My Listed Assets & Stock
+                val resolvedItem = dest.item ?: ownerItems.find { it.id == dest.itemId }
+                if (resolvedItem != null) {
+                    highlightedListingBanner = resolvedItem to dest.showRejectionReason
+                }
+                onConsumeNotificationCommand?.invoke()
+            }
+            is com.rentsphere.app.ui.common.NotificationNavDestination.OpenOwnerBooking -> {
+                showNotifications = false
+                bookingStatusFilter = null
+                selectedTab = 2 // Bookings & Delivery
+                val resolvedBooking = dest.booking ?: incomingBookings.find { it.id == dest.bookingId }
+                if (resolvedBooking != null) {
+                    if (dest.focusSection == com.rentsphere.app.ui.common.BookingFocusSection.RETURN_WORKFLOW) {
+                        returnWorkflowBooking = resolvedBooking
+                    } else {
+                        focusedOwnerBooking = resolvedBooking
+                    }
+                }
+                onConsumeNotificationCommand?.invoke()
+            }
+            is com.rentsphere.app.ui.common.NotificationNavDestination.OpenCustomerKyc -> {
+                showNotifications = false
+                showSettings = true
+                onConsumeNotificationCommand?.invoke()
+            }
+            is com.rentsphere.app.ui.common.NotificationNavDestination.OpenSupportTicket -> {
+                if (!dest.isAdminView) {
+                    showNotifications = false
+                    focusedSupportTicket = dest.ticket
+                    showHelp = true
+                    onConsumeNotificationCommand?.invoke()
+                }
+            }
+            else -> Unit
+        }
+    }
 
     // Upload Recent Photo Dialog State (itemId, bookingId?)
     var photoUploadTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
@@ -879,6 +942,90 @@ fun RenterStudioScreen(
                                 }
                             }
 
+                            highlightedListingBanner?.let { (bannerItem, isRejected) ->
+                                item(key = "notif_highlighted_listing_${bannerItem.id}") {
+                                    Card(
+                                        shape = RoundedCornerShape(14.dp),
+                                        colors = CardDefaults.cardColors(
+                                            containerColor = if (isRejected) {
+                                                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.75f)
+                                            } else {
+                                                SuccessGreen.copy(alpha = 0.14f)
+                                            }
+                                        ),
+                                        border = BorderStroke(
+                                            1.5.dp,
+                                            if (isRejected) MaterialTheme.colorScheme.error else SuccessGreen
+                                        ),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(14.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = if (isRejected) "Listing Needs Attention" else "Listing Approved & Live",
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (isRejected) MaterialTheme.colorScheme.onErrorContainer else SuccessGreen
+                                                )
+                                                IconButton(
+                                                    onClick = { highlightedListingBanner = null },
+                                                    modifier = Modifier.size(28.dp)
+                                                ) {
+                                                    Icon(Icons.Rounded.Close, contentDescription = "Dismiss highlight", modifier = Modifier.size(16.dp))
+                                                }
+                                            }
+                                            Text(
+                                                text = bannerItem.title,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            if (isRejected && bannerItem.moderationReason.isNotBlank()) {
+                                                Text(
+                                                    text = "Reason: ${bannerItem.moderationReason}",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                                )
+                                            }
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                Button(
+                                                    onClick = {
+                                                        if (isRejected) {
+                                                            itemToEdit = bannerItem
+                                                        } else {
+                                                            selectedDetailItem = bannerItem
+                                                        }
+                                                        highlightedListingBanner = null
+                                                    },
+                                                    shape = RoundedCornerShape(10.dp)
+                                                ) {
+                                                    Text(if (isRejected) "Edit & Resubmit" else "Open Listing")
+                                                }
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        if (isRejected && onSubmitListingAppeal != null) {
+                                                            appealTargetItem = bannerItem
+                                                        } else {
+                                                            stockManageItem = bannerItem
+                                                        }
+                                                        highlightedListingBanner = null
+                                                    },
+                                                    shape = RoundedCornerShape(10.dp)
+                                                ) {
+                                                    Text(if (isRejected && onSubmitListingAppeal != null) "Appeal Decision" else "Manage Stock")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             if (ownerItems.isEmpty()) {
                                 item {
                                     Card(
@@ -907,7 +1054,10 @@ fun RenterStudioScreen(
                                     }
                                 }
                             } else {
-                                items(items = ownerItems, key = { it.id }) { item: RentalItem ->
+                                val sortedOwnerItems = highlightedListingBanner?.first?.id?.let { hiId ->
+                                    ownerItems.sortedByDescending { it.id == hiId }
+                                } ?: ownerItems
+                                items(items = sortedOwnerItems, key = { it.id }) { item: RentalItem ->
                                     OwnerItemRow(
                                         item = item,
                                         onClick = { selectedDetailItem = item },
@@ -944,6 +1094,17 @@ fun RenterStudioScreen(
                         contentPadding = PaddingValues(16.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
+                        // Owner Booking Auto-Accept Controls (Default OFF; enforces all 11 backend checks)
+                        if (onLoadOwnerAutoAcceptSettings != null && onSaveOwnerAutoAcceptSettings != null) {
+                            item(key = "owner_auto_accept_settings") {
+                                com.rentsphere.app.ui.admin.OwnerAutoAcceptSettingsCard(
+                                    ownerCategories = ownerItems.map { it.category }.filter { it.isNotBlank() },
+                                    onLoadSettings = onLoadOwnerAutoAcceptSettings,
+                                    onSaveSettings = onSaveOwnerAutoAcceptSettings
+                                )
+                            }
+                        }
+
                         // Header info card with sort and filter controls
                         item {
                             Card(
@@ -1235,7 +1396,9 @@ fun RenterStudioScreen(
             currentThemeMode = currentThemeMode,
             onThemeModeChange = onThemeModeChange,
             onSubmitKyc = onSubmitKyc,
+            onSubmitKycResult = onSubmitKycResult,
             onUploadImage = onUploadImage,
+            onUploadKycDocument = onUploadKycDocument,
             onUpdateLocation = onUpdateLocation,
             onUpdateProfile = onUpdateProfile,
             onUpdateProfileWithPin = onUpdateProfileWithPin,
@@ -1250,33 +1413,139 @@ fun RenterStudioScreen(
         )
     }
     if (showHelp) {
-        HelpSupportDialog(user = user, onDismiss = { showHelp = false }, onSubmitTicket = onSubmitTicket)
+        HelpSupportDialog(
+            user = user,
+            focusedTicket = focusedSupportTicket,
+            onDismiss = {
+                showHelp = false
+                focusedSupportTicket = null
+            },
+            onSubmitTicket = onSubmitTicket
+        )
     }
     if (showNotifications) {
         NotificationHistoryDialog(
             notifications = notifications,
+            currentUser = user,
             onDismiss = { showNotifications = false },
             onDeleteNotification = onDeleteNotification,
             onClearAllNotifications = onClearAllNotifications,
-            onNotificationClick = { notification ->
-                showNotifications = false
-                val text = "${notification.eventType} ${notification.subject} ${notification.body}".lowercase()
-                when {
-                    "kyc" in text || "verification" in text || "document" in text -> {
-                        showSettings = true
+            onMarkAsRead = onMarkNotificationAsRead,
+            onMarkAllAsRead = onMarkAllNotificationsAsRead,
+            hasOsNotificationPermission = hasOsNotificationPermission,
+            onRequestNotificationPermission = onRequestNotificationPermission,
+            onOpenNotification = onOpenNotification,
+            onOpenSafeFallback = onOpenSafeFallback,
+            onNotificationClick = if (onOpenNotification == null) {
+                { notification ->
+                    val event = notification.eventType.trim().uppercase()
+                    when (event) {
+                        "KYC_SUBMITTED", "KYC_APPROVED", "KYC_REJECTED", "RE_KYC" -> showSettings = true
+                        "SUPPORT_TICKET_UPDATED", "SUPPORT_UPDATE" -> showHelp = true
+                        "LISTING_APPROVED", "LISTING_REJECTED" -> {
+                            isAddingItem = false
+                            selectedTab = 1
+                        }
+                        else -> selectedTab = 2
                     }
-                    "ticket" in text || "support" in text || "help" in text -> {
-                        showHelp = true
+                }
+            } else null
+        )
+    }
+
+    // Focused Incoming / Owner Booking Detail Modal (opened via notification tap)
+    focusedOwnerBooking?.let { focusedBooking ->
+        val liveBooking = incomingBookings.find { it.id == focusedBooking.id } ?: focusedBooking
+        AlertDialog(
+            onDismissRequest = { focusedOwnerBooking = null },
+            title = {
+                Column {
+                    Text(liveBooking.itemTitle.ifBlank { "Rental Request" }, fontWeight = FontWeight.Bold)
+                    Text(
+                        "Status: ${liveBooking.status.displayTitle}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Booking ID: #${liveBooking.id.take(10)}", style = MaterialTheme.typography.bodySmall)
+                    Text("Borrower: ${liveBooking.takerName.ifBlank { liveBooking.takerId }}", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        "Duration: ${liveBooking.totalEffectiveDays} day(s) • Qty: ${liveBooking.quantity} • Total: ₹${liveBooking.rentalSubtotalInr + liveBooking.refundableDepositInr}",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    if (liveBooking.declineReason.isNotBlank()) {
+                        Text(
+                            "Decline Reason: ${liveBooking.declineReason}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
                     }
-                    "item" in text || "product" in text || "asset" in text || "catalog" in text || "listing" in text -> {
-                        selectedTab = 0 // My Listed Assets
+                    if (liveBooking.status == BookingStatus.PENDING_APPROVAL) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    onApproveBooking(liveBooking)
+                                    focusedOwnerBooking = null
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Approve")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    onDeclineBooking(liveBooking, "Owner unavailable for requested dates")
+                                    focusedOwnerBooking = null
+                                },
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Decline")
+                            }
+                        }
+                    } else if (liveBooking.status in setOf(
+                            BookingStatus.RETURN_REQUESTED,
+                            BookingStatus.RETURN_SCHEDULED,
+                            BookingStatus.RETURN_IN_TRANSIT,
+                            BookingStatus.RETURN_RECEIVED,
+                            BookingStatus.RETURN_INSPECTION_PENDING,
+                            BookingStatus.RETURN_INSPECTED
+                        )
+                    ) {
+                        Button(
+                            onClick = {
+                                focusedOwnerBooking = null
+                                returnWorkflowBooking = liveBooking
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Open Return Workflow")
+                        }
                     }
-                    else -> {
-                        selectedTab = 1 // Bookings & OTP
-                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { focusedOwnerBooking = null }) {
+                    Text("Close")
                 }
             }
         )
+    }
+
+    appealTargetItem?.let { targetItem ->
+        if (onSubmitListingAppeal != null) {
+            com.rentsphere.app.ui.admin.ListingAppealDialog(
+                itemTitle = targetItem.title,
+                rejectionReason = targetItem.moderationReason,
+                onDismiss = { appealTargetItem = null },
+                onSubmitAppeal = { reason -> onSubmitListingAppeal(targetItem.id, reason) }
+            )
+        }
     }
 
     // Edit Listed Asset Dialog

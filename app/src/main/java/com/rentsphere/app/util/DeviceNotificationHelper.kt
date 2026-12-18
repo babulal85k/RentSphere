@@ -18,6 +18,13 @@ import kotlin.random.Random
 
 object DeviceNotificationHelper {
     const val CHANNEL_ID = "rentsphere_device_alerts"
+    const val EXTRA_NOTIFICATION_TYPE = "EXTRA_NOTIFICATION_TYPE"
+    const val EXTRA_BOOKING_ID = "EXTRA_BOOKING_ID"
+    const val EXTRA_NOTIFICATION_ID = "EXTRA_NOTIFICATION_ID"
+    const val EXTRA_ENTITY_TYPE = "EXTRA_ENTITY_TYPE"
+    const val EXTRA_ENTITY_ID = "EXTRA_ENTITY_ID"
+    const val EXTRA_ACTION_TYPE = "EXTRA_ACTION_TYPE"
+    const val EXTRA_TARGET_ROLE = "EXTRA_TARGET_ROLE"
     private const val CHANNEL_NAME = "RentSphere Alerts"
     private const val CHANNEL_DESCRIPTION = "Real-time updates for bookings, handovers, returns, payments, and disputes"
 
@@ -50,18 +57,31 @@ object DeviceNotificationHelper {
         title: String,
         body: String,
         eventType: String = "GENERAL",
-        notificationId: Int = Random.nextInt(1000, 99999)
+        bookingId: String = "",
+        relatedEntityType: String = "",
+        relatedEntityId: String = "",
+        actionType: String = "",
+        targetRole: String = "",
+        notificationKey: String = "",
+        notificationId: Int = if (notificationKey.isNotBlank()) notificationKey.hashCode() else Random.nextInt(1000, 99999)
     ) {
         if (!hasNotificationPermission(context)) {
-            Log.w("DeviceNotificationHelper", "POST_NOTIFICATIONS permission not granted. Skipping notification.")
+            Log.w("DeviceNotificationHelper", "POST_NOTIFICATIONS permission not granted. In-app notification remains available.")
             return
         }
 
         initNotificationChannel(context)
 
+        val effectiveEntityId = relatedEntityId.ifBlank { bookingId }
         val intent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            putExtra("EXTRA_NOTIFICATION_TYPE", eventType)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(EXTRA_NOTIFICATION_TYPE, eventType)
+            if (bookingId.isNotBlank()) putExtra(EXTRA_BOOKING_ID, bookingId)
+            if (relatedEntityType.isNotBlank()) putExtra(EXTRA_ENTITY_TYPE, relatedEntityType)
+            if (effectiveEntityId.isNotBlank()) putExtra(EXTRA_ENTITY_ID, effectiveEntityId)
+            if (actionType.isNotBlank()) putExtra(EXTRA_ACTION_TYPE, actionType)
+            if (targetRole.isNotBlank()) putExtra(EXTRA_TARGET_ROLE, targetRole)
+            if (notificationKey.isNotBlank()) putExtra(EXTRA_NOTIFICATION_ID, notificationKey)
         }
 
         val pendingIntent = PendingIntent.getActivity(
@@ -83,7 +103,7 @@ object DeviceNotificationHelper {
 
         try {
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
-            Log.d("DeviceNotificationHelper", "Dispatched device notification: $title")
+            Log.d("DeviceNotificationHelper", "Dispatched device notification [event=$eventType, id=$notificationId]")
         } catch (e: SecurityException) {
             Log.e("DeviceNotificationHelper", "SecurityException posting notification: ${e.message}")
         } catch (e: Exception) {

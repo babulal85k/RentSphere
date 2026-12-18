@@ -1,12 +1,16 @@
 package com.rentsphere.app.ui.taker
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -16,17 +20,28 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.rentsphere.app.data.model.*
+import com.rentsphere.app.ui.theme.ChampagneGold
+import com.rentsphere.app.ui.theme.MidnightNavy
+import com.rentsphere.app.ui.theme.PureWhite
 import com.rentsphere.app.ui.theme.SuccessGreen
 import com.rentsphere.app.ui.theme.TertiaryLight
+import com.rentsphere.app.ui.theme.WarmIvory
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -44,9 +59,14 @@ fun ItemDetailScreen(
     initialPinCode: String = user.pinCode,
     onCalculatePrice: (suspend (itemId: String, durationMode: String, startAt: Long, endAt: Long, periods: Int, deliveryFeePaise: Long, qty: Int) -> Result<ServerPricingBreakdown>)? = null,
     onAddToCart: ((quantity: Int, durationMode: String, periods: Int, startMs: Long, endMs: Long, deliveryMethod: String, returnMethod: String, scope: GeoScope, partner: DeliveryPartner?, pinCode: String, address: String, instructions: String) -> Unit)? = null,
+    onAddToCartResult: (suspend (quantity: Int, durationMode: String, periods: Int, startMs: Long, endMs: Long, deliveryMethod: String, returnMethod: String, scope: GeoScope, partner: DeliveryPartner?, pinCode: String, address: String, instructions: String) -> Result<Unit>)? = null,
     onReportListing: ((reason: String) -> Unit)? = null
 ) {
     BackHandler(onBack = onDismiss)
+    val detailScope = rememberCoroutineScope()
+    var isAddingToCart by remember { mutableStateOf(false) }
+    var cartActionMessage by remember { mutableStateOf<String?>(null) }
+    var cartActionError by remember { mutableStateOf<String?>(null) }
 
     val isOwner = (user.uid.isNotBlank() && user.uid == item.ownerId) || user.role == UserRole.ADMIN
 
@@ -68,20 +88,23 @@ fun ItemDetailScreen(
     }
     var selectedDurationMode by remember { mutableStateOf(RentalDurationMode.TWENTY_FOUR_HOUR_PERIODS) }
     var selectedReturnMethod by remember { mutableStateOf(ReturnMethod.VENDOR_PICKUP) }
-    var rentalDays by remember { mutableIntStateOf(3) }
-    var fixedHours by remember { mutableIntStateOf(48) }
-    var delayStartDays by remember { mutableIntStateOf(0) }
-    var customStartMillis by remember { mutableStateOf<Long?>(null) }
+    var rentalDays by rememberSaveable(item.id) { mutableIntStateOf(3) }
+    var fixedHours by rememberSaveable(item.id) { mutableIntStateOf(48) }
+    var delayStartDays by rememberSaveable(item.id) { mutableIntStateOf(0) }
+    var customStartMillis by rememberSaveable(item.id) { mutableStateOf<Long?>(null) }
     var showDatePicker by remember { mutableStateOf(false) }
-    var quantity by remember { mutableIntStateOf(1) }
-    var deliveryPinCode by remember { mutableStateOf(initialPinCode.ifBlank { user.pinCode }) }
-    var deliveryAddress by remember { mutableStateOf(user.address) }
-    var deliveryInstructions by remember { mutableStateOf("") }
+    var quantity by rememberSaveable(item.id) { mutableIntStateOf(1) }
+    var deliveryPinCode by rememberSaveable(item.id) { mutableStateOf(initialPinCode.ifBlank { user.pinCode }) }
+    var deliveryAddress by rememberSaveable(item.id) { mutableStateOf(user.address) }
+    var deliveryInstructions by rememberSaveable(item.id) { mutableStateOf("") }
     var selectedPartner by remember { mutableStateOf<DeliveryPartner?>(DeliveryPartner.BLUEDART_AIR) }
 
-    val allImages = item.allDisplayImages()
-    var selectedImageIndex by remember { mutableIntStateOf(0) }
-    var showGalleryFullscreen by remember { mutableStateOf(false) }
+    val allImages = remember(item.id, item.recentConditionImageUrl, item.imageUrl, item.imageUrls) {
+        item.allDisplayImages()
+    }
+    var selectedImageIndex by rememberSaveable(item.id) { mutableIntStateOf(0) }
+    var showGalleryFullscreen by rememberSaveable(item.id) { mutableStateOf(false) }
+    var openGalleryInInspectionMode by rememberSaveable(item.id) { mutableStateOf(false) }
     var showReportDialog by remember { mutableStateOf(false) }
     var reportReason by remember { mutableStateOf("") }
     var isSubmittingBooking by remember { mutableStateOf(false) }
@@ -281,33 +304,64 @@ fun ItemDetailScreen(
                         }
                         val canBook = item.isStockAvailable && isDurationValid && quantity <= item.usableStock && !isSubmittingBooking
 
-                        if (onAddToCart != null) {
+                        if (onAddToCart != null || onAddToCartResult != null) {
                             OutlinedButton(
                                 onClick = {
                                     if (user.isGuest) {
                                         onRequireAuth?.invoke("Sign in or create an account to save items to your cart.")
                                         return@OutlinedButton
                                     }
-                                    onAddToCart(
-                                        quantity,
-                                        selectedDurationMode.name,
-                                        rentalDays,
-                                        effectiveStartMs,
-                                        effectiveEndMs,
-                                        selectedDeliveryMethod,
-                                        selectedReturnMethod.name,
-                                        selectedScope,
-                                        selectedPartner,
-                                        deliveryPinCode,
-                                        deliveryAddress,
-                                        deliveryInstructions
-                                    )
+                                    if (isAddingToCart) return@OutlinedButton
+                                    val suspendHandler = onAddToCartResult
+                                    if (suspendHandler != null) {
+                                        detailScope.launch {
+                                            isAddingToCart = true
+                                            cartActionError = null
+                                            cartActionMessage = null
+                                            suspendHandler(
+                                                quantity,
+                                                selectedDurationMode.name,
+                                                rentalDays,
+                                                effectiveStartMs,
+                                                effectiveEndMs,
+                                                selectedDeliveryMethod,
+                                                selectedReturnMethod.name,
+                                                selectedScope,
+                                                selectedPartner,
+                                                deliveryPinCode,
+                                                deliveryAddress,
+                                                deliveryInstructions
+                                            )
+                                                .onSuccess { cartActionMessage = "Added to your shopping bag" }
+                                                .onFailure { err -> cartActionError = err.localizedMessage ?: "Unable to add item to cart." }
+                                            isAddingToCart = false
+                                        }
+                                    } else {
+                                        onAddToCart?.invoke(
+                                            quantity,
+                                            selectedDurationMode.name,
+                                            rentalDays,
+                                            effectiveStartMs,
+                                            effectiveEndMs,
+                                            selectedDeliveryMethod,
+                                            selectedReturnMethod.name,
+                                            selectedScope,
+                                            selectedPartner,
+                                            deliveryPinCode,
+                                            deliveryAddress,
+                                            deliveryInstructions
+                                        )
+                                    }
                                 },
-                                enabled = user.isGuest || canBook,
+                                enabled = !isAddingToCart && (user.isGuest || canBook),
                                 shape = RoundedCornerShape(12.dp),
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp)
                             ) {
-                                Icon(Icons.Rounded.AddShoppingCart, contentDescription = "Add to Cart", modifier = Modifier.size(18.dp))
+                                if (isAddingToCart) {
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Icon(Icons.Rounded.AddShoppingCart, contentDescription = "Add to Cart", modifier = Modifier.size(18.dp))
+                                }
                             }
                         }
 
@@ -379,20 +433,59 @@ fun ItemDetailScreen(
                 // 1. MULTI-PHOTO VIEWER / CAROUSEL
                 // ==========================================
                 if (allImages.isNotEmpty()) {
-                    val currentImageUrl = allImages.getOrElse(selectedImageIndex) { allImages.first() }
+                    val safeIndex = selectedImageIndex.coerceIn(0, allImages.lastIndex)
+                    val heroPagerState = rememberPagerState(
+                        initialPage = safeIndex,
+                        pageCount = { allImages.size }
+                    )
+
+                    LaunchedEffect(heroPagerState.currentPage) {
+                        if (selectedImageIndex != heroPagerState.currentPage) {
+                            selectedImageIndex = heroPagerState.currentPage
+                        }
+                    }
+                    LaunchedEffect(safeIndex) {
+                        if (heroPagerState.currentPage != safeIndex) {
+                            heroPagerState.scrollToPage(safeIndex)
+                        }
+                    }
+
+                    val currentImageUrl = allImages.getOrElse(safeIndex) { allImages.first() }
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(270.dp)
-                            .background(MaterialTheme.colorScheme.surfaceVariant)
-                            .clickable { showGalleryFullscreen = true }
+                            .height(276.dp)
+                            .background(MidnightNavy)
                     ) {
-                        AsyncImage(
-                            model = currentImageUrl,
-                            contentDescription = item.title,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
+                        HorizontalPager(
+                            state = heroPagerState,
+                            beyondViewportPageCount = 1,
+                            key = { idx -> "${idx}_${allImages[idx]}" },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .testTag("detail_hero_pager")
+                        ) { pageIdx ->
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clickable(
+                                        role = Role.Button,
+                                        onClickLabel = "Open full screen photo gallery"
+                                    ) {
+                                        selectedImageIndex = pageIdx
+                                        openGalleryInInspectionMode = false
+                                        showGalleryFullscreen = true
+                                    }
+                                    .testTag("detail_hero_image_$pageIdx")
+                            ) {
+                                AsyncImage(
+                                    model = allImages[pageIdx],
+                                    contentDescription = "${item.title}, photo ${pageIdx + 1} of ${allImages.size}. Tap to view full screen.",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                        }
 
                         // Top Badges
                         Row(
@@ -404,7 +497,7 @@ fun ItemDetailScreen(
                         ) {
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
-                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f)
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.90f)
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -425,22 +518,22 @@ fun ItemDetailScreen(
                                 }
                             }
 
-                            if (allImages.size > 1) {
-                                Surface(
-                                    shape = RoundedCornerShape(12.dp),
-                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f)
-                                ) {
-                                    Text(
-                                        "${selectedImageIndex + 1} / ${allImages.size} Photos",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                                    )
-                                }
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MidnightNavy.copy(alpha = 0.82f),
+                                border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.55f))
+                            ) {
+                                Text(
+                                    "${safeIndex + 1} / ${allImages.size}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = WarmIvory,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
                             }
                         }
 
-                        // Recent Condition Badge
+                        // Recent Condition Badge (factual listing metadata only)
                         if (currentImageUrl == item.recentConditionImageUrl && item.recentConditionImageUrl.isNotBlank()) {
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
@@ -458,6 +551,44 @@ fun ItemDetailScreen(
                                 )
                             }
                         }
+
+                        // Direct Inspection Mode entry pill
+                        Surface(
+                            onClick = {
+                                openGalleryInInspectionMode = true
+                                showGalleryFullscreen = true
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            color = MidnightNavy.copy(alpha = 0.86f),
+                            border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.7f)),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(12.dp)
+                                .heightIn(min = 38.dp)
+                                .testTag("detail_inspect_photos_btn")
+                                .semantics {
+                                    contentDescription = "Inspect product photos in zoom mode"
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ZoomIn,
+                                    contentDescription = null,
+                                    tint = ChampagneGold,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "Inspect",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = PureWhite
+                                )
+                            }
+                        }
                     }
 
                     // Multi-Image Thumbnails
@@ -465,27 +596,42 @@ fun ItemDetailScreen(
                         LazyRow(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f))
-                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                                .background(WarmIvory)
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            items(items = allImages) { imgUrl: String ->
-                                val index = allImages.indexOf(imgUrl)
-                                val isSelected = index == selectedImageIndex
+                            itemsIndexed(
+                                items = allImages,
+                                key = { idx, url -> "detail_thumb_${idx}_$url" }
+                            ) { index, imgUrl ->
+                                val isSelected = index == safeIndex
                                 Box(
                                     modifier = Modifier
                                         .size(56.dp)
                                         .clip(RoundedCornerShape(10.dp))
                                         .border(
                                             width = if (isSelected) 2.5.dp else 1.dp,
-                                            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                                            color = if (isSelected) ChampagneGold else MaterialTheme.colorScheme.outlineVariant,
                                             shape = RoundedCornerShape(10.dp)
                                         )
-                                        .clickable { selectedImageIndex = index }
+                                        .clickable(
+                                            role = Role.Tab,
+                                            onClickLabel = "Select photo ${index + 1}"
+                                        ) {
+                                            selectedImageIndex = index
+                                            detailScope.launch {
+                                                heroPagerState.animateScrollToPage(index)
+                                            }
+                                        }
+                                        .testTag("detail_thumb_$index")
+                                        .semantics {
+                                            contentDescription = "Thumbnail ${index + 1} of ${allImages.size}"
+                                            selected = isSelected
+                                        }
                                 ) {
                                     AsyncImage(
                                         model = imgUrl,
-                                        contentDescription = "Thumbnail $index",
+                                        contentDescription = null,
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier.fillMaxSize()
                                     )
@@ -1172,35 +1318,124 @@ fun ItemDetailScreen(
                                     Text("Edit Listing Details & Pricing", fontWeight = FontWeight.Bold)
                                 }
                             } else if (!isOwner) {
+                                if (cartActionError != null) {
+                                    Surface(
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = MaterialTheme.colorScheme.errorContainer,
+                                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                cartActionError ?: "",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            if (onAddToCartResult != null) {
+                                                TextButton(
+                                                    enabled = !isAddingToCart,
+                                                    onClick = {
+                                                        detailScope.launch {
+                                                            isAddingToCart = true
+                                                            cartActionError = null
+                                                            onAddToCartResult(
+                                                                quantity,
+                                                                selectedDurationMode.name,
+                                                                rentalDays,
+                                                                effectiveStartMs,
+                                                                effectiveEndMs,
+                                                                selectedDeliveryMethod,
+                                                                selectedReturnMethod.name,
+                                                                selectedScope,
+                                                                selectedPartner,
+                                                                deliveryPinCode,
+                                                                deliveryAddress,
+                                                                deliveryInstructions
+                                                            )
+                                                                .onSuccess { cartActionMessage = "Added to your shopping bag" }
+                                                                .onFailure { err -> cartActionError = err.localizedMessage ?: "Retry failed." }
+                                                            isAddingToCart = false
+                                                        }
+                                                    }
+                                                ) { Text("Retry") }
+                                            }
+                                        }
+                                    }
+                                } else if (cartActionMessage != null) {
+                                    Text(
+                                        cartActionMessage ?: "",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = SuccessGreen,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(bottom = 6.dp)
+                                    )
+                                }
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                                    if (onAddToCart != null) {
+                                    if (onAddToCart != null || onAddToCartResult != null) {
                                         OutlinedButton(
+                                            enabled = !isAddingToCart && (user.isGuest || (item.isStockAvailable && quantity <= item.usableStock)),
                                             onClick = {
                                                 if (user.isGuest) {
                                                     onRequireAuth?.invoke("Sign in or register to save items to cart.")
                                                     return@OutlinedButton
                                                 }
-                                                onAddToCart(
-                                                    quantity,
-                                                    selectedDurationMode.name,
-                                                    rentalDays,
-                                                    effectiveStartMs,
-                                                    effectiveEndMs,
-                                                    selectedDeliveryMethod,
-                                                    selectedReturnMethod.name,
-                                                    selectedScope,
-                                                    selectedPartner,
-                                                    deliveryPinCode,
-                                                    deliveryAddress,
-                                                    deliveryInstructions
-                                                )
+                                                if (isAddingToCart) return@OutlinedButton
+                                                val suspendHandler = onAddToCartResult
+                                                if (suspendHandler != null) {
+                                                    detailScope.launch {
+                                                        isAddingToCart = true
+                                                        cartActionError = null
+                                                        cartActionMessage = null
+                                                        suspendHandler(
+                                                            quantity,
+                                                            selectedDurationMode.name,
+                                                            rentalDays,
+                                                            effectiveStartMs,
+                                                            effectiveEndMs,
+                                                            selectedDeliveryMethod,
+                                                            selectedReturnMethod.name,
+                                                            selectedScope,
+                                                            selectedPartner,
+                                                            deliveryPinCode,
+                                                            deliveryAddress,
+                                                            deliveryInstructions
+                                                        )
+                                                            .onSuccess { cartActionMessage = "Added to your shopping bag" }
+                                                            .onFailure { err -> cartActionError = err.localizedMessage ?: "Unable to add item to cart." }
+                                                        isAddingToCart = false
+                                                    }
+                                                } else {
+                                                    onAddToCart?.invoke(
+                                                        quantity,
+                                                        selectedDurationMode.name,
+                                                        rentalDays,
+                                                        effectiveStartMs,
+                                                        effectiveEndMs,
+                                                        selectedDeliveryMethod,
+                                                        selectedReturnMethod.name,
+                                                        selectedScope,
+                                                        selectedPartner,
+                                                        deliveryPinCode,
+                                                        deliveryAddress,
+                                                        deliveryInstructions
+                                                    )
+                                                }
                                             },
                                             shape = RoundedCornerShape(12.dp),
                                             modifier = Modifier.weight(1f).height(48.dp)
                                         ) {
-                                            Icon(Icons.Rounded.AddShoppingCart, contentDescription = null, modifier = Modifier.size(16.dp))
-                                            Spacer(Modifier.width(4.dp))
-                                            Text("Add to Cart", fontWeight = FontWeight.Bold)
+                                            if (isAddingToCart) {
+                                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("Adding...", fontWeight = FontWeight.Bold)
+                                            } else {
+                                                Icon(Icons.Rounded.AddShoppingCart, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Add to Cart", fontWeight = FontWeight.Bold)
+                                            }
                                         }
                                     }
                                     Button(
@@ -1423,33 +1658,16 @@ fun ItemDetailScreen(
     }
 
     if (showGalleryFullscreen && allImages.isNotEmpty()) {
-        AlertDialog(
-            onDismissRequest = { showGalleryFullscreen = false },
-            title = { Text("Image ${selectedImageIndex + 1} of ${allImages.size}") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AsyncImage(
-                        model = allImages.getOrElse(selectedImageIndex) { allImages.first() },
-                        contentDescription = item.title,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxWidth().height(320.dp).clip(RoundedCornerShape(12.dp))
-                    )
-                    if (allImages.size > 1) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                            TextButton(
-                                onClick = { if (selectedImageIndex > 0) selectedImageIndex-- },
-                                enabled = selectedImageIndex > 0
-                            ) { Text("Previous") }
-                            TextButton(
-                                onClick = { if (selectedImageIndex < allImages.lastIndex) selectedImageIndex++ },
-                                enabled = selectedImageIndex < allImages.lastIndex
-                            ) { Text("Next") }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showGalleryFullscreen = false }) { Text("Close") }
+        ProductPhotoGalleryDialog(
+            images = allImages,
+            initialIndex = selectedImageIndex,
+            productTitle = item.title,
+            recentConditionImageUrl = item.recentConditionImageUrl,
+            initialInspectionMode = openGalleryInInspectionMode,
+            onPageChanged = { newIndex -> selectedImageIndex = newIndex },
+            onDismiss = {
+                showGalleryFullscreen = false
+                openGalleryInInspectionMode = false
             }
         )
     }

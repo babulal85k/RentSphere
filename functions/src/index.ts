@@ -6,6 +6,16 @@ import { onSchedule } from "firebase-functions/v2/scheduler";
 import { ENFORCE_APP_CHECK } from "./appCheckConfig";
 import { runSecurityHardeningMigration as executeSecurityHardeningMigration } from "./migrations/migrateSecurityHardening";
 import {
+  AUTOMATION_CONFIG_DOC,
+  DEFAULT_AUTOMATION_CONFIG,
+  DEFAULT_OWNER_AUTO_ACCEPT_SETTINGS,
+  OWNER_AUTOMATION_COLLECTION,
+  evaluateBookingAutoAcceptConditions,
+  evaluateProductListingSubmission,
+  GlobalAutomationConfig,
+  OwnerAutoAcceptSettings,
+} from "./automation";
+import {
   AdminRole,
   ALL_ROLES,
   ADMIN_PERMISSION_CATALOG,
@@ -438,12 +448,11 @@ export const initializeSuperAdmin = onCall(
 
       targetUid = userRecord.uid;
 
-      // Assign Root Custom Claims
-      await auth.setCustomUserClaims(targetUid, {
-        admin: true,
-        superAdmin: true,
-        role: "super_admin",
-      });
+      // Assign Root Custom Claims (including least-privilege Storage capability claims)
+      await auth.setCustomUserClaims(
+        targetUid,
+        buildAdminCustomClaims("super_admin", ROLE_PERMISSIONS.super_admin, true)
+      );
 
       // Write Admin profile
       const adminRecord: AdminUserRecord = {
@@ -553,9 +562,17 @@ export const verifyAdminAccess = onCall(
       );
     }
 
-    // Update lastLoginAt
+    // Update lastLoginAt & refresh least-privilege Storage capability claims from authoritative adminUsers record
     await db.collection(ADMIN_USERS_COLLECTION).doc(uid).update({
       lastLoginAt: Date.now(),
+    });
+    const syncedClaims = buildAdminCustomClaims(
+      adminRecord.role,
+      adminRecord.permissions || [],
+      adminRecord.status === "ACTIVE"
+    );
+    await auth.setCustomUserClaims(uid, syncedClaims).catch((e) => {
+      console.warn("verifyAdminAccess claim sync warning:", e?.message);
     });
 
     await recordAuditLog(
@@ -571,11 +588,7 @@ export const verifyAdminAccess = onCall(
     return {
       authenticated: true,
       admin: adminRecord,
-      claims: {
-        admin: token.admin,
-        superAdmin: token.superAdmin || false,
-        role: token.role || adminRecord.role,
-      },
+      claims: syncedClaims,
     };
   }
 );
@@ -838,17 +851,16 @@ export const createAdmin = onCall(
       throw new HttpsError("already-exists", err.message || "Failed to create Auth account.");
     }
 
-    // Set custom claims
-    await auth.setCustomUserClaims(newUser.uid, {
-      admin: true,
-      superAdmin: false,
-      role: role,
-    });
-
     const assignedDepartment = department || ROLE_DEPARTMENTS[role as AdminRole] || "Operations";
     const assignedPermissions = (Array.isArray(permissions) && permissions.length > 0)
       ? permissions
       : (ROLE_PERMISSIONS[role as AdminRole] || []);
+
+    // Set custom claims (including scoped Storage capability claims)
+    await auth.setCustomUserClaims(
+      newUser.uid,
+      buildAdminCustomClaims(role, assignedPermissions, true)
+    );
 
     const newAdminRecord: AdminUserRecord = {
       uid: newUser.uid,
@@ -1058,19 +1070,14 @@ export const suspendAdmin = onCall(
     if (suspend) {
       // Revoke refresh tokens immediately
       await auth.revokeRefreshTokens(targetUid);
-      // Remove admin privilege claims
-      await auth.setCustomUserClaims(targetUid, {
-        admin: false,
-        superAdmin: false,
-        suspended: true,
-      });
+      // Remove admin privilege claims & mark suspended
+      await auth.setCustomUserClaims(targetUid, buildAdminCustomClaims(targetData.role, [], false));
     } else {
-      // Restore claims
-      await auth.setCustomUserClaims(targetUid, {
-        admin: true,
-        superAdmin: false,
-        role: targetData.role,
-      });
+      // Restore claims derived strictly from authoritative adminUsers permissions
+      await auth.setCustomUserClaims(
+        targetUid,
+        buildAdminCustomClaims(targetData.role, targetData.permissions || [], true)
+      );
     }
 
     await recordAuditLog(
@@ -1188,12 +1195,11 @@ export const assignAdminRole = onCall(
     }
     await db.collection(USERS_COLLECTION).doc(targetUid).set(mirrorUpdate, { merge: true });
 
-    // Update custom claims
-    await auth.setCustomUserClaims(targetUid, {
-      admin: true,
-      superAdmin: false,
-      role: newRole,
-    });
+    // Update custom claims with least-privilege Storage capability flags
+    await auth.setCustomUserClaims(
+      targetUid,
+      buildAdminCustomClaims(newRole, permissions, true)
+    );
 
     await recordAuditLog(
       caller.uid,
@@ -2254,7 +2260,13 @@ function normalizeAndValidateKycDoc(rawType: unknown, rawNumber: unknown): {
     if (!/^[A-Z0-9]{6,12}$/.test(compactNumber)) {
       throw new HttpsError("invalid-argument", "Passport number must be 6 to 12 alphanumeric characters.");
     }
-  } else if (normalizedType === "driving license" || normalizedType === "driving_license" || normalizedType === "dl") {
+  } else if (
+    normalizedType === "driving license" ||
+    normalizedType === "driving licence" ||
+    normalizedType === "driving_license" ||
+    normalizedType === "driving_licence" ||
+    normalizedType === "dl"
+  ) {
     canonicalType = "Driving License";
     const alnum = compactNumber.replace(/-/g, "");
     if (alnum.length < 6 || alnum.length > 20 || !/^[A-Z0-9-]+$/.test(compactNumber)) {
@@ -2275,15 +2287,76 @@ function normalizeAndValidateKycDoc(rawType: unknown, rawNumber: unknown): {
   return { docType: canonicalType, maskedNumber, docHash };
 }
 
-function validateKycImageUrl(rawUrl: unknown, expectedUid: string): string {
-  const cleanUrl = requireNonEmptyString(rawUrl, "documentImageUrl");
+function buildAdminCustomClaims(role: string, permissions: unknown[], isActive: boolean): Record<string, unknown> {
+  if (!isActive) {
+    return {
+      admin: false,
+      superAdmin: false,
+      suspended: true,
+      kycReviewer: false,
+      bookingAdmin: false,
+      supportAdmin: false,
+      listingAdmin: false,
+      storeAdmin: false,
+    };
+  }
+  const normalizedRole = String(role || "").toLowerCase();
+  const isSuper = normalizedRole === "super_admin";
+  const perms = new Set(permissions.map((p) => String(p).toUpperCase()));
+  const hasAny = (codes: string[]) => isSuper || perms.has("ALL_ACCESS") || codes.some((c) => perms.has(c));
+
+  return {
+    admin: true,
+    superAdmin: isSuper,
+    role: normalizedRole,
+    suspended: false,
+    banned: false,
+    kycReviewer: hasAny(["OWNERS_VERIFY", "OWNERS_VIEW", "APPROVE_KYC", "RE_KYC", "REQUEST_RE_KYC"]),
+    bookingAdmin: hasAny(["BOOKINGS_VIEW", "BOOKINGS_MANAGE", "MANAGE_BOOKINGS", "OVERRIDE_BOOKING"]),
+    supportAdmin: hasAny(["SUPPORT_VIEW", "SUPPORT_MANAGE", "RESOLVE_DISPUTES", "SUPPORT_TICKETS"]),
+    listingAdmin: hasAny(["LISTINGS_MODERATE", "MODERATE_INVENTORY", "MODERATE_ITEMS"]),
+    storeAdmin: hasAny(["STORES_MANAGE", "MANAGE_VENDORS"]),
+  };
+}
+
+function validateKycDocumentReference(
+  rawStoragePath: unknown,
+  rawLegacyUrl: unknown,
+  expectedUid: string
+): { storagePath: string; legacyImageUrl: string } {
+  const pathCandidate = typeof rawStoragePath === "string" ? rawStoragePath.trim().replace(/^\/+/, "") : "";
+  if (pathCandidate.length > 0) {
+    if (pathCandidate.includes("..") || pathCandidate.startsWith("data:") || pathCandidate.startsWith("http")) {
+      throw new HttpsError("invalid-argument", "Invalid private KYC storage path.");
+    }
+    const allowedPrefixA = `kyc_documents/${expectedUid}/`;
+    const allowedPrefixB = `kyc/${expectedUid}/`;
+    if (!pathCandidate.startsWith(allowedPrefixA) && !pathCandidate.startsWith(allowedPrefixB)) {
+      throw new HttpsError(
+        "permission-denied",
+        "KYC document path must point to your own private UID-scoped storage folder."
+      );
+    }
+    const fileName = pathCandidate.substring(pathCandidate.lastIndexOf("/") + 1);
+    if (!fileName || fileName.length > 180) {
+      throw new HttpsError("invalid-argument", "Invalid KYC filename.");
+    }
+    return { storagePath: pathCandidate, legacyImageUrl: "" };
+  }
+
+  const cleanUrl = requireNonEmptyString(rawLegacyUrl, "documentImageUrl");
+  if (cleanUrl.startsWith(`kyc_documents/${expectedUid}/`) || cleanUrl.startsWith(`kyc/${expectedUid}/`)) {
+    if (cleanUrl.includes("..")) {
+      throw new HttpsError("invalid-argument", "Invalid private KYC storage path.");
+    }
+    return { storagePath: cleanUrl, legacyImageUrl: "" };
+  }
   if (!cleanUrl.startsWith("https://") && !cleanUrl.startsWith("http://127.0.0.1:") && !cleanUrl.startsWith("http://10.0.2.2:")) {
     throw new HttpsError(
       "invalid-argument",
-      "KYC document image must be uploaded securely to private Cloud Storage (HTTPS URL required; Base64 data URIs are not allowed)."
+      "KYC document must be uploaded to private Cloud Storage (Base64 data URIs are not allowed)."
     );
   }
-  // If using Firebase Storage path URL, confirm it is scoped to private kyc folders and belongs to caller
   if (cleanUrl.includes("/o/")) {
     const decoded = decodeURIComponent(cleanUrl);
     if (!decoded.includes(`kyc_documents/${expectedUid}/`) && !decoded.includes(`kyc/${expectedUid}/`)) {
@@ -2293,7 +2366,7 @@ function validateKycImageUrl(rawUrl: unknown, expectedUid: string): string {
       );
     }
   }
-  return cleanUrl;
+  return { storagePath: "", legacyImageUrl: cleanUrl };
 }
 
 async function checkUnresolvedObligations(uid: string): Promise<string[]> {
@@ -2512,7 +2585,17 @@ export const submitKyc = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, async (r
     data.documentType,
     data.documentNumber
   );
-  const imageUrl = validateKycImageUrl(data.documentImageUrl, callerUid);
+  const { storagePath, legacyImageUrl } = validateKycDocumentReference(
+    data.storagePath,
+    data.documentImageUrl,
+    callerUid
+  );
+  const rawMime = typeof data.mimeType === "string" ? data.mimeType.trim().toLowerCase() : "image/jpeg";
+  const allowedMimes = ["image/jpeg", "image/jpg", "image/png", "image/webp", "application/pdf"];
+  const mimeType = allowedMimes.includes(rawMime) ? rawMime : "image/jpeg";
+  const fileSizeBytes = typeof data.fileSizeBytes === "number" && data.fileSizeBytes > 0 && data.fileSizeBytes <= 5 * 1024 * 1024
+    ? Math.floor(data.fileSizeBytes)
+    : 0;
   const now = Date.now();
   const submissionId = `kyc_${callerUid}_${now}`;
 
@@ -2523,7 +2606,10 @@ export const submitKyc = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, async (r
     documentType: docType,
     maskedDocumentNumber: maskedNumber,
     documentHash: docHash,
-    documentImageUrl: imageUrl,
+    storagePath,
+    documentImageUrl: legacyImageUrl,
+    mimeType,
+    fileSizeBytes,
     status: "PENDING",
     submittedAt: now,
     updatedAt: now,
@@ -2540,7 +2626,8 @@ export const submitKyc = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, async (r
     kycDocumentNumber: maskedNumber,
     kycDocumentNumberMasked: maskedNumber,
     kycDocumentHash: docHash,
-    kycDocumentImageUrl: imageUrl,
+    kycDocumentStoragePath: storagePath,
+    kycDocumentImageUrl: legacyImageUrl,
     kycSubmissionId: submissionId,
     kycSubmittedTimestamp: now,
     kycRejectionReason: "",
@@ -2567,6 +2654,10 @@ export const submitKyc = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, async (r
     subject: "KYC Verification Documents Received",
     body: `Your ${docType} (${maskedNumber}) submission has been received for compliance verification. Our admin team will review it shortly.`,
     eventType: "KYC_SUBMITTED",
+    relatedEntityType: "KYC",
+    relatedEntityId: callerUid,
+    actionType: "OPEN_KYC_STATUS",
+    targetRole: "CUSTOMER",
     timestamp: now,
     isRead: false,
   });
@@ -2634,7 +2725,12 @@ export const reviewKyc = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, async (r
 
   if (requiredPerm && callerAdmin.role !== "super_admin") {
     const perms = callerAdmin.permissions || [];
-    if (!perms.includes("ALL_ACCESS") && !perms.includes(requiredPerm)) {
+    const hasKycPerm =
+      perms.includes("ALL_ACCESS") ||
+      perms.includes(requiredPerm) ||
+      perms.includes("OWNERS_VERIFY") ||
+      (requiredPerm === "RE_KYC" && perms.includes("REQUEST_RE_KYC"));
+    if (!hasKycPerm) {
       throw new HttpsError("permission-denied", `Missing required admin permission [${requiredPerm}].`);
     }
   }
@@ -2696,7 +2792,11 @@ export const reviewKyc = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, async (r
     body: nextVerified
       ? "Your identity verification (KYC) has been approved by Platform Administration."
       : `KYC status updated to ${nextStatus}. Reason: ${reason}. Please submit updated verification documents in App Settings.`,
-    eventType: notifEvent,
+    eventType: nextVerified ? "KYC_APPROVED" : (nextStatus === "RE_KYC_REQUIRED" ? "RE_KYC" : "KYC_REJECTED"),
+    relatedEntityType: "KYC",
+    relatedEntityId: targetUid,
+    actionType: "OPEN_KYC_STATUS",
+    targetRole: "CUSTOMER",
     timestamp: now,
     isRead: false,
   });
@@ -3212,6 +3312,34 @@ export const createRentalItem = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, a
     reason: `Listing created with moderationStatus=${moderationStatus}`,
   });
 
+  if (moderationStatus === "PENDING_REVIEW") {
+    const evaluation = await evaluateProductListingSubmission({
+      itemId: docRef.id,
+      itemData: itemDoc,
+      ownerData: userData,
+      isAdminSubmitter: isAdmin,
+    });
+    return {
+      success: true,
+      itemId: docRef.id,
+      moderationStatus: evaluation.moderationStatus,
+      moderationDecision: evaluation.decision,
+      moderationReason: evaluation.reason,
+      moderationRecordId: evaluation.moderationRecordId,
+      approvedByAdmin: evaluation.approvedByAdmin,
+      isAvailable: evaluation.isAvailable,
+      availableStock: stock.availableStock,
+      item: {
+        ...itemDoc,
+        approvedByAdmin: evaluation.approvedByAdmin,
+        isAvailable: evaluation.isAvailable,
+        moderationStatus: evaluation.moderationStatus,
+        moderationReason: evaluation.decision === "AUTO_APPROVED" ? "" : evaluation.reason,
+        moderationDecision: evaluation.decision,
+      },
+    };
+  }
+
   return {
     success: true,
     itemId: docRef.id,
@@ -3409,7 +3537,23 @@ export const submitListingForReview = onCall({ enforceAppCheck: ENFORCE_APP_CHEC
     updatedAt: Date.now(),
   });
 
-  return { success: true, itemId, moderationStatus: "PENDING_REVIEW" };
+  const evaluation = await evaluateProductListingSubmission({
+    itemId,
+    itemData: { ...item, id: itemId },
+    ownerData: userData,
+    isAdminSubmitter: false,
+  });
+
+  return {
+    success: true,
+    itemId,
+    moderationStatus: evaluation.moderationStatus,
+    moderationDecision: evaluation.decision,
+    moderationReason: evaluation.reason,
+    moderationRecordId: evaluation.moderationRecordId,
+    approvedByAdmin: evaluation.approvedByAdmin,
+    isAvailable: evaluation.isAvailable,
+  };
 });
 
 // 16. DELETE RENTAL ITEM (BLOCKS IF ACTIVE BOOKINGS EXIST)
@@ -3528,6 +3672,10 @@ export const approveListing = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, asy
     subject: "Listing Approved for Public Marketplace",
     body: `Your listing "${item.title}" has been approved and is now discoverable by borrowers.`,
     eventType: "LISTING_APPROVED",
+    relatedEntityType: "LISTING",
+    relatedEntityId: itemId,
+    actionType: "OPEN_LISTING",
+    targetRole: "RENTER",
     timestamp: now,
     isRead: false,
   });
@@ -3579,6 +3727,10 @@ export const rejectListing = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, asyn
     subject: nextStatus === "CHANGES_REQUESTED" ? "Listing Changes Requested" : "Listing Declined",
     body: `Listing "${item.title}" requires attention (${nextStatus}). Reason: ${reason}`,
     eventType: "LISTING_REJECTED",
+    relatedEntityType: "LISTING",
+    relatedEntityId: itemId,
+    actionType: "OPEN_LISTING_REJECTION",
+    targetRole: "RENTER",
     timestamp: now,
     isRead: false,
   });
@@ -4518,10 +4670,71 @@ export const createRentalBooking = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }
       typeof paymentMethod === "string" && paymentMethod.trim().toUpperCase() === "CASH_ON_DELIVERY"
         ? "CASH_ON_DELIVERY"
         : "ONLINE_ESCROW";
-    const initialStatus =
+    const baseInitialStatus =
       resolvedPaymentMethod === "ONLINE_ESCROW" && requirePaymentBeforeApproval === true
         ? "PENDING_PAYMENT"
         : "PENDING_APPROVAL";
+
+    // Atomic reads of Super Admin global automation config & Owner Auto-Accept settings inside the SAME transaction
+    const [autoConfigSnap, ownerAutoSnap] = await Promise.all([
+      transaction.get(db.collection(PLATFORM_SETTINGS_COLLECTION).doc(AUTOMATION_CONFIG_DOC)),
+      transaction.get(db.collection(OWNER_AUTOMATION_COLLECTION).doc(item.ownerId)),
+    ]);
+    const rawAutoCfg = autoConfigSnap.exists ? autoConfigSnap.data()! : {};
+    const platformAutoCfg: GlobalAutomationConfig = {
+      ...DEFAULT_AUTOMATION_CONFIG,
+      productAutoApprovalEnabled: rawAutoCfg.productAutoApprovalEnabled === true,
+      bookingAutoAcceptPlatformEnabled: rawAutoCfg.bookingAutoAcceptPlatformEnabled !== false,
+      explicitContentDetectionEnabled: rawAutoCfg.explicitContentDetectionEnabled !== false,
+      automaticRejectionEnabled: rawAutoCfg.automaticRejectionEnabled !== false,
+      manualReviewQueueEnabled: rawAutoCfg.manualReviewQueueEnabled !== false,
+      notifyOnAutoDecision: rawAutoCfg.notifyOnAutoDecision !== false,
+    };
+    const rawOwnerAuto = ownerAutoSnap.exists ? ownerAutoSnap.data()! : {};
+    const ownerAutoSettings: OwnerAutoAcceptSettings = {
+      ownerUid: item.ownerId,
+      ...DEFAULT_OWNER_AUTO_ACCEPT_SETTINGS,
+      autoAcceptEnabled: rawOwnerAuto.autoAcceptEnabled === true,
+      eligibleCategories: Array.isArray(rawOwnerAuto.eligibleCategories) ? rawOwnerAuto.eligibleCategories : [],
+      eligibleItemIds: Array.isArray(rawOwnerAuto.eligibleItemIds) ? rawOwnerAuto.eligibleItemIds : [],
+      minRentalHours: typeof rawOwnerAuto.minRentalHours === "number" ? rawOwnerAuto.minRentalHours : 24,
+      maxRentalHours: typeof rawOwnerAuto.maxRentalHours === "number" ? rawOwnerAuto.maxRentalHours : 720,
+      minNoticeHours: typeof rawOwnerAuto.minNoticeHours === "number" ? rawOwnerAuto.minNoticeHours : 0,
+      minRemainingStockBuffer: typeof rawOwnerAuto.minRemainingStockBuffer === "number" ? rawOwnerAuto.minRemainingStockBuffer : 0,
+      allowedDeliveryMethods:
+        Array.isArray(rawOwnerAuto.allowedDeliveryMethods) && rawOwnerAuto.allowedDeliveryMethods.length > 0
+          ? rawOwnerAuto.allowedDeliveryMethods
+          : [...DEFAULT_OWNER_AUTO_ACCEPT_SETTINGS.allowedDeliveryMethods],
+    };
+
+    const resolvedDeliveryMethod = deliveryMethod || "VENDOR_DELIVERY";
+    const autoEval = evaluateBookingAutoAcceptConditions({
+      platformConfig: platformAutoCfg,
+      ownerSettings: ownerAutoSettings,
+      item,
+      ownerData,
+      borrowerData: userData,
+      booking: {
+        takerId: callerUid,
+        ownerId: item.ownerId,
+        itemId: cleanItemId,
+        quantity: requestedQuantity,
+        requestedStartAt: startAt,
+        requestedEndAt: endAt,
+        deliveryMethod: resolvedDeliveryMethod,
+        paymentMethod: resolvedPaymentMethod,
+        // Payment is satisfied immediately ONLY when not waiting on online payment capture
+        paymentSatisfied: baseInitialStatus === "PENDING_APPROVAL",
+        serviceabilityValid: true,
+        pricingValid: pricingSnapshot.grandTotalPaise > 0,
+      },
+      usableStock,
+      overlappingReservedQty: bookedUnits,
+      now,
+    });
+
+    const isAutoAccepted = baseInitialStatus === "PENDING_APPROVAL" && autoEval.eligible;
+    const initialStatus = isAutoAccepted ? "APPROVED_AWAITING_PICKUP" : baseInitialStatus;
     const reservationExpiresAt =
       initialStatus === "PENDING_PAYMENT"
         ? now + DEFAULT_PAYMENT_RESERVATION_TTL_MS
@@ -4547,11 +4760,16 @@ export const createRentalBooking = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }
       pricingSnapshot,
       selectedScope: selectedScope || "CITY_WIDE",
       deliveryPartner: deliveryPartner || null,
-      deliveryMethod: deliveryMethod || "VENDOR_DELIVERY",
+      deliveryMethod: resolvedDeliveryMethod,
       returnMethod: normalizedReturnMethod,
       paymentMethod: resolvedPaymentMethod,
       destinationPinCode: destinationPinCode || null,
       status: initialStatus,
+      approvalMode: isAutoAccepted ? "AUTO" : "MANUAL",
+      autoAcceptEvaluated: autoEval.ownerHadAutoAcceptEnabled,
+      autoAccepted: isAutoAccepted,
+      autoAcceptSkippedReason: !isAutoAccepted && autoEval.ownerHadAutoAcceptEnabled ? autoEval.reason : "",
+      ...(isAutoAccepted ? { approvedAt: now, approvedBy: "SYSTEM_AUTO_ACCEPT" } : {}),
       reservationId: reservationRef.id,
       reservationExpiresAt,
       actualHandoverAt: null,
@@ -4575,7 +4793,8 @@ export const createRentalBooking = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }
       quantity: requestedQuantity,
       startAt,
       endAt,
-      status: "RESERVED",
+      status: isAutoAccepted ? "CONFIRMED" : "RESERVED",
+      ...(isAutoAccepted ? { confirmedAt: now } : {}),
       expiresAt: reservationExpiresAt,
       createdAt: now,
       updatedAt: now,
@@ -4590,16 +4809,20 @@ export const createRentalBooking = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }
       itemId: cleanItemId,
       takerId: callerUid,
       ownerId: item.ownerId,
-      actorUid: callerUid,
-      actorRole: "TAKER",
-      eventType: "BOOKING_CREATED",
+      actorUid: isAutoAccepted ? "SYSTEM_AUTO_ACCEPT" : callerUid,
+      actorRole: isAutoAccepted ? "SYSTEM" : "TAKER",
+      eventType: isAutoAccepted ? "BOOKING_AUTO_ACCEPTED" : "BOOKING_CREATED",
       fromStatus: null,
       toStatus: initialStatus,
-      summary: `Created booking for ${requestedQuantity} unit(s) of "${item.title}" (${initialStatus}).`,
+      summary: isAutoAccepted
+        ? `Automatically accepted booking for ${requestedQuantity} unit(s) of "${item.title}" per owner Auto-Accept rules.`
+        : `Created booking for ${requestedQuantity} unit(s) of "${item.title}" (${initialStatus}).`,
       metadata: {
         paymentMethod: resolvedPaymentMethod,
         reservationExpiresAt,
         grandTotalPaise: pricingSnapshot.grandTotalPaise,
+        autoAccepted: isAutoAccepted,
+        autoAcceptSkippedReason: !isAutoAccepted && autoEval.ownerHadAutoAcceptEnabled ? autoEval.reason : null,
       },
     });
 
@@ -4615,22 +4838,77 @@ export const createRentalBooking = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }
     return bookingData;
   });
 
-  // Dispatch owner notification without sensitive codes
-  if (bookingResult.ownerId) {
+  // Dispatch structured notifications to owner & borrower without sensitive codes
+  if (bookingResult.autoAccepted === true) {
+    const ownerNotif = db.collection("notifications").doc();
+    const borrowerNotif = db.collection("notifications").doc();
+    await Promise.all([
+      bookingResult.ownerId
+        ? ownerNotif.set({
+            id: ownerNotif.id,
+            bookingId: bookingResult.id,
+            recipientUid: bookingResult.ownerId,
+            recipientEmail: bookingResult.ownerEmail || "",
+            subject: `Booking Automatically Accepted: ${bookingResult.itemTitle}`,
+            body: `${bookingResult.takerName}'s request for "${bookingResult.itemTitle}" (${bookingResult.quantity} unit(s)) matched your Auto-Accept rules and inventory was reserved.`,
+            eventType: "BOOKED",
+            relatedEntityType: "BOOKING",
+            relatedEntityId: bookingResult.id,
+            actionType: "OPEN_OWNER_BOOKING",
+            targetRole: "RENTER",
+            timestamp: Date.now(),
+            isRead: false,
+          })
+        : Promise.resolve(),
+      bookingResult.takerId
+        ? borrowerNotif.set({
+            id: borrowerNotif.id,
+            bookingId: bookingResult.id,
+            recipientUid: bookingResult.takerId,
+            recipientEmail: bookingResult.takerEmail || "",
+            subject: `Booking Automatically Approved: ${bookingResult.itemTitle}`,
+            body: `Your rental request for "${bookingResult.itemTitle}" has been automatically accepted and inventory is reserved. Ready for handover.`,
+            eventType: "BOOKING_APPROVED",
+            relatedEntityType: "BOOKING",
+            relatedEntityId: bookingResult.id,
+            actionType: "OPEN_BORROWER_BOOKING",
+            targetRole: "TAKER",
+            timestamp: Date.now(),
+            isRead: false,
+          })
+        : Promise.resolve(),
+    ]);
+  } else if (bookingResult.ownerId) {
+    const skippedNote = bookingResult.autoAcceptSkippedReason
+      ? ` Auto-Accept skipped: ${bookingResult.autoAcceptSkippedReason}`
+      : "";
     const ownerNotif = db.collection("notifications").doc();
     await ownerNotif.set({
       id: ownerNotif.id,
+      bookingId: bookingResult.id,
       recipientUid: bookingResult.ownerId,
       recipientEmail: bookingResult.ownerEmail || "",
-      subject: `New Rental Request: ${bookingResult.itemTitle}`,
-      body: `${bookingResult.takerName} requested to rent "${bookingResult.itemTitle}" (${bookingResult.quantity} unit(s)). Status: ${bookingResult.status}.`,
+      subject: bookingResult.autoAcceptSkippedReason
+        ? `Manual Approval Required: ${bookingResult.itemTitle}`
+        : `New Rental Request: ${bookingResult.itemTitle}`,
+      body: `${bookingResult.takerName} requested to rent "${bookingResult.itemTitle}" (${bookingResult.quantity} unit(s)). Status: ${bookingResult.status}.${skippedNote}`,
       eventType: "BOOKED",
+      relatedEntityType: "BOOKING",
+      relatedEntityId: bookingResult.id,
+      actionType: "OPEN_OWNER_BOOKING",
+      targetRole: "RENTER",
       timestamp: Date.now(),
       isRead: false,
     });
   }
 
-  return { success: true, bookingId: bookingResult.id, booking: bookingResult };
+  return {
+    success: true,
+    bookingId: bookingResult.id,
+    booking: bookingResult,
+    autoAccepted: bookingResult.autoAccepted === true,
+    autoAcceptSkippedReason: bookingResult.autoAcceptSkippedReason || "",
+  };
 });
 
 // 8c. APPROVE RENTAL BOOKING (OWNER / ADMIN AUTHORIZED STATE TRANSITION)
@@ -4688,11 +4966,16 @@ export const approveRentalBooking = onCall({ enforceAppCheck: ENFORCE_APP_CHECK 
   const borrowerNotif = db.collection("notifications").doc();
   await borrowerNotif.set({
     id: borrowerNotif.id,
+    bookingId,
     recipientUid: updated.takerId,
     recipientEmail: updated.takerEmail || "",
     subject: `Booking Approved: ${updated.itemTitle}`,
     body: `Your booking for "${updated.itemTitle}" is approved and awaiting handover. Generate your secure pickup challenge when ready for handover.`,
-    eventType: "APPROVED",
+    eventType: "BOOKING_APPROVED",
+    relatedEntityType: "BOOKING",
+    relatedEntityId: bookingId,
+    actionType: "OPEN_BORROWER_BOOKING",
+    targetRole: "TAKER",
     timestamp: Date.now(),
     isRead: false,
   });
@@ -4781,11 +5064,16 @@ export const declineRentalBooking = onCall({ enforceAppCheck: ENFORCE_APP_CHECK 
   const borrowerNotif = db.collection("notifications").doc();
   await borrowerNotif.set({
     id: borrowerNotif.id,
+    bookingId,
     recipientUid: declined.takerId,
     recipientEmail: declined.takerEmail || "",
     subject: `Booking Declined: ${declined.itemTitle}`,
     body: `Your booking request for "${declined.itemTitle}" was declined. Reason: ${reason}`,
-    eventType: "REJECTED",
+    eventType: "BOOKING_DECLINED",
+    relatedEntityType: "BOOKING",
+    relatedEntityId: bookingId,
+    actionType: "OPEN_BORROWER_BOOKING",
+    targetRole: "TAKER",
     timestamp: Date.now(),
     isRead: false,
   });
@@ -4876,11 +5164,16 @@ export const cancelRentalBooking = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }
   const notif = db.collection("notifications").doc();
   await notif.set({
     id: notif.id,
+    bookingId,
     recipientUid: counterpartyUid,
     recipientEmail: cancelled.takerId === callerUid ? (cancelled.ownerEmail || "") : (cancelled.takerEmail || ""),
     subject: `Booking Cancelled: ${cancelled.itemTitle}`,
     body: `Booking for "${cancelled.itemTitle}" was cancelled. Reason: ${reason}`,
     eventType: "CANCELLED",
+    relatedEntityType: "BOOKING",
+    relatedEntityId: bookingId,
+    actionType: cancelled.takerId === callerUid ? "OPEN_OWNER_BOOKING" : "OPEN_BORROWER_BOOKING",
+    targetRole: cancelled.takerId === callerUid ? "RENTER" : "TAKER",
     timestamp: Date.now(),
     isRead: false,
   });
@@ -5534,7 +5827,7 @@ export const confirmHandover = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, as
 // =========================================================================
 
 // 13. REQUEST RETURN
-export const requestReturn = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, async (request) => {
+export const requestReturn = onCall({ enforceAppCheck: ENFORCE_APP_CHECK, invoker: "public" }, async (request) => {
   const callerUid = requireAuthUid(request);
   const bookingId = requireNonEmptyString(request.data?.bookingId, "bookingId");
   const normalizedMethod = normalizeReturnMethod(request.data?.returnMethod);
@@ -5588,11 +5881,29 @@ export const requestReturn = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, asyn
     updatedAt: now,
   });
 
+  if (booking.ownerId) {
+    await db.collection("notifications").doc(`ret_req_${returnReqRef.id}`).set({
+      id: `ret_req_${returnReqRef.id}`,
+      bookingId,
+      recipientUid: booking.ownerId,
+      recipientEmail: (booking.ownerEmail || "").toString().trim().toLowerCase(),
+      subject: `Return Requested: ${booking.itemTitle || bookingId}`,
+      body: `Borrower requested a ${normalizedMethod.replace(/_/g, " ").toLowerCase()} return for "${booking.itemTitle || "your item"}".`,
+      eventType: "RETURN_REQUESTED",
+      relatedEntityType: "BOOKING",
+      relatedEntityId: bookingId,
+      actionType: "OPEN_RETURN_WORKFLOW",
+      targetRole: "RENTER",
+      timestamp: now,
+      isRead: false,
+    });
+  }
+
   return { success: true, returnRequestId: returnReqRef.id, returnRequest: returnReq };
 });
 
 // 14. APPROVE RETURN REQUEST
-export const approveReturnRequest = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, async (request) => {
+export const approveReturnRequest = onCall({ enforceAppCheck: ENFORCE_APP_CHECK, invoker: "public" }, async (request) => {
   const callerUid = requireAuthUid(request);
   const returnRequestId = requireNonEmptyString(request.data?.returnRequestId, "returnRequestId");
 
@@ -5617,6 +5928,27 @@ export const approveReturnRequest = onCall({ enforceAppCheck: ENFORCE_APP_CHECK 
     status: "APPROVED",
     approvedAt: now,
   });
+
+  if (returnReq.customerId) {
+    const bSnap = await db.collection(BOOKINGS_COLLECTION).doc(returnReq.bookingId).get();
+    const bData = bSnap.data() || {};
+    await db.collection("notifications").doc(`ret_app_${returnRequestId}`).set({
+      id: `ret_app_${returnRequestId}`,
+      bookingId: returnReq.bookingId,
+      recipientUid: returnReq.customerId,
+      recipientEmail: (bData.takerEmail || "").toString().trim().toLowerCase(),
+      subject: `Return Approved: ${bData.itemTitle || returnReq.bookingId}`,
+      body: `Your return request for "${bData.itemTitle || "your rental"}" has been approved by the owner.`,
+      eventType: "RETURN_APPROVED",
+      relatedEntityType: "BOOKING",
+      relatedEntityId: returnReq.bookingId,
+      actionType: "OPEN_RETURN_WORKFLOW",
+      targetRole: "TAKER",
+      timestamp: now,
+      isRead: false,
+    });
+  }
+
   return { success: true, returnRequestId, status: "APPROVED" };
 });
 
@@ -5990,7 +6322,11 @@ export const confirmReturnReceipt = onCall({ enforceAppCheck: ENFORCE_APP_CHECK 
       recipientEmail: bookingResult.takerEmail || "",
       subject: `Return Received: ${bookingResult.itemTitle}`,
       body: `Physical return verified for "${bookingResult.itemTitle}". Pending return inspection before deposit settlement.`,
-      eventType: "RETURN_RECEIVED",
+      eventType: "RETURN_COMPLETED",
+      relatedEntityType: "BOOKING",
+      relatedEntityId: bookingResult.bookingId,
+      actionType: "OPEN_BORROWER_BOOKING",
+      targetRole: "TAKER",
       timestamp: Date.now(),
       isRead: false,
     });
@@ -6176,6 +6512,10 @@ export const submitReturnInspection = onCall({ enforceAppCheck: ENFORCE_APP_CHEC
       ? `Owner submitted inspection (${condition}) proposing ${Math.round(finalClaimPaise / 100)} INR claim. Review or contest in Booking Details.`
       : `Owner confirmed good return condition (${condition}). Ready for security deposit settlement.`,
     eventType: "RETURN_INSPECTED",
+    relatedEntityType: "BOOKING",
+    relatedEntityId: returnReq.bookingId,
+    actionType: "OPEN_RETURN_WORKFLOW",
+    targetRole: "TAKER",
     timestamp: now,
     isRead: false,
   });
@@ -7324,7 +7664,202 @@ function getScopeLogisticsFeePaise(scope: string, item: any): number {
   return (item?.geoScope?.logisticsFeeInr || item?.vendorDeliveryFeeInr || 0) * 100;
 }
 
-export const validateCart = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, async (request) => {
+export const upsertCartItem = onCall({ enforceAppCheck: ENFORCE_APP_CHECK, invoker: "public" }, async (request) => {
+  const callerUid = requireAuthUid(request);
+  const userData = await verifyUserAccountActive(callerUid);
+  const data = request.data || {};
+
+  const itemId = requireNonEmptyString(data.itemId, "itemId").slice(0, 128);
+  const rawQty = Number(data.quantity ?? 1);
+  if (!Number.isInteger(rawQty) || rawQty < 1 || rawQty > 50) {
+    throw new HttpsError("invalid-argument", "Quantity must be an integer between 1 and 50.");
+  }
+
+  const itemSnap = await db.collection(ITEMS_COLLECTION).doc(itemId).get();
+  if (!itemSnap.exists) {
+    throw new HttpsError("not-found", "This rental item no longer exists.");
+  }
+  const item = itemSnap.data()!;
+  const approved = item.approvedByAdmin === true || item.isApprovedByAdmin === true;
+  const modStatus = String(item.moderationStatus || (approved ? "APPROVED" : "PENDING_REVIEW")).toUpperCase();
+  const invStatus = String(item.inventoryStatus || "ACTIVE").toUpperCase();
+  const isAvailable = item.isAvailable !== false && item.available !== false;
+  if (!approved || modStatus !== "APPROVED" || !isAvailable || invStatus !== "ACTIVE") {
+    throw new HttpsError("failed-precondition", "This listing is currently unavailable for rent.");
+  }
+  if (item.ownerId && item.ownerId === callerUid) {
+    throw new HttpsError("failed-precondition", "You cannot add your own rental listing to your cart.");
+  }
+
+  const stock = computeStockBreakdown(item);
+  const availableStock = Math.max(0, stock.availableStock);
+  if (availableStock <= 0) {
+    throw new HttpsError("failed-precondition", "This item is currently out of stock.");
+  }
+
+  const docId = `${callerUid}_${itemId}`;
+  const cartRef = db.collection(CART_ITEMS_COLLECTION).doc(docId);
+  const existingSnap = await cartRef.get();
+  const incrementIfDuplicate = data.incrementIfDuplicate === true;
+  const existingQty = existingSnap.exists ? Number(existingSnap.data()?.quantity || 0) : 0;
+  const finalQty = incrementIfDuplicate && existingQty > 0 ? existingQty + rawQty : rawQty;
+
+  if (finalQty > 50 || finalQty > availableStock) {
+    throw new HttpsError(
+      "failed-precondition",
+      `Only ${availableStock} unit(s) are currently available for "${item.title || itemId}".`
+    );
+  }
+
+  const durationMode = typeof data.durationMode === "string" && data.durationMode.trim()
+    ? data.durationMode.trim().slice(0, 64)
+    : "TWENTY_FOUR_HOUR_PERIODS";
+  const numberOfPeriods = Math.max(1, Math.min(365, Math.floor(Number(data.numberOfPeriods ?? data.periods ?? 1) || 1)));
+  const now = Date.now();
+  const requestedStartAt = typeof data.requestedStartAt === "number" && data.requestedStartAt > 0
+    ? data.requestedStartAt
+    : now;
+  const requestedEndAt = typeof data.requestedEndAt === "number" && data.requestedEndAt > requestedStartAt
+    ? data.requestedEndAt
+    : requestedStartAt + numberOfPeriods * 24 * 60 * 60 * 1000;
+
+  const deliveryMethod = typeof data.deliveryMethod === "string" && data.deliveryMethod.trim()
+    ? data.deliveryMethod.trim().slice(0, 64)
+    : "CUSTOMER_PICKUP";
+  const returnMethod = typeof data.returnMethod === "string" && data.returnMethod.trim()
+    ? data.returnMethod.trim().slice(0, 64)
+    : "CUSTOMER_DROP_OFF";
+  const selectedScope = typeof data.selectedScope === "string" && data.selectedScope.trim()
+    ? data.selectedScope.trim().slice(0, 64)
+    : "HYPER_LOCAL";
+  const deliveryPartner = typeof data.deliveryPartner === "string" && data.deliveryPartner.trim()
+    ? data.deliveryPartner.trim().slice(0, 64)
+    : null;
+  const destinationPinCode = typeof data.destinationPinCode === "string" && data.destinationPinCode.trim()
+    ? data.destinationPinCode.trim().slice(0, 10)
+    : String(userData.pinCode || "").trim().slice(0, 10);
+  const deliveryAddress = typeof data.deliveryAddress === "string"
+    ? data.deliveryAddress.trim().slice(0, 300)
+    : String(userData.address || "").trim().slice(0, 300);
+  const instructions = typeof data.instructions === "string"
+    ? data.instructions.trim().slice(0, 500)
+    : "";
+
+  const imageList = Array.isArray(item.imageUrls) ? item.imageUrls : [];
+  const trustedImageUrl = String(item.imageUrl || imageList[0] || "").slice(0, 2048);
+
+  // Authoritative server-derived pricing & ownership (never trusts client prices or ownerId)
+  const trustedCartLine: Record<string, any> = {
+    id: docId,
+    uid: callerUid,
+    itemId,
+    itemTitle: String(item.title || "Rental Item").slice(0, 200),
+    itemImageUrl: trustedImageUrl,
+    ownerId: String(item.ownerId || "").slice(0, 128),
+    ownerName: String(item.ownerName || "Verified Owner").slice(0, 120),
+    quantity: finalQty,
+    dailyRateInr: Number(item.dailyRateInr || 0),
+    securityDepositInr: Number(item.securityDepositInr || 0),
+    durationMode,
+    numberOfPeriods,
+    requestedStartAt,
+    requestedEndAt,
+    deliveryMethod,
+    returnMethod,
+    selectedScope,
+    deliveryPartner,
+    destinationPinCode,
+    deliveryAddress,
+    instructions,
+    createdAt: existingSnap.exists ? Number(existingSnap.data()?.createdAt || now) : now,
+    updatedAt: now,
+  };
+
+  await cartRef.set(trustedCartLine, { merge: false });
+  return {
+    success: true,
+    cartItemId: docId,
+    cartItem: trustedCartLine,
+    wasUpdated: existingSnap.exists,
+  };
+});
+
+export const updateCartItem = onCall({ enforceAppCheck: ENFORCE_APP_CHECK, invoker: "public" }, async (request) => {
+  const callerUid = requireAuthUid(request);
+  await verifyUserAccountActive(callerUid);
+  const data = request.data || {};
+  const cartItemId = requireNonEmptyString(data.cartItemId, "cartItemId").slice(0, 256);
+
+  const cartRef = db.collection(CART_ITEMS_COLLECTION).doc(cartItemId);
+  const cartSnap = await cartRef.get();
+  if (!cartSnap.exists) {
+    throw new HttpsError("not-found", "Cart item not found.");
+  }
+  const existing = cartSnap.data()!;
+  if (existing.uid !== callerUid) {
+    throw new HttpsError("permission-denied", "You cannot modify another account's cart.");
+  }
+
+  const quantity = Number(data.quantity ?? existing.quantity ?? 1);
+  if (!Number.isInteger(quantity) || quantity < 1 || quantity > 50) {
+    throw new HttpsError("invalid-argument", "Quantity must be an integer between 1 and 50.");
+  }
+
+  const itemSnap = await db.collection(ITEMS_COLLECTION).doc(String(existing.itemId)).get();
+  if (!itemSnap.exists) {
+    throw new HttpsError("failed-precondition", "This rental item is no longer available.");
+  }
+  const item = itemSnap.data()!;
+  const stock = computeStockBreakdown(item);
+  if (quantity > Math.max(0, stock.availableStock)) {
+    throw new HttpsError(
+      "failed-precondition",
+      `Only ${Math.max(0, stock.availableStock)} unit(s) are currently available.`
+    );
+  }
+
+  const numberOfPeriods = Math.max(
+    1,
+    Math.min(365, Math.floor(Number(data.numberOfPeriods ?? existing.numberOfPeriods ?? 1) || 1))
+  );
+  const now = Date.now();
+  const patch: Record<string, any> = {
+    quantity,
+    numberOfPeriods,
+    dailyRateInr: Number(item.dailyRateInr || existing.dailyRateInr || 0),
+    securityDepositInr: Number(item.securityDepositInr || existing.securityDepositInr || 0),
+    updatedAt: now,
+  };
+  if (typeof data.requestedStartAt === "number" && data.requestedStartAt > 0) patch.requestedStartAt = data.requestedStartAt;
+  if (typeof data.requestedEndAt === "number" && data.requestedEndAt > 0) patch.requestedEndAt = data.requestedEndAt;
+  if (typeof data.deliveryMethod === "string" && data.deliveryMethod.trim()) patch.deliveryMethod = data.deliveryMethod.trim().slice(0, 64);
+  if (typeof data.returnMethod === "string" && data.returnMethod.trim()) patch.returnMethod = data.returnMethod.trim().slice(0, 64);
+  if (typeof data.selectedScope === "string" && data.selectedScope.trim()) patch.selectedScope = data.selectedScope.trim().slice(0, 64);
+  if (typeof data.destinationPinCode === "string") patch.destinationPinCode = data.destinationPinCode.trim().slice(0, 10);
+  if (typeof data.deliveryAddress === "string") patch.deliveryAddress = data.deliveryAddress.trim().slice(0, 300);
+  if (typeof data.instructions === "string") patch.instructions = data.instructions.trim().slice(0, 500);
+
+  await cartRef.update(patch);
+  return { success: true, cartItemId, updated: patch };
+});
+
+export const removeCartItem = onCall({ enforceAppCheck: ENFORCE_APP_CHECK, invoker: "public" }, async (request) => {
+  const callerUid = requireAuthUid(request);
+  const cartItemId = requireNonEmptyString(request.data?.cartItemId, "cartItemId").slice(0, 256);
+
+  const cartRef = db.collection(CART_ITEMS_COLLECTION).doc(cartItemId);
+  const cartSnap = await cartRef.get();
+  if (!cartSnap.exists) {
+    return { success: true, deleted: false };
+  }
+  if (cartSnap.data()?.uid !== callerUid) {
+    throw new HttpsError("permission-denied", "You cannot remove items from another account's cart.");
+  }
+  await cartRef.delete();
+  return { success: true, deleted: true, cartItemId };
+});
+
+export const validateCart = onCall({ enforceAppCheck: ENFORCE_APP_CHECK, invoker: "public" }, async (request) => {
   const callerUid = requireAuthUid(request);
   const userData = await verifyUserAccountActive(callerUid);
   const data = request.data || {};
@@ -7973,11 +8508,16 @@ export const createCheckout = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, asy
     const notifRef = db.collection("notifications").doc();
     await notifRef.set({
       id: notifRef.id,
+      bookingId: first.id,
       recipientUid: ownerId,
       recipientEmail: first.ownerEmail || "",
       subject: `New Checkout Booking (${ownerBookings.length} item${ownerBookings.length > 1 ? "s" : ""})`,
       body: `${result.checkout.takerName} submitted booking(s) for ${ownerBookings.map((b) => `"${b.itemTitle}"`).join(", ")}.`,
       eventType: "BOOKED",
+      relatedEntityType: "BOOKING",
+      relatedEntityId: first.id,
+      actionType: "OPEN_OWNER_BOOKING",
+      targetRole: "RENTER",
       timestamp: Date.now(),
       isRead: false,
     });
@@ -8713,7 +9253,11 @@ export const updateSupportTicket = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }
       recipientEmail: ticket.authorEmail || "",
       subject: `Support Ticket ${nextStatus}: ${ticket.subject || ticketId}`,
       body: resolutionNotes || `Your support request status is now ${nextStatus}.`,
-      eventType: "SUPPORT_UPDATE",
+      eventType: "SUPPORT_TICKET_UPDATED",
+      relatedEntityType: "SUPPORT_TICKET",
+      relatedEntityId: ticketId,
+      actionType: "OPEN_SUPPORT_TICKET",
+      targetRole: ticket.authorRole || "TAKER",
       timestamp: now,
       isRead: false,
     }),
@@ -9110,11 +9654,10 @@ export const updateAdminPermissions = onCall({ enforceAppCheck: ENFORCE_APP_CHEC
     { merge: true }
   );
 
-  await auth.setCustomUserClaims(targetUid, {
-    admin: prev.status === "ACTIVE",
-    superAdmin: false,
-    role: nextRole,
-  });
+  await auth.setCustomUserClaims(
+    targetUid,
+    buildAdminCustomClaims(nextRole, sanitizedPermissions, prev.status === "ACTIVE")
+  );
   if (revokeSession) {
     await auth.revokeRefreshTokens(targetUid);
   }
@@ -9292,11 +9835,10 @@ export const inviteAdmin = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, async 
       createdAt: now,
       expiresAt,
     }),
-    auth.setCustomUserClaims(userRecord.uid, {
-      admin: true,
-      superAdmin: false,
-      role,
-    }),
+    auth.setCustomUserClaims(
+      userRecord.uid,
+      buildAdminCustomClaims(role, permissions, true)
+    ),
   ]);
 
   await recordAuditLog(
@@ -9447,6 +9989,7 @@ export {
 export {
   registerFcmToken,
   unregisterFcmToken,
+  markNotificationsRead,
   onNotificationCreated,
   sendBookingNotification,
   sendPaymentNotification,
@@ -9456,6 +9999,20 @@ export {
   processScheduledRentalTasks,
   runScheduledRentalTasksNow,
 } from "./notifications";
+
+// =========================================================================
+// AUTOMATION, EXPLICIT CONTENT MODERATION & BOOKING AUTO-ACCEPT
+// =========================================================================
+export {
+  getAutomationConfig,
+  updateAutomationConfig,
+  getAutomationAuditHistory,
+  getOwnerAutoAcceptSettings,
+  updateOwnerAutoAcceptSettings,
+  submitListingAppeal,
+  getAdminModerationQueue,
+  reviewModerationDecision,
+} from "./automation";
 
 
 

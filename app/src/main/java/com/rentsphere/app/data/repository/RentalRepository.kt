@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.util.Locale
 import java.util.UUID
 import kotlin.random.Random
 
@@ -278,22 +279,94 @@ class RentalRepository(
         awaitClose { registration.remove() }
     }
 
-    /** Real-time stream of notifications dispatched to user */
-    fun observeNotificationsForUser(userEmail: String): Flow<List<EmailNotification>> = callbackFlow {
-        val cleanEmail = userEmail.trim().lowercase()
+    /**
+     * Real-time UID-scoped notification stream for any authenticated account
+     * (email, phone, Google, Borrower, Owner, or Admin).
+     * Uses deployed composite index (recipientUid ASC, timestamp DESC).
+     */
+    fun observeNotificationsForUid(uid: String, limitCount: Long = 50L): Flow<List<EmailNotification>> = callbackFlow {
+        val cleanUid = uid.trim()
+        if (cleanUid.isBlank()) {
+            trySend(emptyList())
+            awaitClose {}
+            return@callbackFlow
+        }
         val registration = notificationsCollection
-            .whereEqualTo("recipientEmail", cleanEmail)
+            .whereEqualTo("recipientUid", cleanUid)
+            .orderBy("timestamp", Query.Direction.DESCENDING)
+            .limit(limitCount)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
+                    Log.e("RentalRepository", "observeNotificationsForUid failed for uid=$cleanUid: ${error.message}", error)
                     trySend(emptyList())
                     return@addSnapshotListener
                 }
                 val list = snapshot?.documents?.mapNotNull { doc ->
                     runCatching { doc.toObject(EmailNotification::class.java)?.copy(id = doc.id) }.getOrNull()
-                }?.sortedByDescending { it.timestamp }.orEmpty()
+                }.orEmpty()
                 trySend(list)
             }
         awaitClose { registration.remove() }
+    }
+
+    /** Cursor-paginated fetch for older notification history belonging to the authenticated UID */
+    suspend fun fetchOlderNotifications(
+        uid: String,
+        beforeTimestamp: Long,
+        pageSize: Long = 25L
+    ): Result<List<EmailNotification>> = runCatching {
+        val cleanUid = uid.trim()
+        require(cleanUid.isNotBlank()) { "Authentication required to load notifications." }
+        val snap = notificationsCollection
+            .whereEqualTo("recipientUid", cleanUid)
+            .whereLessThan("timestamp", beforeTimestamp)
+            .orderBy("timestamp", Query.Direction.DESCENDING)
+            .limit(pageSize)
+            .get()
+            .await()
+        snap.documents.mapNotNull { doc ->
+            runCatching { doc.toObject(EmailNotification::class.java)?.copy(id = doc.id) }.getOrNull()
+        }
+    }
+
+    /** Backward-compatible wrapper routing UID lookups safely */
+    fun observeNotificationsForUser(userUidOrEmail: String): Flow<List<EmailNotification>> {
+        val clean = userUidOrEmail.trim()
+        return if (clean.isNotBlank() && !clean.contains("@") && !clean.startsWith("+")) {
+            observeNotificationsForUid(clean)
+        } else {
+            val uid = FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+            if (uid.isNotBlank()) observeNotificationsForUid(uid) else kotlinx.coroutines.flow.flowOf(emptyList())
+        }
+    }
+
+    /** Fresh single-record lookup for notification deep navigation; returns null when deleted and Failure on permission errors. */
+    suspend fun fetchBookingById(bookingId: String): Result<BookingRequest?> = runCatching {
+        val cleanId = bookingId.trim()
+        if (cleanId.isBlank()) return@runCatching null
+        val snap = bookingsCollection.document(cleanId).get().await()
+        if (!snap.exists()) null else snap.toObject(BookingRequest::class.java)?.copy(id = snap.id)
+    }
+
+    suspend fun fetchItemById(itemId: String): Result<RentalItem?> = runCatching {
+        val cleanId = itemId.trim()
+        if (cleanId.isBlank()) return@runCatching null
+        val snap = itemsCollection.document(cleanId).get().await()
+        if (!snap.exists()) null else parseRentalItemDoc(snap)
+    }
+
+    suspend fun fetchSupportTicketById(ticketId: String): Result<SupportTicket?> = runCatching {
+        val cleanId = ticketId.trim()
+        if (cleanId.isBlank()) return@runCatching null
+        val snap = ticketsCollection.document(cleanId).get().await()
+        if (!snap.exists()) null else snap.toObject(SupportTicket::class.java)?.copy(id = snap.id)
+    }
+
+    suspend fun fetchUserProfileById(uid: String): Result<UserProfile?> = runCatching {
+        val cleanUid = uid.trim()
+        if (cleanUid.isBlank()) return@runCatching null
+        val snap = usersCollection.document(cleanUid).get().await()
+        if (!snap.exists()) null else snap.toObject(UserProfile::class.java)?.copy(uid = snap.id)
     }
 
     // ==========================================
@@ -2073,64 +2146,149 @@ class RentalRepository(
     // FIREBASE STORAGE IMAGE UPLOAD & OPTIMIZATION
     // ==========================================
 
+    data class KycUploadResult(
+        val storagePath: String,
+        val mimeType: String,
+        val sizeBytes: Long
+    )
+
+    companion object {
+        private const val MAX_KYC_UPLOAD_BYTES = 5 * 1024 * 1024 // 5 MB
+        private val ALLOWED_KYC_MIME_TYPES = setOf(
+            "image/jpeg",
+            "image/jpg",
+            "image/png",
+            "image/webp",
+            "application/pdf"
+        )
+    }
+
+    /**
+     * Private, least-privilege KYC document upload:
+     * - Verifies authenticated UID and active Firebase Auth ID token before upload.
+     * - Validates document type, MIME type (JPEG/PNG/WebP/PDF), and size (<= 5 MB).
+     * - Uploads strictly to private UID-scoped path: kyc_documents/{uid}/{docSlug}_{uuid}_{ts}.{ext}.
+     * - Reports live upload progress (0f..1f).
+     * - Never creates or logs public tokenized download URLs.
+     */
+    suspend fun uploadKycDocument(
+        uri: Uri,
+        documentType: String,
+        onProgress: (Float) -> Unit = {}
+    ): Result<KycUploadResult> = runCatching {
+        withContext(Dispatchers.IO) {
+            val appContext = context ?: runCatching { FirebaseApp.getInstance().applicationContext }.getOrNull()
+                ?: throw IllegalStateException("Application context unavailable for KYC upload.")
+
+            val firebaseUser = FirebaseAuth.getInstance().currentUser
+                ?: throw IllegalStateException("Please sign in again before uploading your KYC document.")
+            val currentUid = firebaseUser.uid
+            if (currentUid.isBlank()) {
+                throw IllegalStateException("Authenticated user UID is missing.")
+            }
+
+            // Ensure Firebase Auth ID token is fresh before initiating Storage upload
+            runCatching { firebaseUser.getIdToken(false).await() }
+                .onFailure { throw IllegalStateException("Authentication session expired. Please sign in again.") }
+
+            val normalizedDocType = documentType.trim().lowercase(Locale.US)
+            val docSlug = when {
+                normalizedDocType.contains("aadhaar") -> "aadhaar"
+                normalizedDocType.contains("pan") -> "pan"
+                normalizedDocType.contains("passport") -> "passport"
+                normalizedDocType.contains("driving") || normalizedDocType == "dl" -> "driving_licence"
+                else -> throw IllegalArgumentException("Unsupported document type: $documentType")
+            }
+
+            val resolver = appContext.contentResolver
+            val detectedMime = (resolver.getType(uri) ?: "image/jpeg").trim().lowercase(Locale.US)
+            if (detectedMime !in ALLOWED_KYC_MIME_TYPES) {
+                throw IllegalArgumentException(
+                    "Unsupported file type ($detectedMime). Please upload a JPEG, PNG, WebP image or PDF document."
+                )
+            }
+
+            val (uploadBytes, finalMime, extension) = if (detectedMime == "application/pdf") {
+                val rawPdf = resolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: throw IllegalStateException("Unable to read selected PDF document from device.")
+                if (rawPdf.isEmpty()) {
+                    throw IllegalArgumentException("Selected PDF file is empty.")
+                }
+                if (rawPdf.size > MAX_KYC_UPLOAD_BYTES) {
+                    throw IllegalArgumentException("PDF exceeds the 5 MB maximum upload limit.")
+                }
+                Triple(rawPdf, "application/pdf", "pdf")
+            } else {
+                val compressed = runCatching { compressImage(appContext, uri) }.getOrNull()
+                if (compressed != null && compressed.isNotEmpty() && compressed.size <= MAX_KYC_UPLOAD_BYTES) {
+                    Triple(compressed, "image/jpeg", "jpg")
+                } else {
+                    val rawBytes = resolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: throw IllegalStateException("Unable to read selected image from device.")
+                    if (rawBytes.isEmpty()) {
+                        throw IllegalArgumentException("Selected image file is empty.")
+                    }
+                    if (rawBytes.size > MAX_KYC_UPLOAD_BYTES) {
+                        throw IllegalArgumentException("Image exceeds the 5 MB maximum upload limit.")
+                    }
+                    val ext = when (detectedMime) {
+                        "image/png" -> "png"
+                        "image/webp" -> "webp"
+                        else -> "jpg"
+                    }
+                    Triple(rawBytes, detectedMime, ext)
+                }
+            }
+
+            val storagePath = "kyc_documents/$currentUid/${docSlug}_${UUID.randomUUID()}_${System.currentTimeMillis()}.$extension"
+            val metadata = StorageMetadata.Builder()
+                .setContentType(finalMime)
+                .setCustomMetadata("uploadedAt", System.currentTimeMillis().toString())
+                .setCustomMetadata("ownerUid", currentUid)
+                .setCustomMetadata("documentType", docSlug)
+                .build()
+
+            val ref = storage.reference.child(storagePath)
+            onProgress(0.05f)
+            val uploadTask = ref.putBytes(uploadBytes, metadata)
+            uploadTask.addOnProgressListener { snap ->
+                val total = snap.totalByteCount
+                if (total > 0L) {
+                    val pct = (snap.bytesTransferred.toFloat() / total.toFloat()).coerceIn(0.05f, 0.98f)
+                    onProgress(pct)
+                }
+            }
+            uploadTask.await()
+            onProgress(1f)
+
+            Log.d("RentalRepository", "Private KYC document uploaded to $storagePath (${uploadBytes.size} bytes)")
+            KycUploadResult(
+                storagePath = storagePath,
+                mimeType = finalMime,
+                sizeBytes = uploadBytes.size.toLong()
+            )
+        }
+    }
+
+    /**
+     * Authenticated read of a private KYC object directly via Firebase Storage SDK
+     * (enforces storage.rules; never uses unauthenticated public download URLs).
+     */
+    suspend fun loadPrivateKycDocumentBytes(storagePath: String): Result<ByteArray> = runCatching {
+        withContext(Dispatchers.IO) {
+            val cleanPath = storagePath.trim().trimStart('/')
+            require(cleanPath.startsWith("kyc_documents/") || cleanPath.startsWith("kyc/")) {
+                "Invalid private KYC storage path."
+            }
+            storage.reference.child(cleanPath).getBytes(MAX_KYC_UPLOAD_BYTES.toLong()).await()
+        }
+    }
+
     suspend fun uploadImage(uri: Uri, folder: String = "general"): Result<String> = runCatching {
         withContext(Dispatchers.IO) {
             val appContext = context ?: runCatching { FirebaseApp.getInstance().applicationContext }.getOrNull()
 
-            // 1. Compress image to clean, high-performance JPEG bytes (~60-100KB)
-            val imageBytes: ByteArray = if (appContext != null) {
-                runCatching { compressImage(appContext, uri) }.getOrNull()
-                    ?: appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: throw IllegalStateException("Could not read image from device")
-            } else {
-                throw IllegalStateException("Application context unavailable for image upload")
-            }
-
-            val currentUid = FirebaseAuth.getInstance().currentUser?.uid
-                ?: throw IllegalStateException("Authentication required to upload media.")
             val cleanFolder = folder.trim('/').ifBlank { "general" }
-            val fileName = "$cleanFolder/$currentUid/${UUID.randomUUID()}_${System.currentTimeMillis()}.jpg"
-            val metadata = StorageMetadata.Builder()
-                .setContentType("image/jpeg")
-                .setCustomMetadata("uploadedAt", System.currentTimeMillis().toString())
-                .setCustomMetadata("ownerUid", currentUid)
-                .build()
-
-            // 2. Upload directly to confirmed bucket gs://rentsphere-9a9a2.firebasestorage.app
-            val primaryAttempt = runCatching {
-                val ref = storage.reference.child(fileName)
-                ref.putBytes(imageBytes, metadata).await()
-                val downloadUrl = ref.downloadUrl.await().toString()
-                Log.d("RentalRepository", "Successfully uploaded image to $fileName: $downloadUrl")
-                downloadUrl
-            }
-            if (primaryAttempt.isSuccess && primaryAttempt.getOrThrow().isNotBlank()) {
-                return@withContext primaryAttempt.getOrThrow()
-            }
-
-            Log.w("RentalRepository", "Primary storage attempt failed: ${primaryAttempt.exceptionOrNull()?.message}, checking fallbacks")
-
-            // 3. Try alternative standard Firebase Storage bucket formats
-            val candidateBuckets = listOf(
-                "gs://rentsphere-9a9a2.firebasestorage.app",
-                "rentsphere-9a9a2.firebasestorage.app",
-                "gs://rentsphere-9a9a2.appspot.com"
-            )
-            for (bucket in candidateBuckets) {
-                val altAttempt = runCatching {
-                    val altStorage = FirebaseStorage.getInstance(bucket)
-                    val ref = altStorage.reference.child(fileName)
-                    ref.putBytes(imageBytes, metadata).await()
-                    val downloadUrl = ref.downloadUrl.await().toString()
-                    Log.d("RentalRepository", "Successfully uploaded via bucket $bucket: $downloadUrl")
-                    downloadUrl
-                }
-                if (altAttempt.isSuccess && altAttempt.getOrThrow().isNotBlank()) {
-                    return@withContext altAttempt.getOrThrow()
-                }
-            }
-
-            // Never fall back to storing private KYC or evidence documents as Base64 inside Firestore.
             val isSensitiveFolder = cleanFolder.startsWith("kyc") ||
                 cleanFolder == "dispute_evidence" ||
                 cleanFolder == "damage_claims" ||
@@ -2139,6 +2297,55 @@ class RentalRepository(
                 cleanFolder == "return_proofs" ||
                 cleanFolder == "booking_condition" ||
                 cleanFolder == "support_attachments"
+
+            // 1. Compress image to clean JPEG bytes (~60-200KB) and enforce 5 MB ceiling
+            val imageBytes: ByteArray = if (appContext != null) {
+                runCatching { compressImage(appContext, uri) }.getOrNull()
+                    ?: appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: throw IllegalStateException("Could not read image from device")
+            } else {
+                throw IllegalStateException("Application context unavailable for image upload")
+            }
+            if (imageBytes.isEmpty()) {
+                throw IllegalArgumentException("Selected file is empty.")
+            }
+            if (imageBytes.size > MAX_KYC_UPLOAD_BYTES) {
+                throw IllegalArgumentException("File exceeds the 5 MB upload limit.")
+            }
+
+            val firebaseUser = FirebaseAuth.getInstance().currentUser
+                ?: throw IllegalStateException("Authentication required to upload media.")
+            val currentUid = firebaseUser.uid
+            val fileName = "$cleanFolder/$currentUid/${UUID.randomUUID()}_${System.currentTimeMillis()}.jpg"
+            val metadata = StorageMetadata.Builder()
+                .setContentType("image/jpeg")
+                .setCustomMetadata("uploadedAt", System.currentTimeMillis().toString())
+                .setCustomMetadata("ownerUid", currentUid)
+                .build()
+
+            // 2. Upload directly to canonical bucket gs://rentsphere-9a9a2.firebasestorage.app
+            val primaryAttempt = runCatching {
+                val ref = storage.reference.child(fileName)
+                ref.putBytes(imageBytes, metadata).await()
+                if (cleanFolder.startsWith("kyc")) {
+                    // Private KYC paths must never expose public download URLs
+                    Log.d("RentalRepository", "Private KYC file stored at $fileName (${imageBytes.size} bytes)")
+                    fileName
+                } else {
+                    val downloadUrl = ref.downloadUrl.await().toString()
+                    if (!isSensitiveFolder) {
+                        Log.d("RentalRepository", "Uploaded media to $fileName")
+                    }
+                    downloadUrl
+                }
+            }
+            if (primaryAttempt.isSuccess && primaryAttempt.getOrThrow().isNotBlank()) {
+                return@withContext primaryAttempt.getOrThrow()
+            }
+
+            Log.w("RentalRepository", "Storage upload failed for $cleanFolder: ${primaryAttempt.exceptionOrNull()?.message}")
+
+            // Never fall back to storing private KYC or evidence documents as Base64 inside Firestore.
             if (isSensitiveFolder) {
                 throw primaryAttempt.exceptionOrNull()
                     ?: IllegalStateException("Secure cloud upload failed for $cleanFolder. Please check connection and retry.")
@@ -2224,23 +2431,34 @@ class RentalRepository(
         userName: String,
         documentType: String,
         documentNumber: String,
-        documentImageUrl: String
+        documentImageUrl: String,
+        mimeType: String = "image/jpeg",
+        fileSizeBytes: Long = 0L
     ): Result<Unit> = runCatching {
         val cleanType = documentType.trim()
         val cleanNumber = documentNumber.trim()
-        val cleanUrl = documentImageUrl.trim()
+        val cleanRef = documentImageUrl.trim()
         require(uid.isNotBlank()) { "Authentication required for KYC submission." }
         require(cleanType.isNotBlank()) { "KYC document type is required." }
         require(cleanNumber.isNotBlank()) { "KYC document number is required." }
-        require(cleanUrl.startsWith("https://") || cleanUrl.startsWith("http://127.0.0.1:") || cleanUrl.startsWith("http://10.0.2.2:")) {
-            "Please upload a clear ID photo to secure Cloud Storage before submitting KYC."
+
+        val isPrivatePath = cleanRef.startsWith("kyc_documents/$uid/") || cleanRef.startsWith("kyc/$uid/")
+        val isLegacyHttps = cleanRef.startsWith("https://") || cleanRef.startsWith("http://127.0.0.1:") || cleanRef.startsWith("http://10.0.2.2:")
+        require(isPrivatePath || isLegacyHttps) {
+            "Please upload a clear ID photo or PDF to your private Cloud Storage folder before submitting KYC."
         }
 
         val payload = hashMapOf<String, Any>(
             "documentType" to cleanType,
             "documentNumber" to cleanNumber,
-            "documentImageUrl" to cleanUrl
+            "mimeType" to mimeType,
+            "fileSizeBytes" to fileSizeBytes
         )
+        if (isPrivatePath) {
+            payload["storagePath"] = cleanRef
+        } else {
+            payload["documentImageUrl"] = cleanRef
+        }
         try {
             val result = functions.getHttpsCallable("submitKyc").call(payload).await()
             val responseMap = result.data as? Map<*, *>
@@ -2387,6 +2605,24 @@ class RentalRepository(
         eventType: String
     ) = dispatchNotification(recipientEmail, subject, body, eventType)
 
+    /** Mark a single notification as read via authenticated recipient-verified Cloud Function */
+    suspend fun markNotificationAsRead(notificationId: String): Result<Unit> = runCatching {
+        val cleanId = notificationId.trim()
+        if (cleanId.isBlank()) return@runCatching
+        functions.getHttpsCallable("markNotificationsRead")
+            .call(hashMapOf("notificationId" to cleanId))
+            .await()
+        Unit
+    }
+
+    /** Mark all unread notifications for the authenticated account as read */
+    suspend fun markAllNotificationsAsRead(): Result<Unit> = runCatching {
+        functions.getHttpsCallable("markNotificationsRead")
+            .call(hashMapOf("markAll" to true))
+            .await()
+        Unit
+    }
+
     /** Delete a specific in-app notification via authenticated Cloud Function (recipient-verified) */
     suspend fun deleteNotification(notificationId: String): Result<Unit> = runCatching {
         val cleanId = notificationId.trim()
@@ -2398,7 +2634,7 @@ class RentalRepository(
     }
 
     /** Clear all in-app notifications for the authenticated user via Cloud Function */
-    suspend fun clearAllNotifications(userEmail: String): Result<Unit> = runCatching {
+    suspend fun clearAllNotifications(userEmail: String = ""): Result<Unit> = runCatching {
         functions.getHttpsCallable("dismissNotifications")
             .call(hashMapOf("clearAll" to true))
             .await()
@@ -2912,38 +3148,45 @@ class RentalRepository(
         deliveryPartner: DeliveryPartner?,
         destinationPinCode: String,
         deliveryAddress: String,
-        instructions: String = ""
+        instructions: String = "",
+        incrementIfDuplicate: Boolean = false
     ): Result<Unit> = runCatching {
-        require(user.uid.isNotBlank()) { "Sign in to add items to your cart." }
+        val currentUid = FirebaseAuth.getInstance().currentUser?.uid.orEmpty().ifBlank { user.uid }
+        require(currentUid.isNotBlank()) { "Sign in to add items to your cart." }
+        require(item.id.isNotBlank()) { "Invalid item reference." }
         require(quantity in 1..50) { "Quantity must be between 1 and 50." }
-        val docId = "${user.uid}_${item.id}"
-        val now = System.currentTimeMillis()
-        val cartLine = CartItem(
-            id = docId,
-            uid = user.uid,
-            itemId = item.id,
-            itemTitle = item.title,
-            itemImageUrl = item.imageUrl.ifBlank { item.imageUrls.firstOrNull().orEmpty() },
-            ownerId = item.ownerId,
-            ownerName = item.ownerName,
-            quantity = quantity,
-            dailyRateInr = item.dailyRateInr,
-            securityDepositInr = item.securityDepositInr,
-            durationMode = durationMode,
-            numberOfPeriods = numberOfPeriods.coerceAtLeast(1),
-            requestedStartAt = requestedStartAt,
-            requestedEndAt = requestedEndAt,
-            deliveryMethod = deliveryMethod,
-            returnMethod = returnMethod,
-            selectedScope = scope.name,
-            deliveryPartner = deliveryPartner?.name,
-            destinationPinCode = destinationPinCode.trim(),
-            deliveryAddress = deliveryAddress.trim(),
-            instructions = instructions.trim(),
-            createdAt = now,
-            updatedAt = now
+
+        val payload = hashMapOf<String, Any>(
+            "itemId" to item.id.trim(),
+            "quantity" to quantity,
+            "durationMode" to durationMode,
+            "numberOfPeriods" to numberOfPeriods.coerceAtLeast(1),
+            "requestedStartAt" to requestedStartAt,
+            "requestedEndAt" to requestedEndAt,
+            "deliveryMethod" to deliveryMethod,
+            "returnMethod" to returnMethod,
+            "selectedScope" to scope.name,
+            "destinationPinCode" to destinationPinCode.trim(),
+            "deliveryAddress" to deliveryAddress.trim(),
+            "instructions" to instructions.trim(),
+            "incrementIfDuplicate" to incrementIfDuplicate
         )
-        db.collection("cartItems").document(docId).set(cartLine).await()
+        if (!deliveryPartner?.name.isNullOrBlank()) {
+            payload["deliveryPartner"] = deliveryPartner!!.name
+        }
+
+        try {
+            functions.getHttpsCallable("upsertCartItem").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Add to Cart",
+                    throwable = fnEx,
+                    targetUid = currentUid,
+                    functionName = "upsertCartItem"
+                ).userFriendlyMessage
+            )
+        }
         Unit
     }
 
@@ -2961,26 +3204,49 @@ class RentalRepository(
         instructions: String = cartItem.instructions
     ): Result<Unit> = runCatching {
         require(quantity in 1..50) { "Quantity must be between 1 and 50." }
-        db.collection("cartItems").document(cartItem.id).update(
-            mapOf(
-                "quantity" to quantity,
-                "numberOfPeriods" to numberOfPeriods.coerceAtLeast(1),
-                "requestedStartAt" to requestedStartAt,
-                "requestedEndAt" to requestedEndAt,
-                "deliveryMethod" to deliveryMethod,
-                "returnMethod" to returnMethod,
-                "selectedScope" to selectedScope,
-                "destinationPinCode" to destinationPinCode.trim(),
-                "deliveryAddress" to deliveryAddress.trim(),
-                "instructions" to instructions.trim(),
-                "updatedAt" to System.currentTimeMillis()
+        val payload = hashMapOf<String, Any>(
+            "cartItemId" to cartItem.id,
+            "quantity" to quantity,
+            "numberOfPeriods" to numberOfPeriods.coerceAtLeast(1),
+            "requestedStartAt" to requestedStartAt,
+            "requestedEndAt" to requestedEndAt,
+            "deliveryMethod" to deliveryMethod,
+            "returnMethod" to returnMethod,
+            "selectedScope" to selectedScope,
+            "destinationPinCode" to destinationPinCode.trim(),
+            "deliveryAddress" to deliveryAddress.trim(),
+            "instructions" to instructions.trim()
+        )
+        try {
+            functions.getHttpsCallable("updateCartItem").call(payload).await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Update Cart Item",
+                    throwable = fnEx,
+                    functionName = "updateCartItem"
+                ).userFriendlyMessage
             )
-        ).await()
+        }
         Unit
     }
 
     suspend fun removeFromCart(cartItemId: String): Result<Unit> = runCatching {
-        db.collection("cartItems").document(cartItemId).delete().await()
+        val cleanId = cartItemId.trim()
+        require(cleanId.isNotBlank()) { "Cart item ID is required." }
+        try {
+            functions.getHttpsCallable("removeCartItem")
+                .call(hashMapOf("cartItemId" to cleanId))
+                .await()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Remove Cart Item",
+                    throwable = fnEx,
+                    functionName = "removeCartItem"
+                ).userFriendlyMessage
+            )
+        }
         Unit
     }
 
@@ -3922,5 +4188,177 @@ class RentalRepository(
         }
         @Suppress("UNCHECKED_CAST")
         res.data as? Map<String, Any> ?: emptyMap()
+    }
+
+    // =========================================================================
+    // AUTOMATION, EXPLICIT CONTENT MODERATION & OWNER BOOKING AUTO-ACCEPT
+    // =========================================================================
+
+    @Suppress("UNCHECKED_CAST")
+    suspend fun getAutomationConfigBackend(): Result<GlobalAutomationConfigRecord> = runCatching {
+        val res = functions.getHttpsCallable("getAutomationConfig").call(emptyMap<String, Any>()).await()
+        val data = res.data as? Map<String, Any> ?: emptyMap()
+        val cfg = data["config"] as? Map<String, Any> ?: emptyMap()
+        GlobalAutomationConfigRecord(
+            productAutoApprovalEnabled = cfg["productAutoApprovalEnabled"] as? Boolean ?: false,
+            bookingAutoAcceptPlatformEnabled = cfg["bookingAutoAcceptPlatformEnabled"] as? Boolean ?: true,
+            explicitContentDetectionEnabled = cfg["explicitContentDetectionEnabled"] as? Boolean ?: true,
+            automaticRejectionEnabled = cfg["automaticRejectionEnabled"] as? Boolean ?: true,
+            manualReviewQueueEnabled = cfg["manualReviewQueueEnabled"] as? Boolean ?: true,
+            moderationConfidenceThreshold = (cfg["moderationConfidenceThreshold"] as? Number)?.toDouble() ?: 0.85,
+            notifyOnAutoDecision = cfg["notifyOnAutoDecision"] as? Boolean ?: true,
+            moderationProvider = cfg["moderationProvider"] as? String ?: "GOOGLE_CLOUD_VISION_NL",
+            updatedAt = (cfg["updatedAt"] as? Number)?.toLong() ?: 0L,
+            updatedBy = cfg["updatedBy"] as? String ?: ""
+        )
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    suspend fun updateAutomationConfigBackend(
+        config: GlobalAutomationConfigRecord
+    ): Result<GlobalAutomationConfigRecord> = runCatching {
+        val payload = hashMapOf<String, Any>(
+            "productAutoApprovalEnabled" to config.productAutoApprovalEnabled,
+            "bookingAutoAcceptPlatformEnabled" to config.bookingAutoAcceptPlatformEnabled,
+            "explicitContentDetectionEnabled" to config.explicitContentDetectionEnabled,
+            "automaticRejectionEnabled" to config.automaticRejectionEnabled,
+            "manualReviewQueueEnabled" to config.manualReviewQueueEnabled,
+            "moderationConfidenceThreshold" to config.moderationConfidenceThreshold,
+            "notifyOnAutoDecision" to config.notifyOnAutoDecision,
+            "moderationProvider" to config.moderationProvider
+        )
+        val res = functions.getHttpsCallable("updateAutomationConfig").call(payload).await()
+        val data = res.data as? Map<String, Any> ?: emptyMap()
+        val cfg = data["config"] as? Map<String, Any> ?: emptyMap()
+        config.copy(
+            moderationConfidenceThreshold = (cfg["moderationConfidenceThreshold"] as? Number)?.toDouble()
+                ?: config.moderationConfidenceThreshold,
+            updatedAt = (cfg["updatedAt"] as? Number)?.toLong() ?: System.currentTimeMillis(),
+            updatedBy = cfg["updatedBy"] as? String ?: config.updatedBy
+        )
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    suspend fun getAutomationAuditHistoryBackend(limit: Int = 40): Result<List<AutomationAuditEntry>> = runCatching {
+        val res = functions.getHttpsCallable("getAutomationAuditHistory").call(hashMapOf("limit" to limit)).await()
+        val data = res.data as? Map<String, Any> ?: emptyMap()
+        val list = data["entries"] as? List<Map<String, Any>> ?: emptyList()
+        list.map { e ->
+            AutomationAuditEntry(
+                id = e["id"] as? String ?: "",
+                actorUid = e["actorUid"] as? String ?: "",
+                actorEmail = e["actorEmail"] as? String ?: "",
+                actorRole = e["actorRole"] as? String ?: "",
+                action = e["action"] as? String ?: "",
+                targetId = e["targetId"] as? String ?: "",
+                targetType = e["targetType"] as? String ?: "",
+                summary = e["summary"] as? String ?: "",
+                timestamp = (e["timestamp"] as? Number)?.toLong() ?: 0L
+            )
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    suspend fun getOwnerAutoAcceptSettingsBackend(): Result<OwnerAutoAcceptSettingsRecord> = runCatching {
+        val res = functions.getHttpsCallable("getOwnerAutoAcceptSettings").call(emptyMap<String, Any>()).await()
+        val data = res.data as? Map<String, Any> ?: emptyMap()
+        val s = data["settings"] as? Map<String, Any> ?: emptyMap()
+        val platformAvailable = data["platformAutoAcceptEnabled"] as? Boolean ?: true
+        OwnerAutoAcceptSettingsRecord(
+            ownerUid = s["ownerUid"] as? String ?: "",
+            autoAcceptEnabled = s["autoAcceptEnabled"] as? Boolean ?: false,
+            eligibleCategories = (s["eligibleCategories"] as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList(),
+            eligibleItemIds = (s["eligibleItemIds"] as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList(),
+            minRentalHours = (s["minRentalHours"] as? Number)?.toInt() ?: 24,
+            maxRentalHours = (s["maxRentalHours"] as? Number)?.toInt() ?: 720,
+            minNoticeHours = (s["minNoticeHours"] as? Number)?.toInt() ?: 0,
+            minRemainingStockBuffer = (s["minRemainingStockBuffer"] as? Number)?.toInt() ?: 0,
+            allowedDeliveryMethods = (s["allowedDeliveryMethods"] as? List<*>)?.mapNotNull { it?.toString() }
+                ?.ifEmpty { listOf("CUSTOMER_PICKUP", "VENDOR_DELIVERY", "COURIER_DELIVERY") }
+                ?: listOf("CUSTOMER_PICKUP", "VENDOR_DELIVERY", "COURIER_DELIVERY"),
+            platformAutoAcceptEnabled = platformAvailable,
+            updatedAt = (s["updatedAt"] as? Number)?.toLong() ?: 0L
+        )
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    suspend fun updateOwnerAutoAcceptSettingsBackend(
+        settings: OwnerAutoAcceptSettingsRecord
+    ): Result<OwnerAutoAcceptSettingsRecord> = runCatching {
+        val payload = hashMapOf<String, Any>(
+            "autoAcceptEnabled" to settings.autoAcceptEnabled,
+            "eligibleCategories" to settings.eligibleCategories,
+            "eligibleItemIds" to settings.eligibleItemIds,
+            "minRentalHours" to settings.minRentalHours,
+            "maxRentalHours" to settings.maxRentalHours,
+            "minNoticeHours" to settings.minNoticeHours,
+            "minRemainingStockBuffer" to settings.minRemainingStockBuffer,
+            "allowedDeliveryMethods" to settings.allowedDeliveryMethods
+        )
+        val res = functions.getHttpsCallable("updateOwnerAutoAcceptSettings").call(payload).await()
+        val data = res.data as? Map<String, Any> ?: emptyMap()
+        val s = data["settings"] as? Map<String, Any> ?: emptyMap()
+        settings.copy(
+            autoAcceptEnabled = s["autoAcceptEnabled"] as? Boolean ?: settings.autoAcceptEnabled,
+            updatedAt = (s["updatedAt"] as? Number)?.toLong() ?: System.currentTimeMillis()
+        )
+    }
+
+    suspend fun submitListingAppealBackend(itemId: String, reason: String): Result<Unit> = runCatching {
+        functions.getHttpsCallable("submitListingAppeal")
+            .call(hashMapOf("itemId" to itemId, "reason" to reason.trim()))
+            .await()
+        Unit
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    suspend fun getAdminModerationQueueBackend(bucket: String = "ALL"): Result<List<ModerationQueueRecord>> = runCatching {
+        val res = functions.getHttpsCallable("getAdminModerationQueue")
+            .call(hashMapOf("bucket" to bucket, "limit" to 60))
+            .await()
+        val data = res.data as? Map<String, Any> ?: emptyMap()
+        val records = data["records"] as? List<Map<String, Any>> ?: emptyList()
+        records.map { r ->
+            ModerationQueueRecord(
+                id = r["id"] as? String ?: "",
+                itemId = r["itemId"] as? String ?: "",
+                ownerId = r["ownerId"] as? String ?: "",
+                itemTitle = r["itemTitle"] as? String ?: "",
+                itemCategory = r["itemCategory"] as? String ?: "",
+                imageUrls = (r["imageUrls"] as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList(),
+                decision = r["decision"] as? String ?: "MANUAL_REVIEW",
+                queueBucket = r["queueBucket"] as? String ?: "PENDING",
+                moderationStatus = r["moderationStatus"] as? String ?: "PENDING_REVIEW",
+                classification = r["classification"] as? String ?: "",
+                categoriesFlagged = (r["categoriesFlagged"] as? List<*>)?.mapNotNull { it?.toString() } ?: emptyList(),
+                confidenceScore = (r["confidenceScore"] as? Number)?.toDouble(),
+                provider = r["provider"] as? String ?: "",
+                providerStatus = r["providerStatus"] as? String ?: "",
+                reason = r["reason"] as? String ?: "",
+                appealStatus = r["appealStatus"] as? String ?: "NONE",
+                appealReason = r["appealReason"] as? String ?: "",
+                overriddenByAdmin = r["overriddenByAdmin"] as? Boolean ?: false,
+                reviewReason = r["reviewReason"] as? String ?: "",
+                createdAt = (r["createdAt"] as? Number)?.toLong() ?: 0L,
+                updatedAt = (r["updatedAt"] as? Number)?.toLong() ?: 0L
+            )
+        }
+    }
+
+    suspend fun reviewModerationDecisionBackend(
+        itemId: String,
+        decision: String,
+        reviewReason: String
+    ): Result<Unit> = runCatching {
+        functions.getHttpsCallable("reviewModerationDecision")
+            .call(
+                hashMapOf(
+                    "itemId" to itemId,
+                    "decision" to decision,
+                    "reviewReason" to reviewReason.trim()
+                )
+            )
+            .await()
+        Unit
     }
 }

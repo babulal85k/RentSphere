@@ -59,9 +59,11 @@ fun TakerHomeScreen(
     onRequestEarlyReturn: (BookingRequest, String, String?) -> Unit = { _, _, _ -> },
     onRequestRecentPhoto: (BookingRequest) -> Unit = {},
     onUploadImage: (suspend (Uri, String) -> Result<String>)? = null,
+    onUploadKycDocument: (suspend (Uri, String, (Float) -> Unit) -> Result<RentalRepository.KycUploadResult>)? = null,
     onSubmitReview: (String, Int, String) -> Unit = { _, _, _ -> },
     onSubmitTicket: (String, String, String) -> Unit = { _, _, _ -> },
     onSubmitKyc: (String, String, String) -> Unit = { _, _, _ -> },
+    onSubmitKycResult: (suspend (docType: String, docNumber: String, storagePath: String, mimeType: String, sizeBytes: Long) -> Result<Unit>)? = null,
     onUpdateLocation: (String, String, Double, Double) -> Unit = { _, _, _, _ -> },
     onUpdateProfile: (name: String, phone: String, email: String, city: String, state: String, address: String, bio: String, photoUrl: String) -> Unit = { _, _, _, _, _, _, _, _ -> },
     onUpdateProfileWithPin: ((name: String, phone: String, email: String, city: String, state: String, pinCode: String, district: String, address: String, bio: String, photoUrl: String) -> Unit)? = null,
@@ -76,6 +78,17 @@ fun TakerHomeScreen(
     onDeleteAccount: () -> Unit = {},
     onDeleteNotification: (String) -> Unit = {},
     onClearAllNotifications: () -> Unit = {},
+    onMarkNotificationAsRead: ((String) -> Unit)? = null,
+    onMarkAllNotificationsAsRead: (() -> Unit)? = null,
+    hasOsNotificationPermission: Boolean = true,
+    onRequestNotificationPermission: (() -> Unit)? = null,
+    onLoadOlderNotifications: (suspend (beforeTimestamp: Long) -> Result<List<EmailNotification>>)? = null,
+    pendingNotificationRoute: Pair<String, String>? = null,
+    onConsumeNotificationRoute: (() -> Unit)? = null,
+    pendingNotificationCommand: com.rentsphere.app.ui.common.PendingNotificationCommand? = null,
+    onConsumeNotificationCommand: (() -> Unit)? = null,
+    onOpenNotification: (suspend (EmailNotification) -> com.rentsphere.app.ui.common.NotificationNavDestination.Unavailable?)? = null,
+    onOpenSafeFallback: ((com.rentsphere.app.ui.common.SafeFallbackDestination) -> Unit)? = null,
     currentThemeMode: com.rentsphere.app.ui.theme.AppThemeMode = com.rentsphere.app.ui.theme.LocalThemeMode.current,
     onThemeModeChange: (com.rentsphere.app.ui.theme.AppThemeMode) -> Unit = {},
     currentLanguage: AppLanguage = LocalAppLanguage.current,
@@ -86,6 +99,7 @@ fun TakerHomeScreen(
     checkouts: List<CheckoutOrderRecord> = emptyList(),
     onCalculatePrice: (suspend (itemId: String, durationMode: String, startAt: Long, endAt: Long, periods: Int, deliveryFeePaise: Long, qty: Int) -> Result<ServerPricingBreakdown>)? = null,
     onAddToCart: ((item: RentalItem, quantity: Int, durationMode: String, periods: Int, startMs: Long, endMs: Long, deliveryMethod: String, returnMethod: String, scope: GeoScope, partner: DeliveryPartner?, pinCode: String, address: String, instructions: String) -> Unit)? = null,
+    onAddToCartResult: (suspend (item: RentalItem, quantity: Int, durationMode: String, periods: Int, startMs: Long, endMs: Long, deliveryMethod: String, returnMethod: String, scope: GeoScope, partner: DeliveryPartner?, pinCode: String, address: String, instructions: String) -> Result<Unit>)? = null,
     onUpdateCartQuantity: (CartItem, Int) -> Unit = { _, _ -> },
     onRemoveCartItem: (String) -> Unit = {},
     onValidateCart: (suspend (String) -> Result<ValidatedCartSummary>)? = null,
@@ -415,6 +429,11 @@ fun TakerHomeScreen(
             initialPinCode = customerPinCode,
             onCalculatePrice = onCalculatePrice,
             onAddToCart = onAddToCart?.let { handler ->
+                { qty, mode, periods, startMs, endMs, delivMethod, retMethod, scopeChoice, partner, pin, addr, instr ->
+                    handler(detailItem, qty, mode, periods, startMs, endMs, delivMethod, retMethod, scopeChoice, partner, pin, addr, instr)
+                }
+            },
+            onAddToCartResult = onAddToCartResult?.let { handler ->
                 { qty, mode, periods, startMs, endMs, delivMethod, retMethod, scopeChoice, partner, pin, addr, instr ->
                     handler(detailItem, qty, mode, periods, startMs, endMs, delivMethod, retMethod, scopeChoice, partner, pin, addr, instr)
                 }
@@ -1189,7 +1208,9 @@ fun TakerHomeScreen(
             currentThemeMode = currentThemeMode,
             onThemeModeChange = onThemeModeChange,
             onSubmitKyc = onSubmitKyc,
+            onSubmitKycResult = onSubmitKycResult,
             onUploadImage = onUploadImage,
+            onUploadKycDocument = onUploadKycDocument,
             onUpdateLocation = onUpdateLocation,
             onUpdateProfile = onUpdateProfile,
             onUpdateProfileWithPin = onUpdateProfileWithPin,
@@ -1204,40 +1225,131 @@ fun TakerHomeScreen(
         )
     }
 
+    var focusedSupportTicket by remember { mutableStateOf<SupportTicket?>(null) }
+
     if (showHelp) {
         HelpSupportDialog(
             user = user,
-            onDismiss = { showHelp = false },
+            focusedTicket = focusedSupportTicket,
+            onDismiss = {
+                showHelp = false
+                focusedSupportTicket = null
+            },
             onSubmitTicket = onSubmitTicket
         )
     }
 
-    if (showNotifications) {
-        NotificationHistoryDialog(
-            notifications = notifications,
-            onDismiss = { showNotifications = false },
-            onDeleteNotification = onDeleteNotification,
-            onClearAllNotifications = onClearAllNotifications,
-            onNotificationClick = { notification ->
+    // Structured, role-verified deep navigation from in-app notification or foreground/background FCM tap
+    LaunchedEffect(pendingNotificationCommand?.nonce) {
+        val cmd = pendingNotificationCommand ?: return@LaunchedEffect
+        when (val dest = cmd.destination) {
+            is com.rentsphere.app.ui.common.NotificationNavDestination.OpenBorrowerBooking -> {
                 showNotifications = false
-                val text = "${notification.eventType} ${notification.subject} ${notification.body}".lowercase()
-                when {
-                    "kyc" in text || "verification" in text || "document" in text -> showSettings = true
-                    "ticket" in text || "support" in text || "help" in text -> showHelp = true
-                    "dispute" in text || "arbitration" in text -> {
-                        selectedTab = 2
-                        selectedBookingFilter = "Disputed"
-                    }
+                selectedTab = 2
+                selectedBookingFilter = when (dest.focusSection) {
+                    com.rentsphere.app.ui.common.BookingFocusSection.DISPUTE -> "Disputed"
+                    com.rentsphere.app.ui.common.BookingFocusSection.COMPLETED -> "Completed"
                     else -> {
-                        selectedTab = 2
-                        selectedBookingFilter = when {
-                            "completed" in text || "return" in text -> "Completed"
-                            "pending" in text -> "Pending"
+                        val bStatus = dest.booking?.status
+                        when (bStatus) {
+                            BookingStatus.PENDING_PAYMENT, BookingStatus.PENDING_APPROVAL -> "Pending"
+                            BookingStatus.COMPLETED, BookingStatus.COMPLETED_RETURNED, BookingStatus.CANCELLED, BookingStatus.DECLINED -> "Completed"
+                            BookingStatus.DISPUTED -> "Disputed"
                             else -> "Active"
                         }
                     }
                 }
+                val resolvedBooking = dest.booking ?: userBookings.find { it.id == dest.bookingId }
+                if (resolvedBooking != null) {
+                    detailBookingTarget = resolvedBooking
+                }
+                onConsumeNotificationCommand?.invoke()
             }
+            is com.rentsphere.app.ui.common.NotificationNavDestination.OpenCustomerKyc -> {
+                showNotifications = false
+                showSettings = true
+                onConsumeNotificationCommand?.invoke()
+            }
+            is com.rentsphere.app.ui.common.NotificationNavDestination.OpenSupportTicket -> {
+                if (!dest.isAdminView) {
+                    showNotifications = false
+                    focusedSupportTicket = dest.ticket
+                    showHelp = true
+                    onConsumeNotificationCommand?.invoke()
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    // Legacy pair route compatibility fallback
+    LaunchedEffect(pendingNotificationRoute) {
+        val route = pendingNotificationRoute ?: return@LaunchedEffect
+        if (pendingNotificationCommand == null) {
+            val targetBookingId = route.second
+            if (targetBookingId.isNotBlank()) {
+                selectedTab = 2
+                userBookings.find { it.id == targetBookingId }?.let { detailBookingTarget = it }
+            }
+        }
+        onConsumeNotificationRoute?.invoke()
+    }
+
+    var olderNotifications by remember(user.uid) { mutableStateOf<List<EmailNotification>>(emptyList()) }
+    var isLoadingOlderNotifs by remember { mutableStateOf(false) }
+    var hasMoreNotifs by remember(user.uid, notifications.size) { mutableStateOf(notifications.size >= 50) }
+    val combinedNotifications = remember(notifications, olderNotifications) {
+        (notifications + olderNotifications).distinctBy { it.id }.sortedByDescending { it.timestamp }
+    }
+
+    if (showNotifications) {
+        NotificationHistoryDialog(
+            notifications = combinedNotifications,
+            currentUser = user,
+            onDismiss = { showNotifications = false },
+            onDeleteNotification = onDeleteNotification,
+            onClearAllNotifications = {
+                olderNotifications = emptyList()
+                onClearAllNotifications()
+            },
+            onMarkAsRead = onMarkNotificationAsRead,
+            onMarkAllAsRead = onMarkAllNotificationsAsRead,
+            hasOsNotificationPermission = hasOsNotificationPermission,
+            onRequestNotificationPermission = onRequestNotificationPermission,
+            hasMoreHistory = hasMoreNotifs && onLoadOlderNotifications != null,
+            isLoadingMoreHistory = isLoadingOlderNotifs,
+            onLoadMoreHistory = if (onLoadOlderNotifications != null) {
+                {
+                    val oldestTs = combinedNotifications.minOfOrNull { it.timestamp } ?: System.currentTimeMillis()
+                    scope.launch {
+                        isLoadingOlderNotifs = true
+                        onLoadOlderNotifications(oldestTs)
+                            .onSuccess { page ->
+                                olderNotifications = (olderNotifications + page).distinctBy { it.id }
+                                hasMoreNotifs = page.size >= 25
+                            }
+                        isLoadingOlderNotifs = false
+                    }
+                }
+            } else null,
+            onOpenNotification = onOpenNotification,
+            onOpenSafeFallback = onOpenSafeFallback,
+            onNotificationClick = if (onOpenNotification == null) {
+                { notification ->
+                    val event = notification.eventType.trim().uppercase()
+                    when (event) {
+                        "KYC_SUBMITTED", "KYC_APPROVED", "KYC_REJECTED", "RE_KYC" -> showSettings = true
+                        "SUPPORT_TICKET_UPDATED", "SUPPORT_UPDATE" -> showHelp = true
+                        else -> {
+                            selectedTab = 2
+                            val bid = notification.effectiveEntityId
+                            if (bid.isNotBlank()) {
+                                userBookings.find { it.id == bid }?.let { detailBookingTarget = it }
+                            }
+                        }
+                    }
+                }
+            } else null
         )
     }
 }

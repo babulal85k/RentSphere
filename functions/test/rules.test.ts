@@ -911,41 +911,60 @@ describe("RentSphere Database & Storage Security Rebuild — 56-Test Emulator Su
     await assertFails(uploadBytes(ref(o2Storage, "items/owner_1/hijack.jpg"), jpg, { contentType: "image/jpeg" }));
   });
 
-  it("52. [Mandatory #20] blocks suspended user from uploading to Storage paths", async () => {
-    const suspStorage = testEnv.authenticatedContext("suspended_user").storage();
+  it("52. [Mandatory #20] blocks suspended or banned user from uploading to Storage paths", async () => {
+    const suspStorage = testEnv.authenticatedContext("suspended_user", { suspended: true }).storage();
+    const bannedStorage = testEnv.authenticatedContext("banned_user", { banned: true }).storage();
     const jpg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
     await assertFails(uploadBytes(ref(suspStorage, "items/suspended_user/a.jpg"), jpg, { contentType: "image/jpeg" }));
     await assertFails(uploadBytes(ref(suspStorage, "avatars/suspended_user/a.jpg"), jpg, { contentType: "image/jpeg" }));
     await assertFails(uploadBytes(ref(suspStorage, "kyc_documents/suspended_user/a.jpg"), jpg, { contentType: "image/jpeg" }));
     await assertFails(uploadBytes(ref(suspStorage, "handover/suspended_user/a.jpg"), jpg, { contentType: "image/jpeg" }));
+    await assertFails(uploadBytes(ref(bannedStorage, "kyc_documents/banned_user/a.jpg"), jpg, { contentType: "image/jpeg" }));
   });
 
-  it("53. [Mandatory #12] keeps private KYC documents strictly readable ONLY by owner or active KYC-authorized admin (blocks suspended_admin)", async () => {
+  it("53. [Mandatory #12] keeps private KYC documents strictly readable ONLY by owner or active KYC-authorized admin (blocks suspended_admin & support_admin)", async () => {
     const anonStorage = testEnv.unauthenticatedContext().storage();
     const b1Storage = testEnv.authenticatedContext("borrower_1").storage();
     const b2Storage = testEnv.authenticatedContext("borrower_2").storage();
-    const supAdmStorage = testEnv.authenticatedContext("support_admin", { admin: true }).storage();
-    const suspAdmStorage = testEnv.authenticatedContext("suspended_admin", { admin: true }).storage();
-    const platAdmStorage = testEnv.authenticatedContext("platform_admin_1", { admin: true }).storage();
+    const supAdmStorage = testEnv.authenticatedContext("support_admin", { admin: true, supportAdmin: true, kycReviewer: false }).storage();
+    const suspAdmStorage = testEnv.authenticatedContext("suspended_admin", { admin: true, kycReviewer: true, suspended: true }).storage();
+    const platAdmStorage = testEnv.authenticatedContext("platform_admin_1", { admin: true, kycReviewer: true }).storage();
+    const superAdmStorage = testEnv.authenticatedContext("super_admin_1", { admin: true, superAdmin: true }).storage();
 
     await assertSucceeds(getBytes(ref(b1Storage, "kyc_documents/borrower_1/pan.jpg")));
     await assertSucceeds(getBytes(ref(platAdmStorage, "kyc_documents/borrower_1/pan.jpg")));
+    await assertSucceeds(getBytes(ref(superAdmStorage, "kyc_documents/borrower_1/pan.jpg")));
     await assertFails(getBytes(ref(anonStorage, "kyc_documents/borrower_1/pan.jpg")));
     await assertFails(getBytes(ref(b2Storage, "kyc_documents/borrower_1/pan.jpg")));
     await assertFails(getBytes(ref(supAdmStorage, "kyc_documents/borrower_1/pan.jpg")));
     await assertFails(getBytes(ref(suspAdmStorage, "kyc_documents/borrower_1/pan.jpg")));
   });
 
-  it("54. enforces MIME type, file size (<= 5MB), and create-only immutability on KYC uploads", async () => {
+  it("54. enforces authenticated UID ownership, MIME type, file size (<= 5MB), and create-only immutability on KYC uploads (Aadhaar/PAN/Passport/DL)", async () => {
+    const anonStorage = testEnv.unauthenticatedContext().storage();
     const b1Storage = testEnv.authenticatedContext("borrower_1").storage();
+    const b2Storage = testEnv.authenticatedContext("borrower_2").storage();
+    const validJpg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
     const validPdf = new Uint8Array([37, 80, 68, 70, 45]);
     const oversized = new Uint8Array(5 * 1024 * 1024 + 128);
 
-    await assertSucceeds(uploadBytes(ref(b1Storage, "kyc_documents/borrower_1/aadhaar.pdf"), validPdf, { contentType: "application/pdf" }));
+    // Owner uploading Aadhaar, PAN, Passport, Driving Licence to own UID folder succeeds
+    await assertSucceeds(uploadBytes(ref(b1Storage, "kyc_documents/borrower_1/aadhaar_001.pdf"), validPdf, { contentType: "application/pdf" }));
+    await assertSucceeds(uploadBytes(ref(b1Storage, "kyc_documents/borrower_1/passport_001.jpg"), validJpg, { contentType: "image/jpeg" }));
+    await assertSucceeds(uploadBytes(ref(b1Storage, "kyc_documents/borrower_1/driving_licence_001.png"), validJpg, { contentType: "image/png" }));
+
+    // Unauthenticated upload rejected
+    await assertFails(uploadBytes(ref(anonStorage, "kyc_documents/borrower_1/unauth.jpg"), validJpg, { contentType: "image/jpeg" }));
+    // Cross-user upload rejected (User B writing to User A's private folder)
+    await assertFails(uploadBytes(ref(b2Storage, "kyc_documents/borrower_1/spoof.jpg"), validJpg, { contentType: "image/jpeg" }));
+    // Invalid MIME types rejected
     await assertFails(uploadBytes(ref(b1Storage, "kyc_documents/borrower_1/malware.exe"), validPdf, { contentType: "application/octet-stream" }));
+    await assertFails(uploadBytes(ref(b1Storage, "kyc_documents/borrower_1/xss.svg"), validPdf, { contentType: "image/svg+xml" }));
+    // Oversized (> 5 MB) rejected
     await assertFails(uploadBytes(ref(b1Storage, "kyc_documents/borrower_1/huge.pdf"), oversized, { contentType: "application/pdf" }));
-    // Overwrite & delete of existing KYC file blocked
+    // Overwrite & delete of existing KYC file blocked (even by owner or other user)
     await assertFails(uploadBytes(ref(b1Storage, "kyc_documents/borrower_1/pan.jpg"), validPdf, { contentType: "application/pdf" }));
+    await assertFails(uploadBytes(ref(b2Storage, "kyc_documents/borrower_1/pan.jpg"), validPdf, { contentType: "application/pdf" }));
     await assertFails(deleteObject(ref(b1Storage, "kyc_documents/borrower_1/pan.jpg")));
   });
 
@@ -953,8 +972,8 @@ describe("RentSphere Database & Storage Security Rebuild — 56-Test Emulator Su
     const b1Storage = testEnv.authenticatedContext("borrower_1").storage();
     const b2Storage = testEnv.authenticatedContext("borrower_2").storage();
     const o1Storage = testEnv.authenticatedContext("owner_1").storage();
-    const supAdmStorage = testEnv.authenticatedContext("support_admin", { admin: true }).storage();
-    const platAdmStorage = testEnv.authenticatedContext("platform_admin_1", { admin: true }).storage();
+    const supAdmStorage = testEnv.authenticatedContext("support_admin", { admin: true, supportAdmin: true }).storage();
+    const platAdmStorage = testEnv.authenticatedContext("platform_admin_1", { admin: true, bookingAdmin: true, kycReviewer: true }).storage();
     const jpg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 4, 5, 6]);
 
     // Uploader & authorized admin can read; unrelated authenticated user (borrower_2) is BLOCKED

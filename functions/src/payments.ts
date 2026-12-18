@@ -3,6 +3,7 @@ import { FieldValue } from "firebase-admin/firestore";
 import * as crypto from "crypto";
 import { onCall, onRequest, HttpsError } from "firebase-functions/v2/https";
 import { ENFORCE_APP_CHECK } from "./appCheckConfig";
+import { tryAutoAcceptCapturedBooking } from "./automation";
 
 // Lazy getters so firebase-admin can be initialized by index.ts first
 function getDb() {
@@ -435,13 +436,13 @@ async function applyPaymentCaptureAtomic(params: {
   const db = getDb();
   const paymentRef = db.collection(PAYMENTS_COLLECTION).doc(params.paymentId);
 
-  return await db.runTransaction(async (tx) => {
+  const txResult = await db.runTransaction(async (tx) => {
     const payDoc = await tx.get(paymentRef);
     if (!payDoc.exists) throw new HttpsError("not-found", "Payment record not found.");
     const payment = payDoc.data()!;
 
     if (payment.status === "CAPTURED" || payment.status === "REFUNDED" || payment.status === "PARTIALLY_REFUNDED") {
-      return { alreadyCaptured: true, bookingId: payment.bookingId, paymentId: payment.id };
+      return { alreadyCaptured: true, bookingId: payment.bookingId, bookingIds: [] as string[], paymentId: payment.id };
     }
 
     if (params.capturedAmountPaise !== payment.amountPaise) {
@@ -684,6 +685,14 @@ async function applyPaymentCaptureAtomic(params: {
       capturedAmountPaise: params.capturedAmountPaise,
     };
   });
+
+  if (!txResult.alreadyCaptured && Array.isArray(txResult.bookingIds)) {
+    for (const bId of txResult.bookingIds) {
+      await tryAutoAcceptCapturedBooking(bId).catch(() => {});
+    }
+  }
+
+  return txResult;
 }
 
 // =========================================================================

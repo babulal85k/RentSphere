@@ -158,11 +158,11 @@ service cloud.firestore {
     // =========================================================================
 
     function isOptString(data, field, maxLen) {
-      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
     }
 
     function isOptNumber(data, field) {
-      return !(field in data) || data[field] is number;
+      return !(field in data) || data[field] == null || data[field] is number;
     }
 
     function isValidUserCreate(data, userId) {
@@ -228,25 +228,47 @@ service cloud.firestore {
 
     function isValidCartItem(data) {
       let allowedKeys = [
-        'id', 'uid', 'itemId', 'ownerId', 'ownerName', 'itemTitle', 'imageUrl',
-        'quantity', 'durationMode', 'periods', 'startAt', 'endAt',
-        'deliveryMethod', 'returnMethod', 'scope', 'deliveryPartner',
-        'deliveryPinCode', 'deliveryAddress', 'instructions',
-        'dailyRateInr', 'securityDepositInr', 'createdAt', 'updatedAt'
+        'id', 'uid', 'itemId', 'ownerId', 'ownerName', 'itemTitle',
+        'itemImageUrl', 'imageUrl',
+        'quantity', 'durationMode',
+        'numberOfPeriods', 'periods',
+        'requestedStartAt', 'startAt',
+        'requestedEndAt', 'endAt',
+        'deliveryMethod', 'returnMethod',
+        'selectedScope', 'scope',
+        'deliveryPartner',
+        'destinationPinCode', 'deliveryPinCode',
+        'deliveryAddress', 'instructions',
+        'dailyRateInr', 'securityDepositInr',
+        'createdAt', 'updatedAt'
       ];
       return data.keys().hasOnly(allowedKeys)
         && data.uid == request.auth.uid
         && data.itemId is string && data.itemId.size() > 0 && data.itemId.size() <= 128
         && data.quantity is int && data.quantity >= 1 && data.quantity <= 50
+        && (!('numberOfPeriods' in data) || (data.numberOfPeriods is int && data.numberOfPeriods >= 1 && data.numberOfPeriods <= 365))
+        && (!('periods' in data) || (data.periods is int && data.periods >= 1 && data.periods <= 365))
+        && isOptNumber(data, 'requestedStartAt')
+        && isOptNumber(data, 'requestedEndAt')
+        && isOptNumber(data, 'startAt')
+        && isOptNumber(data, 'endAt')
+        && isOptNumber(data, 'dailyRateInr')
+        && isOptNumber(data, 'securityDepositInr')
+        && isOptNumber(data, 'createdAt')
+        && isOptNumber(data, 'updatedAt')
+        && isOptString(data, 'id', 256)
         && isOptString(data, 'ownerId', 128)
         && isOptString(data, 'ownerName', 120)
         && isOptString(data, 'itemTitle', 200)
+        && isOptString(data, 'itemImageUrl', 2048)
         && isOptString(data, 'imageUrl', 2048)
         && isOptString(data, 'durationMode', 64)
         && isOptString(data, 'deliveryMethod', 64)
         && isOptString(data, 'returnMethod', 64)
+        && isOptString(data, 'selectedScope', 64)
         && isOptString(data, 'scope', 64)
         && isOptString(data, 'deliveryPartner', 64)
+        && isOptString(data, 'destinationPinCode', 10)
         && isOptString(data, 'deliveryPinCode', 10)
         && isOptString(data, 'deliveryAddress', 300)
         && isOptString(data, 'instructions', 500);
@@ -383,7 +405,11 @@ service cloud.firestore {
 
       allow update: if isActiveUser()
         && resource.data.uid == request.auth.uid
+        && request.resource.data.uid == resource.data.uid
         && request.resource.data.itemId == resource.data.itemId
+        && request.resource.data.get('dailyRateInr', resource.data.get('dailyRateInr', 0)) == resource.data.get('dailyRateInr', 0)
+        && request.resource.data.get('securityDepositInr', resource.data.get('securityDepositInr', 0)) == resource.data.get('securityDepositInr', 0)
+        && request.resource.data.get('ownerId', resource.data.get('ownerId', '')) == resource.data.get('ownerId', '')
         && isValidCartItem(request.resource.data);
 
       allow delete: if isAuthenticated() && resource.data.uid == request.auth.uid;
@@ -549,18 +575,20 @@ service cloud.firestore {
 
     match /notifications/{notificationId} {
       allow read: if isAuthenticated() && (
-        resource.data.get('recipientUid', '') == request.auth.uid ||
-        (request.auth.token.email != null && resource.data.get('recipientEmail', '') == request.auth.token.email) ||
+        resource.data.recipientUid == request.auth.uid ||
+        (request.auth.token.email != null && resource.data.recipientEmail == request.auth.token.email) ||
         hasAnyPermission(['SUPPORT_VIEW', 'SECURITY_AUDIT'])
       );
       allow create, delete: if false; // System creates notifications; dismissals via dismissNotifications callable
       allow update: if isActiveUser()
-        && (
-          resource.data.get('recipientUid', '') == request.auth.uid ||
-          (request.auth.token.email != null && resource.data.get('recipientEmail', '') == request.auth.token.email)
-        )
+        && resource.data.recipientUid == request.auth.uid
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead'])
         && request.resource.data.isRead is bool;
+    }
+
+    match /notificationDeliveryLogs/{logId} {
+      allow read: if hasAnyPermission(['SECURITY_AUDIT', 'VIEW_AUDIT_LOGS']);
+      allow write: if false; // Strictly Cloud Functions delivery failure audit log
     }
 
     match /reviews/{reviewId} {
@@ -595,6 +623,31 @@ service cloud.firestore {
       allow read: if (isAuthenticated() && resource.data.uid == request.auth.uid)
         || isSuperAdmin();
       allow write: if false;
+    }
+
+    // =========================================================================
+    // AUTOMATION, CONTENT MODERATION & OWNER AUTO-ACCEPT SETTINGS
+    // =========================================================================
+
+    match /moderationRecords/{recordId} {
+      allow read: if (isAuthenticated() && resource.data.ownerId == request.auth.uid)
+        || hasAnyPermission(['LISTINGS_VIEW', 'LISTINGS_MODERATE', 'MODERATE_ITEMS']);
+      allow write: if false; // Strictly server-side moderation & admin override functions
+    }
+
+    match /ownerAutomationSettings/{ownerUid} {
+      allow read: if isDocumentOwner(ownerUid)
+        || hasAnyPermission(['BOOKINGS_VIEW', 'CONFIG_VIEW', 'VIEW_DASHBOARD']);
+      allow write: if false; // Strictly backend updateOwnerAutoAcceptSettings callable
+    }
+
+    match /automationAuditLogs/{logId} {
+      allow read: if hasAnyPermission(['SECURITY_AUDIT', 'VIEW_AUDIT_LOGS', 'CONFIG_VIEW']);
+      allow write: if false; // Immutable backend audit trail
+    }
+
+    match /automationRateLimits/{key} {
+      allow read, write: if false; // Strictly backend Admin SDK
     }
 
     // =========================================================================

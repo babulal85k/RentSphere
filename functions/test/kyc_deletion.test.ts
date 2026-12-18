@@ -275,6 +275,46 @@ describe("Phase 5 — Backend KYC Lifecycle, Masking & Account Deletion Suite", 
     expect(reKycRes.body.result.kycVerified).to.equal(false);
   });
 
+  it("supports private UID-scoped storagePath with zero public download URLs and keeps status unchanged on failure before retry", async () => {
+    // 1. Failing attempt (cross-UID storagePath) must NOT change kycStatus to PENDING
+    const badAttempt = await callCallable(
+      "submitKyc",
+      {
+        documentType: "Driving Licence",
+        documentNumber: "KA0120201234567",
+        storagePath: `kyc_documents/${strangerUid}/stolen_dl.jpg`,
+        mimeType: "image/jpeg",
+        fileSizeBytes: 84210,
+      },
+      userToken
+    );
+    expect(badAttempt.status).to.equal(403);
+    const unchangedSnap = await db.collection("users").doc(userUid).get();
+    expect(unchangedSnap.data()?.kycStatus).to.equal("RE_KYC_REQUIRED");
+
+    // 2. Retry with own private UID-scoped storagePath succeeds with zero public download URL
+    const privatePath = `kyc_documents/${userUid}/driving_licence_retry_01.pdf`;
+    const okAttempt = await callCallable(
+      "submitKyc",
+      {
+        documentType: "Driving Licence",
+        documentNumber: "KA0120201234567",
+        storagePath: privatePath,
+        mimeType: "application/pdf",
+        fileSizeBytes: 124000,
+      },
+      userToken
+    );
+    expect(okAttempt.status).to.equal(200);
+    expect(okAttempt.body.result.kycStatus).to.equal("PENDING");
+    expect(okAttempt.body.result.documentType).to.equal("Driving License");
+    expect(okAttempt.body.result.maskedDocumentNumber).to.equal("XXXXXXXXXXX4567");
+
+    const updatedUser = (await db.collection("users").doc(userUid).get()).data()!;
+    expect(updatedUser.kycDocumentStoragePath).to.equal(privatePath);
+    expect(updatedUser.kycDocumentImageUrl).to.equal("");
+  });
+
   it("blocks requestAccountDeletion when active bookings exist and logs BLOCKED_ACTIVE_OBLIGATIONS", async () => {
     const blockedRes = await callCallable(
       "requestAccountDeletion",

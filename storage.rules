@@ -1,27 +1,32 @@
 rules_version = '2';
 
 // =============================================================================
-// RENTSPHERE — PRODUCTION FIREBASE STORAGE SECURITY RULES (REBUILT)
-// Project: rentsphere-9a9a2
+// RENTSPHERE — LEAST-PRIVILEGE FIREBASE STORAGE SECURITY RULES
+// Project: rentsphere-9a9a2 | Bucket: gs://rentsphere-9a9a2.firebasestorage.app
 // =============================================================================
-// Separate least-privilege policies for:
-//   1. User profile images (/avatars/{userId}/{fileName})
-//   2. Product listing & condition images (/items/{ownerId}/{fileName}, /recent_photos/{ownerId}/{fileName})
-//   3. Storefront images (/stores/{ownerId}/{fileName})
-//   4. Private KYC documents (/kyc_documents/{userId}/{fileName}, /kyc/{userId}/{fileName})
-//   5. Booking condition photos (/booking_condition/{userId}/{fileName})
-//   6. Handover evidence (/handover/{userId}/{fileName}, /handover_proofs/{userId}/{fileName})
-//   7. Return evidence (/return_proofs/{userId}/{fileName})
-//   8. Dispute & damage claim evidence (/dispute_evidence/{userId}/{fileName}, /damage_claims/{userId}/{fileName})
-//   9. Support attachments (/support_attachments/{userId}/{fileName})
+// Exact Android upload paths verified from source:
+//   - User profile photos:        /avatars/{userId}/{fileName}
+//   - Product listings:           /items/{ownerId}/{fileName}
+//   - Condition photos:           /recent_photos/{ownerId}/{fileName}
+//   - Storefront branding:        /stores/{ownerId}/{fileName}
+//   - Private KYC documents:      /kyc_documents/{userId}/{fileName}
+//                                 /kyc/{userId}/{fileName}
+//   - Booking condition photos:   /booking_condition/{userId}/{fileName}
+//   - Handover evidence:          /handover/{userId}/{fileName}
+//                                 /handover_proofs/{userId}/{fileName}
+//   - Return evidence:            /return_proofs/{userId}/{fileName}
+//   - Dispute & damage evidence:  /dispute_evidence/{userId}/{fileName}
+//                                 /damage_claims/{userId}/{fileName}
+//   - Support attachments:        /support_attachments/{userId}/{fileName}
 //
-// Security guarantees:
-//   - Suspended/banned users blocked from uploads (isActiveUser)
-//   - Suspended admins with stale claims blocked from reading private files (isActiveAdmin)
-//   - Strict MIME type & file size validation on every upload
-//   - Evidence & KYC paths allow create only (prevents post-submission tampering/deletion)
-//   - Private documents & evidence never publicly readable or readable by unrelated users
-//   - Default deny on all unmatched paths
+// Authorization model:
+//   - Verified Firebase Auth ID token claims (signed strictly by Cloud Functions
+//     Admin SDK) enforce active-user status and scoped admin permissions without
+//     failing on unlinked cross-service Storage->Firestore IAM bindings.
+//   - Users may create private KYC & evidence files ONLY inside their own
+//     UID-scoped directory; overwrites (resource != null) and deletes are denied.
+//   - Private KYC documents are NEVER publicly readable and NEVER accessible by
+//     other users or non-KYC admins.
 // =============================================================================
 
 service firebase.storage {
@@ -32,53 +37,58 @@ service firebase.storage {
     }
 
     function isActiveUser() {
-      return isAuthenticated() && (
-        !firestore.exists(/databases/(default)/documents/users/$(request.auth.uid)) || (
-          firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.get('isBanned', false) != true &&
-          !(firestore.get(/databases/(default)/documents/users/$(request.auth.uid)).data.get('status', 'ACTIVE') in ['SUSPENDED', 'BANNED', 'DELETED', 'INACTIVE'])
-        )
-      );
+      return isAuthenticated()
+        && request.auth.token.get('suspended', false) != true
+        && request.auth.token.get('banned', false) != true;
     }
 
     function isSuperAdmin() {
-      return isAuthenticated() &&
-        (!firestore.exists(/databases/(default)/documents/adminUsers/$(request.auth.uid)) ||
-          firestore.get(/databases/(default)/documents/adminUsers/$(request.auth.uid)).data.status == 'ACTIVE') && (
-        request.auth.token.get('superAdmin', false) == true ||
-        (
-          firestore.exists(/databases/(default)/documents/adminUsers/$(request.auth.uid)) &&
-          firestore.get(/databases/(default)/documents/adminUsers/$(request.auth.uid)).data.status == 'ACTIVE' &&
-          firestore.get(/databases/(default)/documents/adminUsers/$(request.auth.uid)).data.role == 'super_admin'
-        )
-      );
+      return isActiveUser()
+        && request.auth.token.get('superAdmin', false) == true;
     }
 
     function isActiveAdmin() {
-      return isAuthenticated() &&
-        (!firestore.exists(/databases/(default)/documents/adminUsers/$(request.auth.uid)) ||
-          firestore.get(/databases/(default)/documents/adminUsers/$(request.auth.uid)).data.status == 'ACTIVE') && (
-        request.auth.token.get('admin', false) == true ||
-        request.auth.token.get('superAdmin', false) == true ||
-        (
-          firestore.exists(/databases/(default)/documents/adminUsers/$(request.auth.uid)) &&
-          firestore.get(/databases/(default)/documents/adminUsers/$(request.auth.uid)).data.status == 'ACTIVE'
-        )
+      return isActiveUser()
+        && (
+          request.auth.token.get('admin', false) == true ||
+          request.auth.token.get('superAdmin', false) == true
+        );
+    }
+
+    function isAuthorizedKycAdmin() {
+      return isSuperAdmin() || (
+        isActiveAdmin() && request.auth.token.get('kycReviewer', false) == true
       );
     }
 
-    function hasAdminPermission(permissions) {
+    function isAuthorizedBookingAdmin() {
       return isSuperAdmin() || (
-        isActiveAdmin() &&
-        firestore.exists(/databases/(default)/documents/adminUsers/$(request.auth.uid)) &&
-        (
-          firestore.get(/databases/(default)/documents/adminUsers/$(request.auth.uid)).data.get('permissions', []).hasAny(permissions) ||
-          firestore.get(/databases/(default)/documents/adminUsers/$(request.auth.uid)).data.get('permissions', []).hasAny(['ALL_ACCESS'])
-        )
+        isActiveAdmin() && request.auth.token.get('bookingAdmin', false) == true
+      );
+    }
+
+    function isAuthorizedSupportAdmin() {
+      return isSuperAdmin() || (
+        isActiveAdmin() && request.auth.token.get('supportAdmin', false) == true
+      );
+    }
+
+    function isAuthorizedListingAdmin() {
+      return isSuperAdmin() || (
+        isActiveAdmin() && request.auth.token.get('listingAdmin', false) == true
+      );
+    }
+
+    function isAuthorizedStoreAdmin() {
+      return isSuperAdmin() || (
+        isActiveAdmin() && request.auth.token.get('storeAdmin', false) == true
       );
     }
 
     function isValidFileName(fileName) {
-      return fileName.size() >= 1 && fileName.size() <= 180 && !fileName.matches('.*\\.\\..*');
+      return fileName.size() >= 1
+        && fileName.size() <= 180
+        && !fileName.matches('.*\\.\\..*');
     }
 
     function isValidImageUpload(maxSizeBytes) {
@@ -89,7 +99,7 @@ service firebase.storage {
         && request.resource.contentType.matches('image/(jpeg|jpg|png|webp)');
     }
 
-    function isValidDocumentUpload(maxSizeBytes) {
+    function isValidKycDocumentUpload(maxSizeBytes) {
       return request.resource != null
         && request.resource.size > 0
         && request.resource.size <= maxSizeBytes
@@ -110,7 +120,7 @@ service firebase.storage {
       allow delete: if isActiveUser() && request.auth.uid == userId;
     }
 
-    // 2. Product listing & recent condition images (public read; active owner write <= 5 MB)
+    // 2. Product listing & recent condition images (public catalog read; active owner write <= 5 MB)
     match /items/{ownerId}/{fileName} {
       allow read: if true;
       allow create, update: if isActiveUser()
@@ -118,7 +128,7 @@ service firebase.storage {
         && isValidFileName(fileName)
         && isValidImageUpload(5 * 1024 * 1024);
       allow delete: if (isActiveUser() && request.auth.uid == ownerId)
-        || hasAdminPermission(['LISTINGS_MODERATE', 'MODERATE_INVENTORY']);
+        || isAuthorizedListingAdmin();
     }
 
     match /recent_photos/{ownerId}/{fileName} {
@@ -139,7 +149,7 @@ service firebase.storage {
         && isValidFileName(fileName)
         && isValidImageUpload(5 * 1024 * 1024);
       allow delete: if (isActiveUser() && request.auth.uid == ownerId)
-        || hasAdminPermission(['STORES_MANAGE', 'MANAGE_VENDORS']);
+        || isAuthorizedStoreAdmin();
     }
 
     // Legacy non-UID product photos remain readable; direct client writes blocked
@@ -153,44 +163,44 @@ service firebase.storage {
       allow write: if false;
     }
 
-    // 4. Private KYC documents (strictly owner or active KYC-authorized admin; create-only, no overwrites)
+    // 4. Private KYC documents (owner or explicitly authorized KYC admin only; create-only, no overwrite/delete)
     match /kyc_documents/{userId}/{fileName} {
-      allow read: if (isAuthenticated() && request.auth.uid == userId)
-        || hasAdminPermission(['OWNERS_VERIFY', 'OWNERS_VIEW', 'APPROVE_KYC']);
+      allow read: if (isActiveUser() && request.auth.uid == userId)
+        || isAuthorizedKycAdmin();
       allow create: if resource == null
         && isActiveUser()
         && request.auth.uid == userId
         && isValidFileName(fileName)
-        && isValidDocumentUpload(5 * 1024 * 1024);
+        && isValidKycDocumentUpload(5 * 1024 * 1024);
       allow update, delete: if false;
     }
 
     match /kyc/{userId}/{fileName} {
-      allow read: if (isAuthenticated() && request.auth.uid == userId)
-        || hasAdminPermission(['OWNERS_VERIFY', 'OWNERS_VIEW', 'APPROVE_KYC']);
+      allow read: if (isActiveUser() && request.auth.uid == userId)
+        || isAuthorizedKycAdmin();
       allow create: if resource == null
         && isActiveUser()
         && request.auth.uid == userId
         && isValidFileName(fileName)
-        && isValidDocumentUpload(5 * 1024 * 1024);
+        && isValidKycDocumentUpload(5 * 1024 * 1024);
       allow update, delete: if false;
     }
 
-    // Legacy non-UID KYC files strictly locked to active KYC-authorized admins
+    // Legacy non-UID KYC files strictly locked to authorized KYC admins
     match /kyc_documents/{legacyFile} {
-      allow read: if hasAdminPermission(['OWNERS_VERIFY', 'OWNERS_VIEW', 'APPROVE_KYC']);
+      allow read: if isAuthorizedKycAdmin();
       allow write: if false;
     }
 
     match /kyc/{legacyFile} {
-      allow read: if hasAdminPermission(['OWNERS_VERIFY', 'OWNERS_VIEW', 'APPROVE_KYC']);
+      allow read: if isAuthorizedKycAdmin();
       allow write: if false;
     }
 
-    // 5. Booking condition photographs (private: uploader or booking-authorized admin; create-only, no overwrites)
+    // 5. Booking condition photographs (private: uploader or booking admin; create-only, no overwrite/delete)
     match /booking_condition/{userId}/{fileName} {
-      allow read: if (isAuthenticated() && request.auth.uid == userId)
-        || hasAdminPermission(['BOOKINGS_VIEW', 'BOOKINGS_MANAGE', 'MANAGE_BOOKINGS']);
+      allow read: if (isActiveUser() && request.auth.uid == userId)
+        || isAuthorizedBookingAdmin();
       allow create: if resource == null
         && isActiveUser()
         && request.auth.uid == userId
@@ -199,10 +209,11 @@ service firebase.storage {
       allow update, delete: if false;
     }
 
-    // 6. Handover evidence (private: uploader or booking-authorized admin; create-only immutable evidence)
+    // 6. Handover evidence (private: uploader or booking/support admin; create-only immutable evidence)
     match /handover/{userId}/{fileName} {
-      allow read: if (isAuthenticated() && request.auth.uid == userId)
-        || hasAdminPermission(['BOOKINGS_VIEW', 'BOOKINGS_MANAGE', 'SUPPORT_VIEW', 'MANAGE_BOOKINGS']);
+      allow read: if (isActiveUser() && request.auth.uid == userId)
+        || isAuthorizedBookingAdmin()
+        || isAuthorizedSupportAdmin();
       allow create: if resource == null
         && isActiveUser()
         && request.auth.uid == userId
@@ -212,8 +223,9 @@ service firebase.storage {
     }
 
     match /handover_proofs/{userId}/{fileName} {
-      allow read: if (isAuthenticated() && request.auth.uid == userId)
-        || hasAdminPermission(['BOOKINGS_VIEW', 'BOOKINGS_MANAGE', 'SUPPORT_VIEW', 'MANAGE_BOOKINGS']);
+      allow read: if (isActiveUser() && request.auth.uid == userId)
+        || isAuthorizedBookingAdmin()
+        || isAuthorizedSupportAdmin();
       allow create: if resource == null
         && isActiveUser()
         && request.auth.uid == userId
@@ -222,10 +234,11 @@ service firebase.storage {
       allow update, delete: if false;
     }
 
-    // 7. Return evidence (private: uploader or booking/support-authorized admin; create-only, no overwrites)
+    // 7. Return evidence (private: uploader or booking/support admin; create-only, no overwrite/delete)
     match /return_proofs/{userId}/{fileName} {
-      allow read: if (isAuthenticated() && request.auth.uid == userId)
-        || hasAdminPermission(['BOOKINGS_VIEW', 'BOOKINGS_MANAGE', 'SUPPORT_VIEW', 'MANAGE_BOOKINGS']);
+      allow read: if (isActiveUser() && request.auth.uid == userId)
+        || isAuthorizedBookingAdmin()
+        || isAuthorizedSupportAdmin();
       allow create: if resource == null
         && isActiveUser()
         && request.auth.uid == userId
@@ -234,38 +247,38 @@ service firebase.storage {
       allow update, delete: if false;
     }
 
-    // 8. Dispute & damage claim evidence (private: uploader or support-authorized admin; create-only, no overwrites)
+    // 8. Dispute & damage claim evidence (private: uploader or support admin; create-only, no overwrite/delete)
     match /dispute_evidence/{userId}/{fileName} {
-      allow read: if (isAuthenticated() && request.auth.uid == userId)
-        || hasAdminPermission(['SUPPORT_VIEW', 'SUPPORT_MANAGE', 'RESOLVE_DISPUTES']);
+      allow read: if (isActiveUser() && request.auth.uid == userId)
+        || isAuthorizedSupportAdmin();
       allow create: if resource == null
         && isActiveUser()
         && request.auth.uid == userId
         && isValidFileName(fileName)
-        && isValidDocumentUpload(5 * 1024 * 1024);
+        && isValidKycDocumentUpload(5 * 1024 * 1024);
       allow update, delete: if false;
     }
 
     match /damage_claims/{userId}/{fileName} {
-      allow read: if (isAuthenticated() && request.auth.uid == userId)
-        || hasAdminPermission(['SUPPORT_VIEW', 'SUPPORT_MANAGE', 'RESOLVE_DISPUTES']);
+      allow read: if (isActiveUser() && request.auth.uid == userId)
+        || isAuthorizedSupportAdmin();
       allow create: if resource == null
         && isActiveUser()
         && request.auth.uid == userId
         && isValidFileName(fileName)
-        && isValidDocumentUpload(5 * 1024 * 1024);
+        && isValidKycDocumentUpload(5 * 1024 * 1024);
       allow update, delete: if false;
     }
 
-    // 9. Support ticket attachments (private: uploader or support-authorized admin; create-only, no overwrites)
+    // 9. Support ticket attachments (private: uploader or support admin; create-only, no overwrite/delete)
     match /support_attachments/{userId}/{fileName} {
-      allow read: if (isAuthenticated() && request.auth.uid == userId)
-        || hasAdminPermission(['SUPPORT_VIEW', 'SUPPORT_MANAGE', 'SUPPORT_TICKETS']);
+      allow read: if (isActiveUser() && request.auth.uid == userId)
+        || isAuthorizedSupportAdmin();
       allow create: if resource == null
         && isActiveUser()
         && request.auth.uid == userId
         && isValidFileName(fileName)
-        && isValidDocumentUpload(5 * 1024 * 1024);
+        && isValidKycDocumentUpload(5 * 1024 * 1024);
       allow update, delete: if false;
     }
 

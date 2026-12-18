@@ -79,10 +79,23 @@ async function deliverFcmPushToUid(params: {
   body: string;
   eventType: string;
   bookingId?: string;
-}): Promise<{ attempted: boolean; tokenCount: number; sentCount: number; prunedCount: number }> {
+  relatedEntityType?: string;
+  relatedEntityId?: string;
+  actionType?: string;
+  targetRole?: string;
+  notificationId?: string;
+}): Promise<{
+  attempted: boolean;
+  status: "SENT" | "PARTIAL" | "FAILED" | "NO_TOKENS" | "SUPPRESSED_BY_PREFS";
+  tokenCount: number;
+  sentCount: number;
+  failedCount: number;
+  prunedCount: number;
+  errorMessage?: string;
+}> {
   const db = getDb();
   if (!params.recipientUid) {
-    return { attempted: false, tokenCount: 0, sentCount: 0, prunedCount: 0 };
+    return { attempted: false, status: "NO_TOKENS", tokenCount: 0, sentCount: 0, failedCount: 0, prunedCount: 0 };
   }
 
   const [userDoc, tokensSnap] = await Promise.all([
@@ -96,69 +109,165 @@ async function deliverFcmPushToUid(params: {
   if (userDoc.exists) {
     const prefs = userDoc.data()?.notificationPreferences as Record<string, any> | undefined;
     if (!isNotificationAllowedByPrefs(prefs, params.eventType)) {
-      return { attempted: false, tokenCount: tokensSnap.size, sentCount: 0, prunedCount: 0 };
+      return {
+        attempted: false,
+        status: "SUPPRESSED_BY_PREFS",
+        tokenCount: tokensSnap.size,
+        sentCount: 0,
+        failedCount: 0,
+        prunedCount: 0,
+      };
     }
   }
 
   if (tokensSnap.empty) {
-    return { attempted: false, tokenCount: 0, sentCount: 0, prunedCount: 0 };
+    return { attempted: false, status: "NO_TOKENS", tokenCount: 0, sentCount: 0, failedCount: 0, prunedCount: 0 };
   }
 
   const tokens = tokensSnap.docs.map((d) => String(d.data().token || "")).filter(Boolean);
   if (tokens.length === 0) {
-    return { attempted: false, tokenCount: 0, sentCount: 0, prunedCount: 0 };
+    return { attempted: false, status: "NO_TOKENS", tokenCount: 0, sentCount: 0, failedCount: 0, prunedCount: 0 };
   }
 
-  // In Firebase Functions Emulator, skip external Google FCM RPC while returning accurate token count
+  // In Firebase Functions Emulator, simulate multi-device dispatch while honoring invalid-token markers for tests
   if (process.env.FUNCTIONS_EMULATOR === "true") {
-    return { attempted: true, tokenCount: tokens.length, sentCount: tokens.length, prunedCount: 0 };
+    let prunedCount = 0;
+    let sentCount = 0;
+    let failedCount = 0;
+    const staleDeletes: Promise<any>[] = [];
+    tokensSnap.docs.forEach((docSnap) => {
+      const tok = String(docSnap.data().token || "");
+      if (tok.startsWith("invalid_token_") || tok.includes("EXPIRED_TOKEN")) {
+        prunedCount += 1;
+        failedCount += 1;
+        staleDeletes.push(docSnap.ref.delete());
+      } else {
+        sentCount += 1;
+      }
+    });
+    if (staleDeletes.length > 0) {
+      await Promise.all(staleDeletes);
+    }
+    const status = sentCount === tokens.length ? "SENT" : (sentCount > 0 ? "PARTIAL" : "FAILED");
+    if (failedCount > 0) {
+      await db.collection("notificationDeliveryLogs").add({
+        notificationId: params.notificationId || "",
+        recipientUid: params.recipientUid,
+        eventType: params.eventType,
+        status,
+        tokenCount: tokens.length,
+        sentCount,
+        failedCount,
+        prunedCount,
+        errorMessage: "Pruned invalid/expired FCM token(s)",
+        createdAt: Date.now(),
+      });
+    }
+    return { attempted: true, status, tokenCount: tokens.length, sentCount, failedCount, prunedCount };
   }
 
   const safeTitle = sanitizeNotificationContent(params.title).slice(0, 120);
   const safeBody = sanitizeNotificationContent(params.body).slice(0, 500);
 
-  const response = await admin.messaging().sendEachForMulticast({
-    tokens,
-    notification: {
-      title: safeTitle,
-      body: safeBody,
-    },
-    data: {
-      eventType: params.eventType,
-      bookingId: params.bookingId || "",
-    },
-    android: {
-      priority: "high",
+  try {
+    const response = await admin.messaging().sendEachForMulticast({
+      tokens,
       notification: {
-        channelId: "rentsphere_device_alerts",
+        title: safeTitle,
+        body: safeBody,
       },
-    },
-  });
+      data: {
+        notificationId: params.notificationId || "",
+        title: safeTitle,
+        body: safeBody,
+        eventType: params.eventType,
+        bookingId: params.bookingId || "",
+        relatedEntityType: params.relatedEntityType || "",
+        relatedEntityId: params.relatedEntityId || params.bookingId || "",
+        actionType: params.actionType || "",
+        targetRole: params.targetRole || "",
+      },
+      android: {
+        priority: "high",
+        notification: {
+          channelId: "rentsphere_device_alerts",
+        },
+      },
+    });
 
-  let prunedCount = 0;
-  const staleDeletes: Promise<any>[] = [];
-  response.responses.forEach((resp, idx) => {
-    if (!resp.success) {
-      const code = resp.error?.code || "";
-      if (
-        code === "messaging/registration-token-not-registered" ||
-        code === "messaging/invalid-registration-token"
-      ) {
-        prunedCount += 1;
-        staleDeletes.push(tokensSnap.docs[idx].ref.delete());
+    let prunedCount = 0;
+    const errorCodes: string[] = [];
+    const staleDeletes: Promise<any>[] = [];
+    response.responses.forEach((resp, idx) => {
+      if (!resp.success) {
+        const code = resp.error?.code || "unknown";
+        errorCodes.push(code);
+        if (
+          code === "messaging/registration-token-not-registered" ||
+          code === "messaging/invalid-registration-token"
+        ) {
+          prunedCount += 1;
+          staleDeletes.push(tokensSnap.docs[idx].ref.delete());
+        }
       }
+    });
+    if (staleDeletes.length > 0) {
+      await Promise.all(staleDeletes);
     }
-  });
-  if (staleDeletes.length > 0) {
-    await Promise.all(staleDeletes);
-  }
 
-  return {
-    attempted: true,
-    tokenCount: tokens.length,
-    sentCount: response.successCount,
-    prunedCount,
-  };
+    const failedCount = response.failureCount;
+    const status =
+      failedCount === 0 ? "SENT" : (response.successCount > 0 ? "PARTIAL" : "FAILED");
+
+    if (failedCount > 0) {
+      await db.collection("notificationDeliveryLogs").add({
+        notificationId: params.notificationId || "",
+        recipientUid: params.recipientUid,
+        eventType: params.eventType,
+        status,
+        tokenCount: tokens.length,
+        sentCount: response.successCount,
+        failedCount,
+        prunedCount,
+        errorMessage: errorCodes.slice(0, 5).join(", "),
+        createdAt: Date.now(),
+      });
+    }
+
+    return {
+      attempted: true,
+      status,
+      tokenCount: tokens.length,
+      sentCount: response.successCount,
+      failedCount,
+      prunedCount,
+      ...(errorCodes.length > 0 ? { errorMessage: errorCodes.slice(0, 3).join(", ") } : {}),
+    };
+  } catch (err: any) {
+    const errorMessage = String(err?.message || "FCM dispatch error").slice(0, 300);
+    console.error("FCM multicast dispatch failed:", errorMessage);
+    await db.collection("notificationDeliveryLogs").add({
+      notificationId: params.notificationId || "",
+      recipientUid: params.recipientUid,
+      eventType: params.eventType,
+      status: "FAILED",
+      tokenCount: tokens.length,
+      sentCount: 0,
+      failedCount: tokens.length,
+      prunedCount: 0,
+      errorMessage,
+      createdAt: Date.now(),
+    }).catch(() => {});
+    return {
+      attempted: true,
+      status: "FAILED",
+      tokenCount: tokens.length,
+      sentCount: 0,
+      failedCount: tokens.length,
+      prunedCount: 0,
+      errorMessage,
+    };
+  }
 }
 
 export async function createAndDispatchNotification(params: {
@@ -168,12 +277,18 @@ export async function createAndDispatchNotification(params: {
   body: string;
   eventType: string;
   bookingId?: string;
+  relatedEntityType?: string;
+  relatedEntityId?: string;
+  actionType?: string;
+  targetRole?: string;
   dedupeKey?: string;
 }): Promise<{ created: boolean; notificationId: string; pushResult?: any }> {
   const db = getDb();
   const safeSubject = sanitizeNotificationContent(params.subject).slice(0, 160);
   const safeBody = sanitizeNotificationContent(params.body).slice(0, 1000);
   const now = Date.now();
+  const effectiveEntityId = params.relatedEntityId || params.bookingId || "";
+  const effectiveEntityType = params.relatedEntityType || (params.bookingId ? "BOOKING" : "");
 
   const docRef = params.dedupeKey
     ? db.collection(NOTIFICATIONS_COLLECTION).doc(params.dedupeKey)
@@ -192,6 +307,10 @@ export async function createAndDispatchNotification(params: {
       body: safeBody,
       eventType: params.eventType,
       ...(params.bookingId ? { bookingId: params.bookingId } : {}),
+      ...(effectiveEntityType ? { relatedEntityType: effectiveEntityType } : {}),
+      ...(effectiveEntityId ? { relatedEntityId: effectiveEntityId } : {}),
+      ...(params.actionType ? { actionType: params.actionType } : {}),
+      ...(params.targetRole ? { targetRole: params.targetRole } : {}),
       pushDispatched: true,
       timestamp: now,
       isRead: false,
@@ -209,16 +328,80 @@ export async function createAndDispatchNotification(params: {
     body: safeBody,
     eventType: params.eventType,
     bookingId: params.bookingId,
+    relatedEntityType: effectiveEntityType,
+    relatedEntityId: effectiveEntityId,
+    actionType: params.actionType,
+    targetRole: params.targetRole,
+    notificationId: docRef.id,
   });
+
+  await docRef.update({
+    pushDeliveryStatus: pushResult.status,
+    pushTokenCount: pushResult.tokenCount,
+    pushSentCount: pushResult.sentCount,
+    pushAttemptedAt: Date.now(),
+    ...(pushResult.errorMessage ? { pushError: pushResult.errorMessage } : {}),
+  }).catch(() => {});
 
   return { created: true, notificationId: docRef.id, pushResult };
 }
 
 // =========================================================================
+// 1b. MARK IN-APP NOTIFICATIONS AS READ (RECIPIENT-VERIFIED)
+// =========================================================================
+
+export const markNotificationsRead = onCall({ enforceAppCheck: ENFORCE_APP_CHECK, invoker: "public" }, async (request) => {
+  const callerUid = requireUid(request);
+  const notificationId = typeof request.data?.notificationId === "string"
+    ? request.data.notificationId.trim()
+    : "";
+  const markAll = request.data?.markAll === true;
+
+  if (!markAll && !notificationId) {
+    throw new HttpsError("invalid-argument", "Provide notificationId or markAll=true.");
+  }
+
+  const db = getDb();
+  const now = Date.now();
+
+  if (notificationId) {
+    const ref = db.collection(NOTIFICATIONS_COLLECTION).doc(notificationId);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      return { success: true, updatedCount: 0 };
+    }
+    const n = snap.data()!;
+    if (String(n.recipientUid || "") !== callerUid) {
+      throw new HttpsError("permission-denied", "Cannot mark another user's notification as read.");
+    }
+    if (n.isRead === true) {
+      return { success: true, updatedCount: 0 };
+    }
+    await ref.update({ isRead: true, readAt: now });
+    return { success: true, updatedCount: 1 };
+  }
+
+  const unreadSnap = await db.collection(NOTIFICATIONS_COLLECTION)
+    .where("recipientUid", "==", callerUid)
+    .where("isRead", "==", false)
+    .limit(200)
+    .get();
+
+  if (unreadSnap.empty) {
+    return { success: true, updatedCount: 0 };
+  }
+
+  const batch = db.batch();
+  unreadSnap.docs.forEach((d) => batch.update(d.ref, { isRead: true, readAt: now }));
+  await batch.commit();
+  return { success: true, updatedCount: unreadSnap.size };
+});
+
+// =========================================================================
 // 1. FCM DEVICE TOKEN REGISTRATION & REMOVAL
 // =========================================================================
 
-export const registerFcmToken = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, async (request) => {
+export const registerFcmToken = onCall({ enforceAppCheck: ENFORCE_APP_CHECK, invoker: "public" }, async (request) => {
   const callerUid = requireUid(request);
   const token = typeof request.data?.token === "string" ? request.data.token.trim() : "";
   if (token.length < 20 || token.length > 4096) {
@@ -250,7 +433,7 @@ export const registerFcmToken = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, a
   return { success: true, tokenId: docId, uid: callerUid };
 });
 
-export const unregisterFcmToken = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, async (request) => {
+export const unregisterFcmToken = onCall({ enforceAppCheck: ENFORCE_APP_CHECK, invoker: "public" }, async (request) => {
   const callerUid = requireUid(request);
   const token = typeof request.data?.token === "string" ? request.data.token.trim() : "";
   const clearAll = request.data?.clearAll === true;
@@ -304,13 +487,22 @@ export const onNotificationCreated = onDocumentCreated(
       body: safeBody,
       eventType: String(data.eventType || "GENERAL"),
       bookingId: typeof data.bookingId === "string" ? data.bookingId : undefined,
+      relatedEntityType: typeof data.relatedEntityType === "string" ? data.relatedEntityType : undefined,
+      relatedEntityId: typeof data.relatedEntityId === "string" ? data.relatedEntityId : undefined,
+      actionType: typeof data.actionType === "string" ? data.actionType : undefined,
+      targetRole: typeof data.targetRole === "string" ? data.targetRole : undefined,
+      notificationId: event.params.notificationId,
     });
 
     await event.data?.ref.update({
       subject: safeTitle,
       body: safeBody,
       pushDispatched: true,
+      pushDeliveryStatus: pushResult.status,
       pushTokenCount: pushResult.tokenCount,
+      pushSentCount: pushResult.sentCount,
+      pushAttemptedAt: Date.now(),
+      ...(pushResult.errorMessage ? { pushError: pushResult.errorMessage } : {}),
     });
   }
 );

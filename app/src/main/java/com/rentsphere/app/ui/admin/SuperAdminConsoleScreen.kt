@@ -77,6 +77,19 @@ fun SuperAdminConsoleScreen(
     onUpdateSupportTicket: suspend (ticketId: String, status: String, resolutionNotes: String, assignedAdminUid: String, internalNote: String) -> Result<Map<String, Any>>,
     onDeleteNotification: (String) -> Unit,
     onClearAllNotifications: () -> Unit,
+    onMarkNotificationAsRead: ((String) -> Unit)? = null,
+    onMarkAllNotificationsAsRead: (() -> Unit)? = null,
+    hasOsNotificationPermission: Boolean = true,
+    onRequestNotificationPermission: (() -> Unit)? = null,
+    pendingNotificationCommand: com.rentsphere.app.ui.common.PendingNotificationCommand? = null,
+    onConsumeNotificationCommand: (() -> Unit)? = null,
+    onOpenNotification: (suspend (EmailNotification) -> com.rentsphere.app.ui.common.NotificationNavDestination.Unavailable?)? = null,
+    onOpenSafeFallback: ((com.rentsphere.app.ui.common.SafeFallbackDestination) -> Unit)? = null,
+    onLoadAutomationConfig: (suspend () -> Result<GlobalAutomationConfigRecord>)? = null,
+    onSaveAutomationConfig: (suspend (GlobalAutomationConfigRecord) -> Result<GlobalAutomationConfigRecord>)? = null,
+    onLoadAutomationAuditHistory: (suspend () -> Result<List<AutomationAuditEntry>>)? = null,
+    onLoadModerationQueue: (suspend (bucket: String) -> Result<List<ModerationQueueRecord>>)? = null,
+    onReviewModerationDecision: (suspend (itemId: String, decision: String, reviewReason: String) -> Result<Unit>)? = null,
     onUploadImage: (suspend (Uri, String) -> Result<String>)? = null,
     onUpdateProfile: (name: String, phone: String, email: String, city: String, state: String, address: String, bio: String, photoUrl: String) -> Unit,
     currentThemeMode: AppThemeMode,
@@ -189,12 +202,14 @@ fun SuperAdminConsoleScreen(
             AdminNavItem("users", "Marketplace", "Users & Borrowers", Icons.Rounded.People),
             AdminNavItem("owners", "Marketplace", "Owners & KYC", Icons.Rounded.VerifiedUser, pendingKycUsers.size),
             AdminNavItem("listings", "Marketplace", "Listing Moderation", Icons.Rounded.Inventory2, pendingListingsCount),
+            AdminNavItem("moderation", "Marketplace", "AI Moderation Queue", Icons.Rounded.Policy, pendingListingsCount),
             AdminNavItem("stores", "Marketplace", "Stores", Icons.Rounded.Store),
             AdminNavItem("bookings", "Operations", "Bookings", Icons.Rounded.EventNote),
             AdminNavItem("finance", "Operations", "Payments & Refunds", Icons.Rounded.AccountBalanceWallet),
             AdminNavItem("disputes", "Operations", "Disputes", Icons.Rounded.Gavel, openDisputesCount),
             AdminNavItem("support", "Operations", "Support Tickets", Icons.Rounded.SupportAgent, openTicketsCount),
             AdminNavItem("admins", "Governance", "Admin Directory & RBAC", Icons.Rounded.AdminPanelSettings),
+            AdminNavItem("automation", "Governance", "Automation & Moderation", Icons.Rounded.AutoMode),
             AdminNavItem("config", "Governance", "Platform Configuration", Icons.Rounded.Tune),
             AdminNavItem("security", "Governance", "Audit Logs & Security", Icons.Rounded.Security)
         )
@@ -254,6 +269,20 @@ fun SuperAdminConsoleScreen(
             }
 
             when (selectedNav) {
+                "automation" -> if (onLoadAutomationConfig != null && onSaveAutomationConfig != null && onLoadAutomationAuditHistory != null) {
+                    SuperAdminAutomationPanel(
+                        onLoadConfig = onLoadAutomationConfig,
+                        onSaveConfig = onSaveAutomationConfig,
+                        onLoadAuditHistory = onLoadAutomationAuditHistory
+                    )
+                }
+                "moderation" -> if (onLoadModerationQueue != null && onReviewModerationDecision != null) {
+                    AdminModerationQueuePanel(
+                        canModerate = true,
+                        onLoadQueue = onLoadModerationQueue,
+                        onReviewDecision = onReviewModerationDecision
+                    )
+                }
                 "overview" -> SuperAdminOverviewModule(
                     stats = liveStats,
                     selectedPeriod = selectedPeriod,
@@ -486,12 +515,89 @@ fun SuperAdminConsoleScreen(
         )
     }
 
+    // Structured role-verified notification deep navigation for Super Admin Console
+    LaunchedEffect(pendingNotificationCommand?.nonce) {
+        val cmd = pendingNotificationCommand ?: return@LaunchedEffect
+        when (val dest = cmd.destination) {
+            is com.rentsphere.app.ui.common.NotificationNavDestination.OpenAdminKycReview -> {
+                showNotifications = false
+                selectedNav = "owners"
+                val resolvedUser = dest.targetUser
+                    ?: pendingKycUsers.find { it.uid == dest.targetUid }
+                    ?: allUsers.find { it.uid == dest.targetUid }
+                if (resolvedUser != null) {
+                    searchQuery = resolvedUser.fullName.ifBlank { resolvedUser.uid }
+                    inspectingUser = resolvedUser
+                } else if (dest.targetUid.isNotBlank()) {
+                    searchQuery = dest.targetUid
+                }
+                onConsumeNotificationCommand?.invoke()
+            }
+            is com.rentsphere.app.ui.common.NotificationNavDestination.OpenAdminListingModeration -> {
+                showNotifications = false
+                selectedNav = "listings"
+                val resolvedItem = dest.item ?: allItems.find { it.id == dest.itemId }
+                if (resolvedItem != null) {
+                    searchQuery = resolvedItem.title
+                    selectedDetailItem = resolvedItem
+                } else if (dest.itemId.isNotBlank()) {
+                    searchQuery = dest.itemId
+                }
+                onConsumeNotificationCommand?.invoke()
+            }
+            is com.rentsphere.app.ui.common.NotificationNavDestination.OpenAdminBooking -> {
+                showNotifications = false
+                selectedNav = "bookings"
+                if (dest.bookingId.isNotBlank()) {
+                    searchQuery = dest.bookingId
+                    statusBanner = "Focused booking #${dest.bookingId.take(10)}"
+                }
+                onConsumeNotificationCommand?.invoke()
+            }
+            is com.rentsphere.app.ui.common.NotificationNavDestination.OpenAdminDispute -> {
+                showNotifications = false
+                selectedNav = "disputes"
+                val match = allDisputes.find { it.id == dest.entityId || it.bookingId == dest.entityId }
+                if (match != null) {
+                    arbitratingDispute = match
+                } else if (dest.entityId.isNotBlank()) {
+                    searchQuery = dest.entityId
+                }
+                onConsumeNotificationCommand?.invoke()
+            }
+            is com.rentsphere.app.ui.common.NotificationNavDestination.OpenSupportTicket -> {
+                showNotifications = false
+                selectedNav = "support"
+                val match = dest.ticket ?: supportTickets.find { it.id == dest.ticketId }
+                if (match != null) {
+                    editingTicket = match
+                } else if (dest.ticketId.isNotBlank()) {
+                    searchQuery = dest.ticketId
+                }
+                onConsumeNotificationCommand?.invoke()
+            }
+            is com.rentsphere.app.ui.common.NotificationNavDestination.OpenCustomerKyc -> {
+                showNotifications = false
+                showSettings = true
+                onConsumeNotificationCommand?.invoke()
+            }
+            else -> Unit
+        }
+    }
+
     if (showNotifications) {
         NotificationHistoryDialog(
             notifications = notifications,
+            currentUser = superAdminUser,
             onDismiss = { showNotifications = false },
             onDeleteNotification = onDeleteNotification,
-            onClearAllNotifications = onClearAllNotifications
+            onClearAllNotifications = onClearAllNotifications,
+            onMarkAsRead = onMarkNotificationAsRead,
+            onMarkAllAsRead = onMarkAllNotificationsAsRead,
+            hasOsNotificationPermission = hasOsNotificationPermission,
+            onRequestNotificationPermission = onRequestNotificationPermission,
+            onOpenNotification = onOpenNotification,
+            onOpenSafeFallback = onOpenSafeFallback
         )
     }
 

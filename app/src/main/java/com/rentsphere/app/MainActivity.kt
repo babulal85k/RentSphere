@@ -1,6 +1,7 @@
 package com.rentsphere.app
 
 import android.Manifest
+import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -41,9 +42,28 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
+    private val pendingNotificationRouteState = mutableStateOf<Pair<String, String>?>(null)
+    private val pendingNotificationIntentState =
+        mutableStateOf<com.rentsphere.app.ui.common.NotificationIntentPayload?>(null)
+
+    private fun captureNotificationIntent(intent: Intent?) {
+        val parsed = com.rentsphere.app.ui.common.NotificationNavigationRouter.parseIntentPayload(intent)
+        if (parsed != null) {
+            pendingNotificationIntentState.value = parsed
+            pendingNotificationRouteState.value = parsed.eventType to parsed.effectiveEntityId
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureNotificationIntent(intent)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        captureNotificationIntent(intent)
         DeviceNotificationHelper.initNotificationChannel(applicationContext)
         RazorpayCheckoutManager.preload(applicationContext)
 
@@ -133,9 +153,11 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                     }
                 }.collectAsState(initial = emptyList())
 
-                val notifications by remember(activeUser?.phoneOrEmail) {
-                    if (activeUser != null && activeUser.phoneOrEmail.isNotBlank()) {
-                        rentalRepository.observeNotificationsForUser(activeUser.phoneOrEmail)
+                // UID-scoped real-time notification stream (works identically across email, phone, Google & all roles)
+                val notifications by remember(activeUser?.uid) {
+                    val uid = activeUser?.uid.orEmpty()
+                    if (uid.isNotBlank()) {
+                        rentalRepository.observeNotificationsForUid(uid)
                     } else {
                         flowOf(emptyList())
                     }
@@ -241,9 +263,13 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                 }.collectAsState(initial = emptyList())
 
                 // Permission Request on Android 13+ (API 33+)
+                var hasOsNotificationPermission by remember {
+                    mutableStateOf(DeviceNotificationHelper.hasNotificationPermission(this@MainActivity))
+                }
                 val notificationPermissionLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.RequestPermission()
                 ) { isGranted ->
+                    hasOsNotificationPermission = isGranted || DeviceNotificationHelper.hasNotificationPermission(this@MainActivity)
                     if (isGranted) {
                         scope.launch {
                             snackbarHostState.showSnackbar("Device notifications enabled")
@@ -259,16 +285,14 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                     }
                 }
 
-                // Real-time device notification for newly received rental alerts
-                var lastNotifiedTimestamp by remember { mutableStateOf(System.currentTimeMillis()) }
-                var isInitialNotificationsLoad by remember { mutableStateOf(true) }
+                // Real-time device notification for newly received rental alerts (scoped per UID, deduplicated by alert.id)
+                var lastNotifiedTimestamp by remember(activeUser?.uid) { mutableStateOf(System.currentTimeMillis()) }
+                var isInitialNotificationsLoad by remember(activeUser?.uid) { mutableStateOf(true) }
 
-                LaunchedEffect(notifications) {
+                LaunchedEffect(activeUser?.uid, notifications) {
                     if (isInitialNotificationsLoad) {
-                        if (notifications.isNotEmpty()) {
-                            lastNotifiedTimestamp = notifications.maxOfOrNull { it.timestamp } ?: System.currentTimeMillis()
-                            isInitialNotificationsLoad = false
-                        }
+                        lastNotifiedTimestamp = notifications.maxOfOrNull { it.timestamp } ?: System.currentTimeMillis()
+                        isInitialNotificationsLoad = false
                     } else {
                         val newAlerts = notifications.filter { it.timestamp > lastNotifiedTimestamp }
                         if (newAlerts.isNotEmpty()) {
@@ -277,7 +301,13 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                                     context = this@MainActivity,
                                     title = alert.subject,
                                     body = alert.body,
-                                    eventType = alert.eventType
+                                    eventType = alert.eventType,
+                                    bookingId = alert.bookingId,
+                                    relatedEntityType = alert.relatedEntityType,
+                                    relatedEntityId = alert.effectiveEntityId,
+                                    actionType = alert.actionType,
+                                    targetRole = alert.targetRole,
+                                    notificationKey = alert.id
                                 )
                             }
                             lastNotifiedTimestamp = newAlerts.maxOf { it.timestamp }
@@ -641,6 +671,158 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                                 }
                             }
 
+                            // ================================================================
+                            // CENTRALIZED ROLE-AWARE STRUCTURED NOTIFICATION DEEP NAVIGATION
+                            // ================================================================
+                            var pendingNotificationCommand by remember(activeUser.uid) {
+                                mutableStateOf<com.rentsphere.app.ui.common.PendingNotificationCommand?>(null)
+                            }
+                            val notificationEntityLoader = remember(rentalRepository) {
+                                object : com.rentsphere.app.ui.common.NotificationEntityLoader {
+                                    override suspend fun fetchBooking(bookingId: String) =
+                                        rentalRepository.fetchBookingById(bookingId)
+                                    override suspend fun fetchListing(itemId: String) =
+                                        rentalRepository.fetchItemById(itemId)
+                                    override suspend fun fetchSupportTicket(ticketId: String) =
+                                        rentalRepository.fetchSupportTicketById(ticketId)
+                                    override suspend fun fetchUserProfile(uid: String) =
+                                        rentalRepository.fetchUserProfileById(uid)
+                                }
+                            }
+
+                            val handleOpenSafeFallback: (com.rentsphere.app.ui.common.SafeFallbackDestination) -> Unit = { fallback ->
+                                when (fallback) {
+                                    com.rentsphere.app.ui.common.SafeFallbackDestination.BORROWER_BOOKINGS -> {
+                                        if (activeUser.effectiveRole != UserRole.TAKER &&
+                                            com.rentsphere.app.ui.common.NotificationNavigationRouter.canAccessBorrowerWorkspace(activeUser)
+                                        ) {
+                                            handleSwitchRole(UserRole.TAKER)
+                                        }
+                                        pendingNotificationCommand = com.rentsphere.app.ui.common.PendingNotificationCommand(
+                                            destination = com.rentsphere.app.ui.common.NotificationNavDestination.OpenBorrowerBooking(bookingId = "")
+                                        )
+                                    }
+                                    com.rentsphere.app.ui.common.SafeFallbackDestination.OWNER_BOOKINGS -> {
+                                        if (activeUser.effectiveRole != UserRole.RENTER &&
+                                            com.rentsphere.app.ui.common.NotificationNavigationRouter.canAccessOwnerWorkspace(activeUser)
+                                        ) {
+                                            handleSwitchRole(UserRole.RENTER)
+                                        }
+                                        pendingNotificationCommand = com.rentsphere.app.ui.common.PendingNotificationCommand(
+                                            destination = com.rentsphere.app.ui.common.NotificationNavDestination.OpenOwnerBooking(bookingId = "")
+                                        )
+                                    }
+                                    com.rentsphere.app.ui.common.SafeFallbackDestination.OWNER_LISTINGS -> {
+                                        if (activeUser.effectiveRole != UserRole.RENTER &&
+                                            com.rentsphere.app.ui.common.NotificationNavigationRouter.canAccessOwnerWorkspace(activeUser)
+                                        ) {
+                                            handleSwitchRole(UserRole.RENTER)
+                                        }
+                                        pendingNotificationCommand = com.rentsphere.app.ui.common.PendingNotificationCommand(
+                                            destination = com.rentsphere.app.ui.common.NotificationNavDestination.OpenOwnerListing(itemId = "")
+                                        )
+                                    }
+                                    com.rentsphere.app.ui.common.SafeFallbackDestination.CUSTOMER_KYC -> {
+                                        pendingNotificationCommand = com.rentsphere.app.ui.common.PendingNotificationCommand(
+                                            destination = com.rentsphere.app.ui.common.NotificationNavDestination.OpenCustomerKyc(activeUser.uid)
+                                        )
+                                    }
+                                    com.rentsphere.app.ui.common.SafeFallbackDestination.SUPPORT_CENTER -> {
+                                        pendingNotificationCommand = com.rentsphere.app.ui.common.PendingNotificationCommand(
+                                            destination = com.rentsphere.app.ui.common.NotificationNavDestination.OpenSupportTicket(
+                                                ticketId = "",
+                                                isAdminView = com.rentsphere.app.ui.common.NotificationNavigationRouter.isAuthorizedAdmin(activeUser)
+                                            )
+                                        )
+                                    }
+                                    com.rentsphere.app.ui.common.SafeFallbackDestination.ADMIN_DASHBOARD,
+                                    com.rentsphere.app.ui.common.SafeFallbackDestination.NONE -> Unit
+                                }
+                            }
+
+                            val handleOpenNotification: suspend (EmailNotification) -> com.rentsphere.app.ui.common.NotificationNavDestination.Unavailable? = { notification ->
+                                val resolved = com.rentsphere.app.ui.common.NotificationNavigationRouter.authorizeAndResolve(
+                                    notification = notification,
+                                    currentUser = activeUser,
+                                    loader = notificationEntityLoader
+                                )
+                                when (resolved) {
+                                    is com.rentsphere.app.ui.common.NotificationNavDestination.Unavailable -> resolved
+                                    is com.rentsphere.app.ui.common.NotificationNavDestination.OpenOwnerBooking,
+                                    is com.rentsphere.app.ui.common.NotificationNavDestination.OpenOwnerListing -> {
+                                        if (activeUser.effectiveRole != UserRole.RENTER &&
+                                            com.rentsphere.app.ui.common.NotificationNavigationRouter.canAccessOwnerWorkspace(activeUser)
+                                        ) {
+                                            handleSwitchRole(UserRole.RENTER)
+                                        }
+                                        pendingNotificationCommand = com.rentsphere.app.ui.common.PendingNotificationCommand(
+                                            notificationId = notification.id,
+                                            destination = resolved
+                                        )
+                                        null
+                                    }
+                                    is com.rentsphere.app.ui.common.NotificationNavDestination.OpenBorrowerBooking -> {
+                                        if (activeUser.effectiveRole != UserRole.TAKER &&
+                                            com.rentsphere.app.ui.common.NotificationNavigationRouter.canAccessBorrowerWorkspace(activeUser)
+                                        ) {
+                                            handleSwitchRole(UserRole.TAKER)
+                                        }
+                                        pendingNotificationCommand = com.rentsphere.app.ui.common.PendingNotificationCommand(
+                                            notificationId = notification.id,
+                                            destination = resolved
+                                        )
+                                        null
+                                    }
+                                    else -> {
+                                        pendingNotificationCommand = com.rentsphere.app.ui.common.PendingNotificationCommand(
+                                            notificationId = notification.id,
+                                            destination = resolved
+                                        )
+                                        null
+                                    }
+                                }
+                            }
+
+                            // Handle foreground & background FCM / OS notification taps via the same authorized router
+                            LaunchedEffect(activeUser.uid, pendingNotificationIntentState.value) {
+                                val payload = pendingNotificationIntentState.value ?: return@LaunchedEffect
+                                pendingNotificationIntentState.value = null
+                                pendingNotificationRouteState.value = null
+                                if (payload.notificationId.isNotBlank()) {
+                                    scope.launch {
+                                        rentalRepository.markNotificationAsRead(payload.notificationId)
+                                    }
+                                }
+                                val matchedInMemory = notifications.find { it.id == payload.notificationId }
+                                val targetNotif = matchedInMemory ?: payload.toStubNotification(activeUser.uid)
+                                val unavailable = handleOpenNotification(targetNotif)
+                                if (unavailable != null) {
+                                    val result = snackbarHostState.showSnackbar(
+                                        message = unavailable.message,
+                                        actionLabel = unavailable.safeFallback.actionLabel.ifBlank { null }
+                                    )
+                                    if (result == androidx.compose.material3.SnackbarResult.ActionPerformed) {
+                                        handleOpenSafeFallback(unavailable.safeFallback)
+                                    }
+                                }
+                            }
+
+                            val handleMarkNotifRead: (String) -> Unit = { notificationId ->
+                                scope.launch {
+                                    rentalRepository.markNotificationAsRead(notificationId)
+                                }
+                            }
+                            val handleMarkAllNotifsRead: () -> Unit = {
+                                scope.launch {
+                                    rentalRepository.markAllNotificationsAsRead()
+                                        .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to mark notifications read") }
+                                }
+                            }
+                            val requestOsNotifPermission: (() -> Unit)? =
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    { notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+                                } else null
+
                         when (activeUser.effectiveRole) {
                             UserRole.TAKER -> TakerHomeScreen(
                                 user = activeUser,
@@ -765,6 +947,20 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                                         }
                                     }
                                 },
+                                onSubmitKycResult = { docType, docNumber, storagePath, mimeType, sizeBytes ->
+                                    rentalRepository.submitUserKyc(
+                                        uid = activeUser.uid,
+                                        userEmail = activeUser.phoneOrEmail,
+                                        userName = activeUser.fullName,
+                                        documentType = docType,
+                                        documentNumber = docNumber,
+                                        documentImageUrl = storagePath,
+                                        mimeType = mimeType,
+                                        fileSizeBytes = sizeBytes
+                                    ).onSuccess {
+                                        snackbarHostState.showSnackbar("KYC submitted securely! Pending verification.")
+                                    }
+                                },
                                 onUpdateLocation = { city, state, lat, lng ->
                                     scope.launch {
                                         rentalRepository.updateUserLocation(activeUser.uid, city, state, lat, lng)
@@ -776,18 +972,49 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                                     }
                                 },
                                 onUploadImage = { uri: Uri, folder: String -> rentalRepository.uploadImage(uri, folder) },
+                                onUploadKycDocument = { uri: Uri, docType: String, onProgress: (Float) -> Unit ->
+                                    rentalRepository.uploadKycDocument(uri, docType, onProgress)
+                                },
                                 onDeleteNotification = { notificationId ->
                                     scope.launch {
                                         rentalRepository.deleteNotification(notificationId)
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to dismiss notification") }
                                     }
                                 },
                                 onClearAllNotifications = {
                                     scope.launch {
-                                        rentalRepository.clearAllNotifications(activeUser.phoneOrEmail)
-                                        DeviceNotificationHelper.clearAllDeviceNotifications(this@MainActivity)
-                                        snackbarHostState.showSnackbar("All notifications cleared")
+                                        rentalRepository.clearAllNotifications(activeUser.uid)
+                                            .onSuccess {
+                                                DeviceNotificationHelper.clearAllDeviceNotifications(this@MainActivity)
+                                                snackbarHostState.showSnackbar("All notifications cleared")
+                                            }
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to clear notifications") }
                                     }
                                 },
+                                onMarkNotificationAsRead = { notificationId ->
+                                    scope.launch {
+                                        rentalRepository.markNotificationAsRead(notificationId)
+                                    }
+                                },
+                                onMarkAllNotificationsAsRead = {
+                                    scope.launch {
+                                        rentalRepository.markAllNotificationsAsRead()
+                                            .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to mark notifications read") }
+                                    }
+                                },
+                                hasOsNotificationPermission = hasOsNotificationPermission,
+                                onRequestNotificationPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    { notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+                                } else null,
+                                onLoadOlderNotifications = { beforeTs ->
+                                    rentalRepository.fetchOlderNotifications(activeUser.uid, beforeTs)
+                                },
+                                pendingNotificationRoute = pendingNotificationRouteState.value,
+                                onConsumeNotificationRoute = { pendingNotificationRouteState.value = null },
+                                pendingNotificationCommand = pendingNotificationCommand,
+                                onConsumeNotificationCommand = { pendingNotificationCommand = null },
+                                onOpenNotification = handleOpenNotification,
+                                onOpenSafeFallback = handleOpenSafeFallback,
                                 currentThemeMode = currentThemeMode,
                                 onThemeModeChange = { currentThemeMode = it },
                                 currentLanguage = currentLanguage,
@@ -831,6 +1058,26 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                                         }.onFailure {
                                             snackbarHostState.showSnackbar(it.localizedMessage ?: "Failed to add to cart")
                                         }
+                                    }
+                                },
+                                onAddToCartResult = { item, qty, mode, periods, startMs, endMs, delivMethod, retMethod, scopeGeo, partner, pin, addr, instr ->
+                                    rentalRepository.addToCart(
+                                        user = activeUser,
+                                        item = item,
+                                        quantity = qty,
+                                        durationMode = mode,
+                                        numberOfPeriods = periods,
+                                        requestedStartAt = startMs,
+                                        requestedEndAt = endMs,
+                                        deliveryMethod = delivMethod,
+                                        returnMethod = retMethod,
+                                        scope = scopeGeo,
+                                        deliveryPartner = partner,
+                                        destinationPinCode = pin,
+                                        deliveryAddress = addr,
+                                        instructions = instr
+                                    ).onSuccess {
+                                        snackbarHostState.showSnackbar("Added \"${item.title}\" to shopping bag")
                                     }
                                 },
                                 onUpdateCartQuantity = { cartItem, newQty ->
@@ -1106,6 +1353,20 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                                         }
                                     }
                                 },
+                                onSubmitKycResult = { docType, docNumber, storagePath, mimeType, sizeBytes ->
+                                    rentalRepository.submitUserKyc(
+                                        uid = activeUser.uid,
+                                        userEmail = activeUser.phoneOrEmail,
+                                        userName = activeUser.fullName,
+                                        documentType = docType,
+                                        documentNumber = docNumber,
+                                        documentImageUrl = storagePath,
+                                        mimeType = mimeType,
+                                        fileSizeBytes = sizeBytes
+                                    ).onSuccess {
+                                        snackbarHostState.showSnackbar("KYC submitted securely! Pending verification.")
+                                    }
+                                },
                                 onUpdateLocation = { city, state, lat, lng ->
                                     scope.launch {
                                         rentalRepository.updateUserLocation(activeUser.uid, city, state, lat, lng)
@@ -1117,6 +1378,9 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                                     }
                                 },
                                 onUploadImage = { uri: Uri, folder: String -> rentalRepository.uploadImage(uri, folder) },
+                                onUploadKycDocument = { uri: Uri, docType: String, onProgress: (Float) -> Unit ->
+                                    rentalRepository.uploadKycDocument(uri, docType, onProgress)
+                                },
                                 onDeleteNotification = { notificationId ->
                                     scope.launch {
                                         rentalRepository.deleteNotification(notificationId)
@@ -1124,10 +1388,26 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                                 },
                                 onClearAllNotifications = {
                                     scope.launch {
-                                        rentalRepository.clearAllNotifications(activeUser.phoneOrEmail)
+                                        rentalRepository.clearAllNotifications(activeUser.uid)
                                         DeviceNotificationHelper.clearAllDeviceNotifications(this@MainActivity)
                                         snackbarHostState.showSnackbar("All notifications cleared")
                                     }
+                                },
+                                onMarkNotificationAsRead = handleMarkNotifRead,
+                                onMarkAllNotificationsAsRead = handleMarkAllNotifsRead,
+                                hasOsNotificationPermission = hasOsNotificationPermission,
+                                onRequestNotificationPermission = requestOsNotifPermission,
+                                pendingNotificationCommand = pendingNotificationCommand,
+                                onConsumeNotificationCommand = { pendingNotificationCommand = null },
+                                onOpenNotification = handleOpenNotification,
+                                onOpenSafeFallback = handleOpenSafeFallback,
+                                onLoadOwnerAutoAcceptSettings = { rentalRepository.getOwnerAutoAcceptSettingsBackend() },
+                                onSaveOwnerAutoAcceptSettings = { s -> rentalRepository.updateOwnerAutoAcceptSettingsBackend(s) },
+                                onSubmitListingAppeal = { itemId, reason ->
+                                    rentalRepository.submitListingAppealBackend(itemId, reason)
+                                        .onSuccess {
+                                            snackbarHostState.showSnackbar("Appeal submitted for administrator review.")
+                                        }
                                 },
                                 currentThemeMode = currentThemeMode,
                                 onThemeModeChange = { currentThemeMode = it },
@@ -1305,10 +1585,22 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                                 },
                                 onClearAllNotifications = {
                                     scope.launch {
-                                        rentalRepository.clearAllNotifications(activeUser.phoneOrEmail)
+                                        rentalRepository.clearAllNotifications(activeUser.uid)
                                         DeviceNotificationHelper.clearAllDeviceNotifications(this@MainActivity)
                                         snackbarHostState.showSnackbar("All notifications cleared")
                                     }
+                                },
+                                onMarkNotificationAsRead = handleMarkNotifRead,
+                                onMarkAllNotificationsAsRead = handleMarkAllNotifsRead,
+                                hasOsNotificationPermission = hasOsNotificationPermission,
+                                onRequestNotificationPermission = requestOsNotifPermission,
+                                pendingNotificationCommand = pendingNotificationCommand,
+                                onConsumeNotificationCommand = { pendingNotificationCommand = null },
+                                onOpenNotification = handleOpenNotification,
+                                onOpenSafeFallback = handleOpenSafeFallback,
+                                onLoadModerationQueue = { bucket -> rentalRepository.getAdminModerationQueueBackend(bucket) },
+                                onReviewModerationDecision = { itemId, decision, reason ->
+                                    rentalRepository.reviewModerationDecisionBackend(itemId, decision, reason)
                                 },
                                 onUploadImage = { uri: Uri, folder: String -> rentalRepository.uploadImage(uri, folder) },
                                 onUpdateProfile = handleUpdateProfile,
@@ -1488,10 +1780,25 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                                 },
                                 onClearAllNotifications = {
                                     scope.launch {
-                                        rentalRepository.clearAllNotifications(activeUser.phoneOrEmail)
+                                        rentalRepository.clearAllNotifications(activeUser.uid)
                                         DeviceNotificationHelper.clearAllDeviceNotifications(this@MainActivity)
                                         snackbarHostState.showSnackbar("All notifications cleared")
                                     }
+                                },
+                                onMarkNotificationAsRead = handleMarkNotifRead,
+                                onMarkAllNotificationsAsRead = handleMarkAllNotifsRead,
+                                hasOsNotificationPermission = hasOsNotificationPermission,
+                                onRequestNotificationPermission = requestOsNotifPermission,
+                                pendingNotificationCommand = pendingNotificationCommand,
+                                onConsumeNotificationCommand = { pendingNotificationCommand = null },
+                                onOpenNotification = handleOpenNotification,
+                                onOpenSafeFallback = handleOpenSafeFallback,
+                                onLoadAutomationConfig = { rentalRepository.getAutomationConfigBackend() },
+                                onSaveAutomationConfig = { cfg -> rentalRepository.updateAutomationConfigBackend(cfg) },
+                                onLoadAutomationAuditHistory = { rentalRepository.getAutomationAuditHistoryBackend() },
+                                onLoadModerationQueue = { bucket -> rentalRepository.getAdminModerationQueueBackend(bucket) },
+                                onReviewModerationDecision = { itemId, decision, reason ->
+                                    rentalRepository.reviewModerationDecisionBackend(itemId, decision, reason)
                                 },
                                 onUploadImage = { uri: Uri, folder: String -> rentalRepository.uploadImage(uri, folder) },
                                 onUpdateProfile = handleUpdateProfile,

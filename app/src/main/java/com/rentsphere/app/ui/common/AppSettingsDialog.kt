@@ -1,6 +1,8 @@
 package com.rentsphere.app.ui.common
 
 import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -23,9 +25,11 @@ import coil3.compose.AsyncImage
 import com.rentsphere.app.data.model.IndianPinCodeDirectory
 import com.rentsphere.app.data.model.UserProfile
 import com.rentsphere.app.data.model.UserRole
+import com.rentsphere.app.data.repository.RentalRepository
 import com.rentsphere.app.ui.theme.AppThemeMode
 import com.rentsphere.app.ui.theme.LocalThemeMode
 import com.rentsphere.app.util.DeviceNotificationHelper
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -34,7 +38,9 @@ fun AppSettingsDialog(
     currentThemeMode: AppThemeMode = LocalThemeMode.current,
     onThemeModeChange: (AppThemeMode) -> Unit = {},
     onSubmitKyc: (docType: String, docNumber: String, docUrl: String) -> Unit = { _, _, _ -> },
+    onSubmitKycResult: (suspend (docType: String, docNumber: String, storagePath: String, mimeType: String, sizeBytes: Long) -> Result<Unit>)? = null,
     onUploadImage: (suspend (Uri, String) -> Result<String>)? = null,
+    onUploadKycDocument: (suspend (Uri, String, (Float) -> Unit) -> Result<RentalRepository.KycUploadResult>)? = null,
     onUpdateLocation: (city: String, state: String, lat: Double, lng: Double) -> Unit = { _, _, _, _ -> },
     onUpdateProfile: (name: String, phone: String, email: String, city: String, state: String, address: String, bio: String, photoUrl: String) -> Unit = { _, _, _, _, _, _, _, _ -> },
     onUpdateProfileWithPin: ((name: String, phone: String, email: String, city: String, state: String, pinCode: String, district: String, address: String, bio: String, photoUrl: String) -> Unit)? = null,
@@ -529,16 +535,161 @@ fun AppSettingsDialog(
         }
     }
 
-    // KYC Submission Dialog
+    // KYC Submission Dialog (Private UID-scoped upload + progress + server-verified submission)
     if (showKycDialog) {
-        var docType by remember { mutableStateOf(user.kycDocumentType.ifBlank { "Aadhaar Card" }) }
+        val kycContext = LocalContext.current
+        val kycScope = rememberCoroutineScope()
+        var docType by remember {
+            mutableStateOf(
+                when (user.kycDocumentType.trim()) {
+                    "PAN Card" -> "PAN Card"
+                    "Passport" -> "Passport"
+                    "Driving License", "Driving Licence" -> "Driving Licence"
+                    else -> "Aadhaar Card"
+                }
+            )
+        }
         var docNumber by remember { mutableStateOf("") }
-        var docUrl by remember { mutableStateOf(user.kycDocumentImageUrl) }
+        var uploadedStoragePath by remember { mutableStateOf(user.kycDocumentStoragePath.ifBlank { user.kycDocumentImageUrl }) }
+        var uploadedMimeType by remember { mutableStateOf("image/jpeg") }
+        var uploadedSizeBytes by remember { mutableLongStateOf(0L) }
+        var localPreviewUri by remember { mutableStateOf<Uri?>(null) }
+        var isUploadingDoc by remember { mutableStateOf(false) }
+        var uploadProgress by remember { mutableFloatStateOf(0f) }
+        var isSubmittingKyc by remember { mutableStateOf(false) }
         var kycError by remember { mutableStateOf<String?>(null) }
-        val docTypes = listOf("Aadhaar Card", "PAN Card", "Passport", "Driving License")
+        var showKycSourceSheet by remember { mutableStateOf(false) }
+        var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+        val docTypes = listOf("Aadhaar Card", "PAN Card", "Passport", "Driving Licence")
+
+        fun startPrivateKycUpload(uri: Uri) {
+            kycScope.launch {
+                isUploadingDoc = true
+                uploadProgress = 0.05f
+                kycError = null
+
+                val uploadOutcome: Result<RentalRepository.KycUploadResult> = if (onUploadKycDocument != null) {
+                    onUploadKycDocument(uri, docType) { pct ->
+                        uploadProgress = pct.coerceIn(0f, 1f)
+                    }
+                } else if (onUploadImage != null) {
+                    onUploadImage(uri, "kyc_documents").map { pathOrUrl ->
+                        RentalRepository.KycUploadResult(
+                            storagePath = pathOrUrl,
+                            mimeType = "image/jpeg",
+                            sizeBytes = 0L
+                        )
+                    }
+                } else {
+                    Result.failure(IllegalStateException("KYC upload service unavailable."))
+                }
+
+                uploadOutcome
+                    .onSuccess { res ->
+                        uploadedStoragePath = res.storagePath
+                        uploadedMimeType = res.mimeType
+                        uploadedSizeBytes = res.sizeBytes
+                        localPreviewUri = uri
+                        uploadProgress = 1f
+                        kycError = null
+                    }
+                    .onFailure { err ->
+                        // Never mark uploaded on failure
+                        uploadedStoragePath = ""
+                        localPreviewUri = null
+                        uploadProgress = 0f
+                        kycError = err.localizedMessage ?: "Failed to upload KYC document. Please retry."
+                    }
+                isUploadingDoc = false
+            }
+        }
+
+        val kycCameraLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.TakePicture()
+        ) { success ->
+            val uri = pendingCameraUri
+            if (success && uri != null) {
+                startPrivateKycUpload(uri)
+            }
+        }
+
+        val kycGalleryLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.GetContent()
+        ) { uri ->
+            if (uri != null) {
+                startPrivateKycUpload(uri)
+            }
+        }
+
+        val kycPdfLauncher = rememberLauncherForActivityResult(
+            contract = ActivityResultContracts.OpenDocument()
+        ) { uri ->
+            if (uri != null) {
+                startPrivateKycUpload(uri)
+            }
+        }
+
+        if (showKycSourceSheet) {
+            ModalBottomSheet(
+                onDismissRequest = { showKycSourceSheet = false },
+                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("Select KYC Document Source", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    OutlinedButton(
+                        onClick = {
+                            showKycSourceSheet = false
+                            try {
+                                val uri = createTempImageUri(kycContext)
+                                pendingCameraUri = uri
+                                kycCameraLauncher.launch(uri)
+                            } catch (e: Exception) {
+                                kycError = "Unable to launch camera: ${e.localizedMessage}"
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.CameraAlt, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Take Photo with Camera")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showKycSourceSheet = false
+                            kycGalleryLauncher.launch("image/*")
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.PhotoLibrary, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Choose Image from Gallery (JPEG/PNG/WebP)")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            showKycSourceSheet = false
+                            kycPdfLauncher.launch(arrayOf("application/pdf"))
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.PictureAsPdf, contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Upload Official PDF Document (Max 5 MB)")
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+            }
+        }
 
         AlertDialog(
-            onDismissRequest = { showKycDialog = false },
+            onDismissRequest = {
+                if (!isUploadingDoc && !isSubmittingKyc) showKycDialog = false
+            },
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Rounded.Badge, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
@@ -547,14 +698,17 @@ fun AppSettingsDialog(
                 }
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
                     Text(
                         "Submit official government ID to get KYC verified for borrowing and renting on RentSphere.",
                         style = MaterialTheme.typography.bodySmall
                     )
                     if (user.maskedKycNumber.isNotBlank()) {
                         Text(
-                            "Currently on file: ${user.kycDocumentType.ifBlank { "ID" }} (${user.maskedKycNumber})",
+                            "Currently on file: ${user.kycDocumentType.ifBlank { "ID" }} (${user.maskedKycNumber}) • Status: ${user.kycStatus}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -565,10 +719,17 @@ fun AppSettingsDialog(
                         docTypes.forEachIndexed { index, type ->
                             SegmentedButton(
                                 selected = docType == type,
+                                enabled = !isUploadingDoc && !isSubmittingKyc,
                                 onClick = { docType = type; kycError = null },
                                 shape = SegmentedButtonDefaults.itemShape(index, docTypes.size)
                             ) {
-                                Text(type.substringBefore(" "), style = MaterialTheme.typography.labelSmall)
+                                Text(
+                                    when (type) {
+                                        "Driving Licence" -> "DL"
+                                        else -> type.substringBefore(" ")
+                                    },
+                                    style = MaterialTheme.typography.labelSmall
+                                )
                             }
                         }
                     }
@@ -576,13 +737,14 @@ fun AppSettingsDialog(
                     OutlinedTextField(
                         value = docNumber,
                         onValueChange = { docNumber = it; kycError = null },
+                        enabled = !isSubmittingKyc,
                         label = { Text("$docType Number *") },
                         placeholder = {
                             Text(
                                 when (docType) {
                                     "PAN Card" -> "e.g. ABCDE1234F"
                                     "Passport" -> "e.g. K1234567"
-                                    "Driving License" -> "e.g. KA0120201234567"
+                                    "Driving Licence" -> "e.g. KA0120201234567"
                                     else -> "12-digit Aadhaar number"
                                 }
                             )
@@ -592,31 +754,79 @@ fun AppSettingsDialog(
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    Text("Document Photo / Scan Proof *", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                    SingleImagePickerButton(
-                        buttonText = if (docUrl.isBlank()) "Upload ID Photo from Device" else "Replace ID Photo",
-                        folder = "kyc_documents",
-                        onUploadImage = onUploadImage,
-                        onImageUploaded = { docUrl = it; kycError = null }
-                    )
+                    Text("Private Document Proof (Image or PDF, max 5 MB) *", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    OutlinedButton(
+                        onClick = { showKycSourceSheet = true },
+                        enabled = !isUploadingDoc && !isSubmittingKyc && (onUploadKycDocument != null || onUploadImage != null),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (isUploadingDoc) "Uploading privately (${(uploadProgress * 100).toInt()}%)..."
+                            else if (uploadedStoragePath.isBlank()) "Upload $docType (Camera / Gallery / PDF)"
+                            else "Upload New $docType File"
+                        )
+                    }
 
-                    if (docUrl.isNotBlank()) {
-                        Card(
+                    if (isUploadingDoc) {
+                        LinearProgressIndicator(
+                            progress = { uploadProgress.coerceIn(0.05f, 1f) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    if (uploadedStoragePath.isNotBlank() && !isUploadingDoc) {
+                        Surface(
                             shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.fillMaxWidth().height(140.dp)
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Box(modifier = Modifier.fillMaxSize()) {
-                                AsyncImage(
-                                    model = docUrl,
-                                    contentDescription = "KYC Document Preview",
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                                IconButton(
-                                    onClick = { docUrl = "" },
-                                    modifier = Modifier.align(Alignment.TopEnd)
-                                ) {
-                                    Icon(Icons.Rounded.Close, contentDescription = "Remove photo", tint = MaterialTheme.colorScheme.error)
+                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        if (uploadedMimeType == "application/pdf") Icons.Rounded.PictureAsPdf else Icons.Rounded.VerifiedUser,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            "Uploaded privately to your UID folder",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        val sizeKb = if (uploadedSizeBytes > 0L) " • ${uploadedSizeBytes / 1024} KB" else ""
+                                        Text(
+                                            "$uploadedMimeType$sizeKb",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            uploadedStoragePath = ""
+                                            localPreviewUri = null
+                                            uploadedSizeBytes = 0L
+                                        },
+                                        enabled = !isSubmittingKyc
+                                    ) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Remove uploaded file", tint = MaterialTheme.colorScheme.error)
+                                    }
+                                }
+                                if (localPreviewUri != null && uploadedMimeType != "application/pdf") {
+                                    AsyncImage(
+                                        model = localPreviewUri,
+                                        contentDescription = "Uploaded KYC document preview",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(120.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                    )
                                 }
                             }
                         }
@@ -631,7 +841,7 @@ fun AppSettingsDialog(
                     }
 
                     Text(
-                        "🔒 Stored in private Storage scoped to your UID. Full ID numbers are never exposed in public profiles or logs — only the masked last 4 digits are retained for display.",
+                        "Stored in private UID-scoped Cloud Storage with no public download links. Only the masked last 4 digits are kept for display.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -651,20 +861,61 @@ fun AppSettingsDialog(
                             kycError = "Please enter a valid $docType number."
                             return@Button
                         }
-                        if (!docUrl.startsWith("https://") && !docUrl.startsWith("http://127.0.0.1:") && !docUrl.startsWith("http://10.0.2.2:")) {
-                            kycError = "Please upload a clear ID photo to private Cloud Storage first."
+                        val validPath = uploadedStoragePath.startsWith("kyc_documents/${user.uid}/") ||
+                            uploadedStoragePath.startsWith("kyc/${user.uid}/") ||
+                            uploadedStoragePath.startsWith("https://") ||
+                            uploadedStoragePath.startsWith("http://127.0.0.1:") ||
+                            uploadedStoragePath.startsWith("http://10.0.2.2:")
+                        if (!validPath) {
+                            kycError = "Please upload your $docType file to private Cloud Storage first."
                             return@Button
                         }
-                        onSubmitKyc(docType, docNumber.trim(), docUrl.trim())
-                        showKycDialog = false
+
+                        if (onSubmitKycResult != null) {
+                            kycScope.launch {
+                                isSubmittingKyc = true
+                                kycError = null
+                                onSubmitKycResult(
+                                    docType,
+                                    docNumber.trim(),
+                                    uploadedStoragePath.trim(),
+                                    uploadedMimeType,
+                                    uploadedSizeBytes
+                                )
+                                    .onSuccess {
+                                        showKycDialog = false
+                                    }
+                                    .onFailure { err ->
+                                        // Keep dialog open so user sees exact failure and can retry
+                                        kycError = err.localizedMessage ?: "Failed to submit KYC. Please retry."
+                                    }
+                                isSubmittingKyc = false
+                            }
+                        } else {
+                            onSubmitKyc(docType, docNumber.trim(), uploadedStoragePath.trim())
+                            showKycDialog = false
+                        }
                     },
-                    enabled = docNumber.isNotBlank() && docUrl.isNotBlank()
+                    enabled = !isUploadingDoc && !isSubmittingKyc && docNumber.isNotBlank() && uploadedStoragePath.isNotBlank()
                 ) {
-                    Text("Submit for Verification")
+                    if (isSubmittingKyc) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.onPrimary
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("Submitting...")
+                    } else {
+                        Text("Submit for Verification")
+                    }
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showKycDialog = false }) { Text("Cancel") }
+                TextButton(
+                    enabled = !isUploadingDoc && !isSubmittingKyc,
+                    onClick = { showKycDialog = false }
+                ) { Text("Cancel") }
             }
         )
     }

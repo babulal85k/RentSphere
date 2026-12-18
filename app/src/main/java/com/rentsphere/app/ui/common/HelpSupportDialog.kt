@@ -26,6 +26,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import com.rentsphere.app.data.model.SupportTicket
 import com.rentsphere.app.data.model.UserProfile
 import com.rentsphere.app.data.model.UserRole
 import com.rentsphere.app.ui.theme.SuccessGreen
@@ -47,7 +48,8 @@ data class HelpChatMessage(
 fun HelpSupportDialog(
     user: UserProfile,
     onDismiss: () -> Unit,
-    onSubmitTicket: (category: String, subject: String, message: String) -> Unit
+    onSubmitTicket: (category: String, subject: String, message: String) -> Unit,
+    focusedTicket: SupportTicket? = null
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var selectedTab by remember { mutableIntStateOf(0) } // 0: SphereBot AI, 1: Borrower FAQ, 2: Owner FAQ, 3: Raise Ticket
@@ -70,6 +72,74 @@ fun HelpSupportDialog(
                 .padding(horizontal = 16.dp)
                 .padding(bottom = 16.dp)
         ) {
+            // Focused support ticket banner when opened via SUPPORT_TICKET_UPDATED notification
+            if (focusedTicket != null) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                    border = androidx.compose.foundation.BorderStroke(
+                        1.dp,
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Ticket #${focusedTicket.id.take(8)} • ${focusedTicket.category}",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.primary
+                            ) {
+                                Text(
+                                    text = focusedTicket.status,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        if (focusedTicket.subject.isNotBlank()) {
+                            Text(
+                                text = focusedTicket.subject,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        if (focusedTicket.message.isNotBlank()) {
+                            Text(
+                                text = focusedTicket.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (focusedTicket.resolutionNotes.isNotBlank()) {
+                            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                            Text(
+                                text = "Latest Support Update: ${focusedTicket.resolutionNotes}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            }
+
             // Header Bar
             Row(
                 modifier = Modifier

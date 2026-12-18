@@ -473,6 +473,7 @@ data class UserProfile(
     val kycDocumentNumberMasked: String = "",
     val kycSubmissionId: String = "",
     val kycReviewedAt: Long = 0L,
+    val kycDocumentStoragePath: String = "",
     val kycDocumentImageUrl: String = "",
     val kycSubmittedTimestamp: Long = 0L,
     val kycRejectionReason: String = "",
@@ -1243,13 +1244,28 @@ typealias AppNotification = EmailNotification
 @IgnoreExtraProperties
 data class EmailNotification(
     val id: String = "",
+    val recipientUid: String = "",
     val recipientEmail: String = "",
     val subject: String = "",
     val body: String = "",
-    val eventType: String = "", // BOOKED, APPROVED, DELIVERED, REJECTED
+    val eventType: String = "", // BOOKED, NEW_BOOKING_REQUEST, BOOKING_APPROVED, BOOKING_DECLINED, LISTING_APPROVED, LISTING_REJECTED, KYC_SUBMITTED, KYC_APPROVED, KYC_REJECTED, RETURN_REQUESTED, RETURN_COMPLETED, SUPPORT_TICKET_UPDATED
+    val relatedEntityType: String = "", // BOOKING, LISTING, KYC, SUPPORT_TICKET, DISPUTE, USER, PAYMENT
+    val relatedEntityId: String = "",
+    val bookingId: String = "",
+    val actionType: String = "", // OPEN_BOOKING, OPEN_OWNER_BOOKING, OPEN_BORROWER_BOOKING, OPEN_LISTING, OPEN_LISTING_REJECTION, OPEN_KYC_STATUS, OPEN_KYC_REVIEW, OPEN_RETURN_WORKFLOW, OPEN_SUPPORT_TICKET, OPEN_DISPUTE
+    val targetRole: String = "", // TAKER, RENTER, ADMIN, SUPER_ADMIN
     val timestamp: Long = System.currentTimeMillis(),
     val isRead: Boolean = false
 ) {
+    @get:Exclude
+    val notificationId: String get() = id
+
+    @get:Exclude
+    val createdAt: Long get() = timestamp
+
+    @get:Exclude
+    val effectiveEntityId: String get() = relatedEntityId.ifBlank { bookingId }
+
     @get:Exclude
     val title: String get() = subject
 
@@ -1960,4 +1976,76 @@ object ProductServiceabilityEngine {
         )
     }
 }
+
+// =========================================================================
+// AUTOMATION, EXPLICIT CONTENT MODERATION & BOOKING AUTO-ACCEPT MODELS
+// =========================================================================
+
+@IgnoreExtraProperties
+data class GlobalAutomationConfigRecord(
+    val productAutoApprovalEnabled: Boolean = false,
+    val bookingAutoAcceptPlatformEnabled: Boolean = true,
+    val explicitContentDetectionEnabled: Boolean = true,
+    val automaticRejectionEnabled: Boolean = true,
+    val manualReviewQueueEnabled: Boolean = true,
+    val moderationConfidenceThreshold: Double = 0.85,
+    val notifyOnAutoDecision: Boolean = true,
+    val moderationProvider: String = "GOOGLE_CLOUD_VISION_NL",
+    val updatedAt: Long = 0L,
+    val updatedBy: String = ""
+)
+
+@IgnoreExtraProperties
+data class OwnerAutoAcceptSettingsRecord(
+    val ownerUid: String = "",
+    val autoAcceptEnabled: Boolean = false,
+    val eligibleCategories: List<String> = emptyList(),
+    val eligibleItemIds: List<String> = emptyList(),
+    val minRentalHours: Int = 24,
+    val maxRentalHours: Int = 720,
+    val minNoticeHours: Int = 0,
+    val minRemainingStockBuffer: Int = 0,
+    val allowedDeliveryMethods: List<String> = listOf("CUSTOMER_PICKUP", "VENDOR_DELIVERY", "COURIER_DELIVERY"),
+    val platformAutoAcceptEnabled: Boolean = true,
+    val updatedAt: Long = 0L
+)
+
+@IgnoreExtraProperties
+data class ModerationQueueRecord(
+    val id: String = "",
+    val itemId: String = "",
+    val ownerId: String = "",
+    val itemTitle: String = "",
+    val itemCategory: String = "",
+    val imageUrls: List<String> = emptyList(),
+    val decision: String = "MANUAL_REVIEW",
+    val queueBucket: String = "PENDING",
+    val moderationStatus: String = "PENDING_REVIEW",
+    val classification: String = "",
+    val categoriesFlagged: List<String> = emptyList(),
+    val confidenceScore: Double? = null,
+    val provider: String = "",
+    val providerStatus: String = "",
+    val reason: String = "",
+    val appealStatus: String = "NONE",
+    val appealReason: String = "",
+    val overriddenByAdmin: Boolean = false,
+    val reviewReason: String = "",
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L
+)
+
+@IgnoreExtraProperties
+data class AutomationAuditEntry(
+    val id: String = "",
+    val actorUid: String = "",
+    val actorEmail: String = "",
+    val actorRole: String = "",
+    val action: String = "",
+    val targetId: String = "",
+    val targetType: String = "",
+    val summary: String = "",
+    val timestamp: Long = 0L
+)
+
 

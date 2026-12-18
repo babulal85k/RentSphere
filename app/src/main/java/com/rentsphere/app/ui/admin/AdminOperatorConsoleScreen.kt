@@ -59,6 +59,16 @@ fun AdminOperatorConsoleScreen(
     onUpdateSupportTicket: suspend (ticketId: String, status: String, resolutionNotes: String, assignedAdminUid: String, internalNote: String) -> Result<Map<String, Any>>,
     onDeleteNotification: (String) -> Unit,
     onClearAllNotifications: () -> Unit,
+    onMarkNotificationAsRead: ((String) -> Unit)? = null,
+    onMarkAllNotificationsAsRead: (() -> Unit)? = null,
+    hasOsNotificationPermission: Boolean = true,
+    onRequestNotificationPermission: (() -> Unit)? = null,
+    pendingNotificationCommand: com.rentsphere.app.ui.common.PendingNotificationCommand? = null,
+    onConsumeNotificationCommand: (() -> Unit)? = null,
+    onOpenNotification: (suspend (EmailNotification) -> com.rentsphere.app.ui.common.NotificationNavDestination.Unavailable?)? = null,
+    onOpenSafeFallback: ((com.rentsphere.app.ui.common.SafeFallbackDestination) -> Unit)? = null,
+    onLoadModerationQueue: (suspend (bucket: String) -> Result<List<ModerationQueueRecord>>)? = null,
+    onReviewModerationDecision: (suspend (itemId: String, decision: String, reviewReason: String) -> Result<Unit>)? = null,
     onUploadImage: (suspend (Uri, String) -> Result<String>)? = null,
     onUpdateProfile: (name: String, phone: String, email: String, city: String, state: String, address: String, bio: String, photoUrl: String) -> Unit,
     currentThemeMode: AppThemeMode,
@@ -101,6 +111,7 @@ fun AdminOperatorConsoleScreen(
         buildList {
             add(AdminNavItem("workspace", "Overview", "My Workspace", Icons.Rounded.SpaceDashboard))
             if (canViewListings) add(AdminNavItem("listings", "Queues", "Listing Review Queue", Icons.Rounded.Inventory2, pendingListingsCount))
+            if (canViewListings && onLoadModerationQueue != null) add(AdminNavItem("moderation", "Queues", "AI Moderation Queue", Icons.Rounded.Policy, pendingListingsCount))
             if (canViewOwners) add(AdminNavItem("owners", "Queues", "KYC & Verifications", Icons.Rounded.VerifiedUser, pendingKycUsers.size))
             if (canViewSupport) add(AdminNavItem("support", "Queues", "Support Tickets", Icons.Rounded.SupportAgent, assignedTicketsCount))
             if (canViewSupport || canViewBookings) add(AdminNavItem("disputes", "Queues", "Disputes & Complaints", Icons.Rounded.Gavel, openDisputesCount))
@@ -209,6 +220,13 @@ fun AdminOperatorConsoleScreen(
             }
 
             when (selectedNav) {
+                "moderation" -> if (canViewListings && onLoadModerationQueue != null && onReviewModerationDecision != null) {
+                    AdminModerationQueuePanel(
+                        canModerate = canModerateListings,
+                        onLoadQueue = onLoadModerationQueue,
+                        onReviewDecision = onReviewModerationDecision
+                    )
+                }
                 "workspace" -> AdminOperatorWorkspaceHome(
                     adminUser = adminUser,
                     isDesktop = isDesktop,
@@ -365,12 +383,109 @@ fun AdminOperatorConsoleScreen(
         )
     }
 
+    // Structured role-verified notification deep navigation for Admin Console
+    LaunchedEffect(pendingNotificationCommand?.nonce) {
+        val cmd = pendingNotificationCommand ?: return@LaunchedEffect
+        when (val dest = cmd.destination) {
+            is com.rentsphere.app.ui.common.NotificationNavDestination.OpenAdminKycReview -> {
+                showNotifications = false
+                if (canViewOwners) {
+                    selectedNav = "owners"
+                    val resolvedUser = dest.targetUser
+                        ?: pendingKycUsers.find { it.uid == dest.targetUid }
+                        ?: allUsers.find { it.uid == dest.targetUid }
+                    if (resolvedUser != null) {
+                        searchQuery = resolvedUser.fullName.ifBlank { resolvedUser.uid }
+                        inspectingUser = resolvedUser
+                    } else if (dest.targetUid.isNotBlank()) {
+                        searchQuery = dest.targetUid
+                    }
+                } else {
+                    statusBanner = "KYC verification permission is not enabled for your admin role."
+                }
+                onConsumeNotificationCommand?.invoke()
+            }
+            is com.rentsphere.app.ui.common.NotificationNavDestination.OpenAdminListingModeration -> {
+                showNotifications = false
+                if (canViewListings) {
+                    selectedNav = "listings"
+                    val resolvedItem = dest.item ?: allItems.find { it.id == dest.itemId }
+                    if (resolvedItem != null) {
+                        searchQuery = resolvedItem.title
+                        selectedDetailItem = resolvedItem
+                    } else if (dest.itemId.isNotBlank()) {
+                        searchQuery = dest.itemId
+                    }
+                } else {
+                    statusBanner = "Listing moderation permission is not enabled for your admin role."
+                }
+                onConsumeNotificationCommand?.invoke()
+            }
+            is com.rentsphere.app.ui.common.NotificationNavDestination.OpenAdminBooking -> {
+                showNotifications = false
+                if (canViewBookings) {
+                    selectedNav = "bookings"
+                    if (dest.bookingId.isNotBlank()) {
+                        searchQuery = dest.bookingId
+                        statusBanner = "Focused booking #${dest.bookingId.take(10)}"
+                    }
+                } else {
+                    statusBanner = "Bookings access permission is not enabled for your admin role."
+                }
+                onConsumeNotificationCommand?.invoke()
+            }
+            is com.rentsphere.app.ui.common.NotificationNavDestination.OpenAdminDispute -> {
+                showNotifications = false
+                if (canViewSupport || canViewBookings) {
+                    selectedNav = "disputes"
+                    val match = allDisputes.find { it.id == dest.entityId || it.bookingId == dest.entityId }
+                    if (match != null) {
+                        arbitratingDispute = match
+                    } else if (dest.entityId.isNotBlank()) {
+                        searchQuery = dest.entityId
+                    }
+                } else {
+                    statusBanner = "Dispute arbitration permission is not enabled for your admin role."
+                }
+                onConsumeNotificationCommand?.invoke()
+            }
+            is com.rentsphere.app.ui.common.NotificationNavDestination.OpenSupportTicket -> {
+                showNotifications = false
+                if (canViewSupport) {
+                    selectedNav = "support"
+                    val match = dest.ticket ?: supportTickets.find { it.id == dest.ticketId }
+                    if (match != null) {
+                        editingTicket = match
+                    } else if (dest.ticketId.isNotBlank()) {
+                        searchQuery = dest.ticketId
+                    }
+                } else {
+                    statusBanner = "Support ticket permission is not enabled for your admin role."
+                }
+                onConsumeNotificationCommand?.invoke()
+            }
+            is com.rentsphere.app.ui.common.NotificationNavDestination.OpenCustomerKyc -> {
+                showNotifications = false
+                showSettings = true
+                onConsumeNotificationCommand?.invoke()
+            }
+            else -> Unit
+        }
+    }
+
     if (showNotifications) {
         NotificationHistoryDialog(
             notifications = notifications,
+            currentUser = adminUser,
             onDismiss = { showNotifications = false },
             onDeleteNotification = onDeleteNotification,
-            onClearAllNotifications = onClearAllNotifications
+            onClearAllNotifications = onClearAllNotifications,
+            onMarkAsRead = onMarkNotificationAsRead,
+            onMarkAllAsRead = onMarkAllNotificationsAsRead,
+            hasOsNotificationPermission = hasOsNotificationPermission,
+            onRequestNotificationPermission = onRequestNotificationPermission,
+            onOpenNotification = onOpenNotification,
+            onOpenSafeFallback = onOpenSafeFallback
         )
     }
 

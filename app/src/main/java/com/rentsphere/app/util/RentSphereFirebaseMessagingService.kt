@@ -11,8 +11,8 @@ import com.google.firebase.messaging.RemoteMessage
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Handles Firebase Cloud Messaging token refreshes and incoming push alerts.
- * Never exposes OTPs, identity document numbers, or payment secrets.
+ * Handles Firebase Cloud Messaging token refreshes, foreground/background push alerts,
+ * and tap-navigation extras. Uses explicit us-central1 region and never leaks sensitive data.
  */
 class RentSphereFirebaseMessagingService : FirebaseMessagingService() {
 
@@ -33,17 +33,32 @@ class RentSphereFirebaseMessagingService : FirebaseMessagingService() {
             ?: remoteMessage.data["body"]
             ?: return
         val eventType = remoteMessage.data["eventType"] ?: "GENERAL"
+        val bookingId = remoteMessage.data["bookingId"].orEmpty()
+        val relatedEntityType = remoteMessage.data["relatedEntityType"].orEmpty()
+        val relatedEntityId = remoteMessage.data["relatedEntityId"].orEmpty().ifBlank { bookingId }
+        val actionType = remoteMessage.data["actionType"].orEmpty()
+        val targetRole = remoteMessage.data["targetRole"].orEmpty()
+        val notificationKey = remoteMessage.data["notificationId"]
+            ?: remoteMessage.messageId
+            ?: ""
 
         DeviceNotificationHelper.showDeviceNotification(
             context = applicationContext,
             title = title,
             body = body,
-            eventType = eventType
+            eventType = eventType,
+            bookingId = bookingId,
+            relatedEntityType = relatedEntityType,
+            relatedEntityId = relatedEntityId,
+            actionType = actionType,
+            targetRole = targetRole,
+            notificationKey = notificationKey
         )
     }
 
     companion object {
         private const val TAG = "RentSphereFCM"
+        private const val REGION = "us-central1"
         private const val UNREGISTER_TIMEOUT_MS = 3000L
 
         fun syncCurrentTokenWithBackend() {
@@ -75,7 +90,7 @@ class RentSphereFirebaseMessagingService : FirebaseMessagingService() {
             FirebaseMessaging.getInstance().token
                 .addOnSuccessListener { token ->
                     if (!token.isNullOrBlank()) {
-                        FirebaseFunctions.getInstance()
+                        FirebaseFunctions.getInstance(REGION)
                             .getHttpsCallable("unregisterFcmToken")
                             .call(hashMapOf("token" to token.trim()))
                             .addOnCompleteListener { finishOnce() }
@@ -91,7 +106,7 @@ class RentSphereFirebaseMessagingService : FirebaseMessagingService() {
         private fun registerTokenWithBackend(token: String) {
             val clean = token.trim()
             if (clean.length < 20) return
-            FirebaseFunctions.getInstance()
+            FirebaseFunctions.getInstance(REGION)
                 .getHttpsCallable("registerFcmToken")
                 .call(
                     hashMapOf(
@@ -100,7 +115,7 @@ class RentSphereFirebaseMessagingService : FirebaseMessagingService() {
                     )
                 )
                 .addOnFailureListener { e ->
-                    Log.w(TAG, "FCM token registration skipped/failed: ${e.message}")
+                    Log.w(TAG, "FCM token registration failed: ${e.message}")
                 }
         }
     }
