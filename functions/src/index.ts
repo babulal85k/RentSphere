@@ -3204,6 +3204,10 @@ export const createRentalItem = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, a
   const serviceableDistricts = sanitizeStringList(data.serviceableDistricts);
   const serviceableStates = sanitizeStringList(data.serviceableStates);
   const imageUrls = sanitizeImageUrls(data.imageUrls);
+  const thumbnailUrls = sanitizeImageUrls(data.thumbnailUrls);
+  const thumbnailUrl = typeof data.thumbnailUrl === "string" && /^https:\/\//i.test(data.thumbnailUrl.trim())
+    ? data.thumbnailUrl.trim().slice(0, 2000)
+    : (thumbnailUrls[0] || "");
   const stock = computeStockBreakdown({
     totalStock: data.totalStock ?? 1,
     reservedStock: 0,
@@ -3244,6 +3248,8 @@ export const createRentalItem = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, a
     maxSupportedScope: rawScope,
     imageUrl: imageUrls[0] || "",
     imageUrls,
+    thumbnailUrl,
+    thumbnailUrls,
     totalStock: stock.totalStock,
     reservedStock: 0,
     activeRentalStock: 0,
@@ -3527,6 +3533,9 @@ export const submitListingForReview = onCall({ enforceAppCheck: ENFORCE_APP_CHEC
   if (item.moderationStatus === "SUSPENDED") {
     throw new HttpsError("failed-precondition", "Suspended listings must be appealed to administration.");
   }
+  if (item.moderationStatus === "ARCHIVED" || item.inventoryStatus === "ARCHIVED") {
+    throw new HttpsError("failed-precondition", "Archived listings cannot be submitted directly; ask an administrator to reactivate.");
+  }
 
   await itemRef.update({
     moderationStatus: "PENDING_REVIEW",
@@ -3556,52 +3565,638 @@ export const submitListingForReview = onCall({ enforceAppCheck: ENFORCE_APP_CHEC
   };
 });
 
-// 16. DELETE RENTAL ITEM (BLOCKS IF ACTIVE BOOKINGS EXIST)
-export const deleteRentalItem = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, async (request) => {
-  const callerUid = requireAuthUid(request);
-  const itemId = requireNonEmptyString(request.data?.itemId, "itemId");
+// 16. LISTING LIFECYCLE MANAGEMENT (SUSPEND, REACTIVATE, ARCHIVE & SAFE PERMANENT DELETE)
+interface ListingLifecycleEligibility {
+  itemId: string;
+  activeBookingsCount: number;
+  pendingRequestsCount: number;
+  completedBookingsCount: number;
+  openDisputesCount: number;
+  outstandingPaymentsCount: number;
+  outstandingDepositsCount: number;
+  outstandingSettlementsCount: number;
+  legalRetentionRecordsCount: number;
+  totalBookingsCount: number;
+  canPermanentlyDelete: boolean;
+  recommendedAction: "DELETE" | "SUSPEND" | "ARCHIVE";
+  summaryReason: string;
+}
 
-  const itemRef = db.collection(ITEMS_COLLECTION).doc(itemId);
-  const itemDoc = await itemRef.get();
-  if (!itemDoc.exists) {
-    throw new HttpsError("not-found", "Rental item not found.");
-  }
-  const item = itemDoc.data()!;
-  const isAdmin = await isCallerActiveAdmin(request);
-  if (item.ownerId !== callerUid && !isAdmin) {
-    throw new HttpsError("permission-denied", "Only the owner or an active admin can delete this listing.");
-  }
-  if (isAdmin && item.ownerId !== callerUid) {
-    await verifyCallerAdmin(callerUid, "MODERATE_ITEMS");
-  }
+const PENDING_BOOKING_STATUSES = new Set([
+  "PENDING_PAYMENT",
+  "PAYMENT_PENDING",
+  "PENDING_APPROVAL",
+  "REQUESTED",
+]);
 
-  const activeBookings = await db
+const ACTIVE_BOOKING_STATUSES = new Set([
+  "APPROVED_AWAITING_PICKUP",
+  "APPROVED",
+  "CONFIRMED",
+  "READY_FOR_HANDOVER",
+  "HANDOVER_PENDING",
+  "ACTIVE_IN_USE",
+  "IN_USE",
+  "IN_TRANSIT",
+  "RETURN_REQUESTED",
+  "RETURN_INSPECTION_PENDING",
+  "OVERDUE",
+]);
+
+const COMPLETED_RETENTION_BOOKING_STATUSES = new Set([
+  "COMPLETED",
+  "COMPLETED_RETURNED",
+]);
+
+const OUTSTANDING_PAYMENT_STATUSES = new Set([
+  "CREATED",
+  "PENDING",
+  "AUTHORIZED",
+  "CAPTURED_PENDING_SETTLEMENT",
+  "REFUND_PENDING",
+  "PARTIALLY_REFUNDED",
+]);
+
+const RETENTION_PAYMENT_STATUSES = new Set([
+  "CAPTURED",
+  "REFUNDED",
+  "SETTLED",
+]);
+
+const OUTSTANDING_DEPOSIT_STATUSES = new Set([
+  "PENDING",
+  "HELD",
+  "FROZEN",
+  "AUTH_HOLD",
+  "COLLECTED",
+  "COLLECTED_DEPOSIT",
+  "RELEASE_PENDING",
+  "PARTIALLY_DEDUCTED",
+]);
+
+const OUTSTANDING_SETTLEMENT_STATUSES = new Set([
+  "PENDING",
+  "ELIGIBLE",
+  "SCHEDULED",
+  "PROCESSING",
+  "ON_HOLD",
+  "DISPUTE_HOLD",
+  "RETRY_PENDING",
+  "FAILED",
+]);
+
+const RETENTION_SETTLEMENT_STATUSES = new Set([
+  "SETTLED",
+  "PROCESSED",
+  "COMPLETED",
+  "PAID",
+]);
+
+const CLOSED_DISPUTE_STATUSES = new Set([
+  "RESOLVED",
+  "CLOSED",
+  "DISMISSED",
+  "REJECTED",
+]);
+
+function chunkArray<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+async function evaluateListingDeletionEligibility(itemId: string): Promise<ListingLifecycleEligibility> {
+  const bookingsSnap = await db
     .collection(BOOKINGS_COLLECTION)
     .where("itemId", "==", itemId)
-    .where("status", "in", ACTIVE_OBLIGATION_BOOKING_STATUSES)
-    .limit(1)
     .get();
-  if (!activeBookings.empty) {
-    throw new HttpsError(
-      "failed-precondition",
-      "Cannot delete listing while active, approved, or disputed bookings reference it."
-    );
+
+  let activeBookingsCount = 0;
+  let pendingRequestsCount = 0;
+  let completedBookingsCount = 0;
+  let openDisputesCount = 0;
+  let outstandingPaymentsCount = 0;
+  let outstandingDepositsCount = 0;
+  let outstandingSettlementsCount = 0;
+  let legalRetentionRecordsCount = 0;
+
+  const bookingIds: string[] = [];
+  const disputedBookingIds = new Set<string>();
+
+  bookingsSnap.docs.forEach((doc) => {
+    const b = doc.data() || {};
+    bookingIds.push(doc.id);
+    const st = String(b.status || "").trim().toUpperCase();
+    if (PENDING_BOOKING_STATUSES.has(st)) {
+      pendingRequestsCount += 1;
+    } else if (ACTIVE_BOOKING_STATUSES.has(st)) {
+      activeBookingsCount += 1;
+    } else if (st === "DISPUTED") {
+      disputedBookingIds.add(doc.id);
+    } else if (COMPLETED_RETENTION_BOOKING_STATUSES.has(st)) {
+      completedBookingsCount += 1;
+      legalRetentionRecordsCount += 1;
+    } else if (b.paymentStatus === "CAPTURED" || b.paymentStatus === "REFUNDED" || b.settledAt) {
+      legalRetentionRecordsCount += 1;
+    }
+  });
+
+  // Disputes (by itemId + bookingIds, deduplicated by doc.id)
+  const seenDisputeIds = new Set<string>();
+  const disputeDocs: FirebaseFirestore.QueryDocumentSnapshot[] = [];
+  const itemDisputesSnap = await db.collection(DISPUTES_COLLECTION).where("itemId", "==", itemId).get();
+  itemDisputesSnap.docs.forEach((d) => {
+    seenDisputeIds.add(d.id);
+    disputeDocs.push(d);
+  });
+
+  const bookingChunks = chunkArray(bookingIds, 30);
+  for (const chunk of bookingChunks) {
+    const [bDisputes, bPayments, bDeposits, bSettlements, bDamageClaims] = await Promise.all([
+      db.collection(DISPUTES_COLLECTION).where("bookingId", "in", chunk).get(),
+      db.collection(PAYMENTS_COLLECTION).where("bookingId", "in", chunk).get(),
+      db.collection(SECURITY_DEPOSITS_COLLECTION).where("bookingId", "in", chunk).get(),
+      db.collection("ownerSettlements").where("bookingId", "in", chunk).get(),
+      db.collection(DAMAGE_CLAIMS_COLLECTION).where("bookingId", "in", chunk).get(),
+    ]);
+
+    bDisputes.docs.forEach((d) => {
+      if (!seenDisputeIds.has(d.id)) {
+        seenDisputeIds.add(d.id);
+        disputeDocs.push(d);
+      }
+    });
+
+    bPayments.docs.forEach((d) => {
+      const st = String(d.data()?.status || "").trim().toUpperCase();
+      if (OUTSTANDING_PAYMENT_STATUSES.has(st)) {
+        outstandingPaymentsCount += 1;
+      } else if (RETENTION_PAYMENT_STATUSES.has(st)) {
+        legalRetentionRecordsCount += 1;
+      }
+    });
+
+    bDeposits.docs.forEach((d) => {
+      const st = String(d.data()?.status || "").trim().toUpperCase();
+      if (OUTSTANDING_DEPOSIT_STATUSES.has(st)) {
+        outstandingDepositsCount += 1;
+      } else if (st) {
+        legalRetentionRecordsCount += 1;
+      }
+    });
+
+    bSettlements.docs.forEach((d) => {
+      const st = String(d.data()?.status || "").trim().toUpperCase();
+      if (OUTSTANDING_SETTLEMENT_STATUSES.has(st)) {
+        outstandingSettlementsCount += 1;
+      } else if (RETENTION_SETTLEMENT_STATUSES.has(st)) {
+        legalRetentionRecordsCount += 1;
+      }
+    });
+
+    bDamageClaims.docs.forEach((d) => {
+      const st = String(d.data()?.status || "").trim().toUpperCase();
+      if (!CLOSED_DISPUTE_STATUSES.has(st) && st !== "SETTLED") {
+        openDisputesCount += 1;
+      } else {
+        legalRetentionRecordsCount += 1;
+      }
+    });
   }
 
-  await itemRef.delete();
-  await recordAuditLog(
-    callerUid,
-    request.auth?.token?.email || callerUid,
-    isAdmin ? "ADMIN" : "RENTER",
-    "DELETE_ITEM",
-    itemId,
-    "ITEM",
-    `Deleted rental listing "${item.title || itemId}"`,
-    { itemId, ownerId: item.ownerId }
-  );
+  // Also check ownerSettlements or damageClaims linked directly by itemId (even without bookingId chunk)
+  const [directSettlements, directClaims] = await Promise.all([
+    db.collection("ownerSettlements").where("itemId", "==", itemId).get(),
+    db.collection(DAMAGE_CLAIMS_COLLECTION).where("itemId", "==", itemId).get(),
+  ]);
+  const countedBookingSet = new Set(bookingIds);
+  directSettlements.docs.forEach((d) => {
+    const bId = String(d.data()?.bookingId || "");
+    if (bId && countedBookingSet.has(bId)) return;
+    const st = String(d.data()?.status || "").trim().toUpperCase();
+    if (OUTSTANDING_SETTLEMENT_STATUSES.has(st)) {
+      outstandingSettlementsCount += 1;
+    } else if (RETENTION_SETTLEMENT_STATUSES.has(st)) {
+      legalRetentionRecordsCount += 1;
+    }
+  });
+  directClaims.docs.forEach((d) => {
+    const bId = String(d.data()?.bookingId || "");
+    if (bId && countedBookingSet.has(bId)) return;
+    const st = String(d.data()?.status || "").trim().toUpperCase();
+    if (!CLOSED_DISPUTE_STATUSES.has(st) && st !== "SETTLED") {
+      openDisputesCount += 1;
+    } else {
+      legalRetentionRecordsCount += 1;
+    }
+  });
 
-  return { success: true, itemId, deleted: true };
-});
+  const disputeLinkedBookingIds = new Set<string>();
+  disputeDocs.forEach((d) => {
+    const data = d.data() || {};
+    const st = String(data.status || "OPEN").trim().toUpperCase();
+    const bId = String(data.bookingId || "");
+    if (bId) disputeLinkedBookingIds.add(bId);
+    if (!CLOSED_DISPUTE_STATUSES.has(st)) {
+      openDisputesCount += 1;
+    } else {
+      legalRetentionRecordsCount += 1;
+    }
+  });
+  disputedBookingIds.forEach((bId) => {
+    if (!disputeLinkedBookingIds.has(bId)) {
+      openDisputesCount += 1;
+    }
+  });
+
+  const hasOperationalBlockers =
+    activeBookingsCount > 0 ||
+    pendingRequestsCount > 0 ||
+    openDisputesCount > 0 ||
+    outstandingPaymentsCount > 0 ||
+    outstandingDepositsCount > 0 ||
+    outstandingSettlementsCount > 0;
+
+  const hasRetentionBlockers = completedBookingsCount > 0 || legalRetentionRecordsCount > 0;
+  const canPermanentlyDelete = !hasOperationalBlockers && !hasRetentionBlockers;
+  const recommendedAction: "DELETE" | "SUSPEND" | "ARCHIVE" = canPermanentlyDelete
+    ? "DELETE"
+    : hasOperationalBlockers
+      ? "SUSPEND"
+      : "ARCHIVE";
+
+  const parts: string[] = [];
+  if (activeBookingsCount > 0) parts.push(`${activeBookingsCount} active booking(s)`);
+  if (pendingRequestsCount > 0) parts.push(`${pendingRequestsCount} pending request(s)`);
+  if (openDisputesCount > 0) parts.push(`${openDisputesCount} open dispute(s)`);
+  if (outstandingSettlementsCount > 0) parts.push(`${outstandingSettlementsCount} outstanding settlement(s)`);
+  if (outstandingPaymentsCount > 0) parts.push(`${outstandingPaymentsCount} outstanding payment(s)`);
+  if (outstandingDepositsCount > 0) parts.push(`${outstandingDepositsCount} held deposit(s)`);
+  if (completedBookingsCount > 0) parts.push(`${completedBookingsCount} completed booking(s) under financial retention`);
+  else if (legalRetentionRecordsCount > 0) parts.push(`${legalRetentionRecordsCount} protected financial/legal record(s)`);
+
+  const summaryReason = canPermanentlyDelete
+    ? "Eligible for permanent deletion (no bookings, disputes, payments, deposits, settlements, or retention records reference this listing)."
+    : `Permanent deletion blocked: ${parts.join(", ")}. ${
+        recommendedAction === "SUSPEND"
+          ? "Suspend this listing to immediately stop new bookings while preserving active records."
+          : "Archive this listing to remove it from the public marketplace while retaining historical financial and audit records."
+      }`;
+
+  return {
+    itemId,
+    activeBookingsCount,
+    pendingRequestsCount,
+    completedBookingsCount,
+    openDisputesCount,
+    outstandingPaymentsCount,
+    outstandingDepositsCount,
+    outstandingSettlementsCount,
+    legalRetentionRecordsCount,
+    totalBookingsCount: bookingsSnap.size,
+    canPermanentlyDelete,
+    recommendedAction,
+    summaryReason,
+  };
+}
+
+export const getListingLifecycleSummary = onCall(
+  { enforceAppCheck: ENFORCE_APP_CHECK, invoker: "public" },
+  async (request) => {
+    const callerUid = requireAuthUid(request);
+    const itemId = requireNonEmptyString(request.data?.itemId, "itemId");
+
+    const itemDoc = await db.collection(ITEMS_COLLECTION).doc(itemId).get();
+    if (!itemDoc.exists) {
+      throw new HttpsError("not-found", "Rental item not found.");
+    }
+    const item = itemDoc.data()!;
+    if (item.ownerId !== callerUid) {
+      await verifyCallerAdmin(callerUid, "LISTINGS_VIEW", request.auth?.token);
+    }
+
+    const summary = await evaluateListingDeletionEligibility(itemId);
+    return { success: true, ...summary };
+  }
+);
+
+export const suspendListing = onCall(
+  { enforceAppCheck: ENFORCE_APP_CHECK, invoker: "public" },
+  async (request) => {
+    const callerUid = requireAuthUid(request);
+    const callerAdmin = await verifyCallerAdmin(callerUid, "MODERATE_ITEMS", request.auth?.token);
+    const itemId = requireNonEmptyString(request.data?.itemId, "itemId");
+    const reason = requireNonEmptyString(request.data?.reason, "reason").slice(0, 500);
+    if (reason.length < 5) {
+      throw new HttpsError("invalid-argument", "A suspension reason of at least 5 characters is required.");
+    }
+
+    const itemRef = db.collection(ITEMS_COLLECTION).doc(itemId);
+    const itemDoc = await itemRef.get();
+    if (!itemDoc.exists) throw new HttpsError("not-found", "Rental listing not found.");
+    const item = itemDoc.data()!;
+    const prevStatus = String(item.moderationStatus || (item.approvedByAdmin ? "APPROVED" : "PENDING_REVIEW"));
+    const now = Date.now();
+
+    await itemRef.update({
+      approvedByAdmin: false,
+      isAvailable: false,
+      available: false,
+      moderationStatus: "SUSPENDED",
+      inventoryStatus: "INACTIVE",
+      moderationReason: reason,
+      suspendedBy: callerAdmin.uid,
+      suspendedReason: reason,
+      suspendedAt: now,
+      moderatedBy: callerAdmin.uid,
+      moderatedAt: now,
+      updatedAt: now,
+    });
+
+    await recordAuditLog(
+      callerAdmin.uid,
+      callerAdmin.email,
+      callerAdmin.role,
+      "SUSPEND_ITEM",
+      itemId,
+      "ITEM",
+      `Suspended listing "${item.title || itemId}". Reason: ${reason}`,
+      { itemId, ownerId: item.ownerId, previousStatus: prevStatus, newStatus: "SUSPENDED", reason }
+    );
+
+    if (item.ownerId) {
+      const notifDoc = db.collection("notifications").doc();
+      await notifDoc.set({
+        id: notifDoc.id,
+        recipientUid: item.ownerId,
+        recipientEmail: String(item.ownerEmail || "").toLowerCase(),
+        subject: "Listing Suspended",
+        body: `Your listing "${item.title || itemId}" has been suspended from new bookings. Existing bookings remain intact. Reason: ${reason}`,
+        eventType: "LISTING_REJECTED",
+        relatedEntityType: "LISTING",
+        relatedEntityId: itemId,
+        actionType: "OPEN_LISTING",
+        targetRole: "RENTER",
+        timestamp: now,
+        isRead: false,
+      });
+    }
+
+    return {
+      success: true,
+      itemId,
+      moderationStatus: "SUSPENDED",
+      inventoryStatus: "INACTIVE",
+      isAvailable: false,
+      suspendedBy: callerAdmin.uid,
+      suspendedAt: now,
+    };
+  }
+);
+
+export const reactivateListing = onCall(
+  { enforceAppCheck: ENFORCE_APP_CHECK, invoker: "public" },
+  async (request) => {
+    const callerUid = requireAuthUid(request);
+    const callerAdmin = await verifyCallerAdmin(callerUid, "MODERATE_ITEMS", request.auth?.token);
+    const itemId = requireNonEmptyString(request.data?.itemId, "itemId");
+    const reason = typeof request.data?.reason === "string"
+      ? request.data.reason.trim().slice(0, 500)
+      : "Listing verified safe for marketplace reactivation.";
+
+    const itemRef = db.collection(ITEMS_COLLECTION).doc(itemId);
+    const itemDoc = await itemRef.get();
+    if (!itemDoc.exists) throw new HttpsError("not-found", "Rental listing not found.");
+    const item = itemDoc.data()!;
+
+    if (item.ownerId === callerUid) {
+      throw new HttpsError("failed-precondition", "Owners cannot reactivate their own suspended or archived listings.");
+    }
+
+    const ownerDoc = await db.collection(USERS_COLLECTION).doc(item.ownerId).get();
+    if (!ownerDoc.exists) throw new HttpsError("failed-precondition", "Listing owner account does not exist.");
+    const owner = ownerDoc.data()!;
+    if (owner.status === "SUSPENDED" || owner.isBanned === true || owner.status === "DELETED") {
+      throw new HttpsError("failed-precondition", "Cannot reactivate listing while owner account is suspended or deleted.");
+    }
+    if (owner.kycVerified !== true || owner.kycStatus !== "VERIFIED") {
+      throw new HttpsError("failed-precondition", "Owner KYC must be VERIFIED before listing reactivation.");
+    }
+
+    const prevStatus = String(item.moderationStatus || "SUSPENDED");
+    const committed = await computeCommittedUnitsFromBookings(itemId);
+    const stock = computeStockBreakdown({
+      totalStock: item.totalStock,
+      reservedStock: committed.reservedStock,
+      activeRentalStock: committed.activeRentalStock,
+      underMaintenanceStock: item.underMaintenanceStock,
+      damagedUnavailableStock: item.damagedUnavailableStock,
+    });
+    const now = Date.now();
+
+    await itemRef.update({
+      approvedByAdmin: true,
+      moderationStatus: "APPROVED",
+      inventoryStatus: "ACTIVE",
+      moderationReason: "",
+      reactivatedBy: callerAdmin.uid,
+      reactivatedReason: reason,
+      reactivatedAt: now,
+      moderatedBy: callerAdmin.uid,
+      moderatedAt: now,
+      reservedStock: stock.reservedStock,
+      activeRentalStock: stock.activeRentalStock,
+      availableStock: stock.availableStock,
+      isAvailable: stock.availableStock > 0,
+      available: stock.availableStock > 0,
+      updatedAt: now,
+    });
+
+    await recordAuditLog(
+      callerAdmin.uid,
+      callerAdmin.email,
+      callerAdmin.role,
+      "REACTIVATE_ITEM",
+      itemId,
+      "ITEM",
+      `Reactivated listing "${item.title || itemId}". Reason: ${reason}`,
+      { itemId, ownerId: item.ownerId, previousStatus: prevStatus, newStatus: "APPROVED", reason }
+    );
+
+    if (item.ownerId) {
+      const notifDoc = db.collection("notifications").doc();
+      await notifDoc.set({
+        id: notifDoc.id,
+        recipientUid: item.ownerId,
+        recipientEmail: String(item.ownerEmail || owner.email || "").toLowerCase(),
+        subject: "Listing Reactivated",
+        body: `Your listing "${item.title || itemId}" has been reactivated and is live in the marketplace.`,
+        eventType: "LISTING_APPROVED",
+        relatedEntityType: "LISTING",
+        relatedEntityId: itemId,
+        actionType: "OPEN_LISTING",
+        targetRole: "RENTER",
+        timestamp: now,
+        isRead: false,
+      });
+    }
+
+    return {
+      success: true,
+      itemId,
+      moderationStatus: "APPROVED",
+      inventoryStatus: "ACTIVE",
+      approvedByAdmin: true,
+    };
+  }
+);
+
+export const archiveListing = onCall(
+  { enforceAppCheck: ENFORCE_APP_CHECK, invoker: "public" },
+  async (request) => {
+    const callerUid = requireAuthUid(request);
+    const itemId = requireNonEmptyString(request.data?.itemId, "itemId");
+    const rawReason = typeof request.data?.reason === "string" ? request.data.reason.trim().slice(0, 500) : "";
+
+    const itemRef = db.collection(ITEMS_COLLECTION).doc(itemId);
+    const itemDoc = await itemRef.get();
+    if (!itemDoc.exists) throw new HttpsError("not-found", "Rental listing not found.");
+    const item = itemDoc.data()!;
+
+    const isOwner = item.ownerId === callerUid;
+    let actorRole = "RENTER";
+    let actorEmail = String(request.auth?.token?.email || callerUid);
+
+    if (!isOwner) {
+      const callerAdmin = await verifyCallerAdmin(callerUid, "MODERATE_ITEMS", request.auth?.token);
+      actorRole = callerAdmin.role;
+      actorEmail = callerAdmin.email;
+      if (rawReason.length < 5) {
+        throw new HttpsError("invalid-argument", "An archive reason of at least 5 characters is required.");
+      }
+    } else if (item.moderationStatus === "SUSPENDED") {
+      throw new HttpsError("failed-precondition", "Suspended listings can only be managed by administration.");
+    }
+
+    const reason = rawReason || "Archived by listing owner.";
+    const prevStatus = String(item.moderationStatus || (item.approvedByAdmin ? "APPROVED" : "PENDING_REVIEW"));
+    const now = Date.now();
+
+    await itemRef.update({
+      approvedByAdmin: false,
+      isAvailable: false,
+      available: false,
+      moderationStatus: "ARCHIVED",
+      inventoryStatus: "ARCHIVED",
+      moderationReason: reason,
+      archivedBy: callerUid,
+      archivedReason: reason,
+      archivedAt: now,
+      updatedAt: now,
+    });
+
+    await recordAuditLog(
+      callerUid,
+      actorEmail,
+      actorRole,
+      "ARCHIVE_ITEM",
+      itemId,
+      "ITEM",
+      `Archived listing "${item.title || itemId}" (historical bookings & financial records preserved). Reason: ${reason}`,
+      { itemId, ownerId: item.ownerId, previousStatus: prevStatus, newStatus: "ARCHIVED", reason }
+    );
+
+    if (!isOwner && item.ownerId) {
+      const notifDoc = db.collection("notifications").doc();
+      await notifDoc.set({
+        id: notifDoc.id,
+        recipientUid: item.ownerId,
+        recipientEmail: String(item.ownerEmail || "").toLowerCase(),
+        subject: "Listing Archived",
+        body: `Your listing "${item.title || itemId}" has been archived and removed from public discovery. Historical booking and payment records remain preserved. Reason: ${reason}`,
+        eventType: "LISTING_REJECTED",
+        relatedEntityType: "LISTING",
+        relatedEntityId: itemId,
+        actionType: "OPEN_LISTING",
+        targetRole: "RENTER",
+        timestamp: now,
+        isRead: false,
+      });
+    }
+
+    return {
+      success: true,
+      itemId,
+      moderationStatus: "ARCHIVED",
+      inventoryStatus: "ARCHIVED",
+      archivedAt: now,
+    };
+  }
+);
+
+export const deleteRentalItem = onCall(
+  { enforceAppCheck: ENFORCE_APP_CHECK, invoker: "public" },
+  async (request) => {
+    const callerUid = requireAuthUid(request);
+    const itemId = requireNonEmptyString(request.data?.itemId, "itemId");
+    const reason = typeof request.data?.reason === "string" ? request.data.reason.trim().slice(0, 500) : "";
+
+    const itemRef = db.collection(ITEMS_COLLECTION).doc(itemId);
+    const itemDoc = await itemRef.get();
+    if (!itemDoc.exists) {
+      throw new HttpsError("not-found", "Rental item not found.");
+    }
+    const item = itemDoc.data()!;
+    const isOwner = item.ownerId === callerUid;
+    let actorRole = "RENTER";
+    let actorEmail = String(request.auth?.token?.email || callerUid);
+
+    if (!isOwner) {
+      const callerAdmin = await verifyCallerAdmin(callerUid, "MODERATE_ITEMS", request.auth?.token);
+      actorRole = callerAdmin.role;
+      actorEmail = callerAdmin.email;
+    }
+
+    const eligibility = await evaluateListingDeletionEligibility(itemId);
+    if (!eligibility.canPermanentlyDelete) {
+      throw new HttpsError("failed-precondition", eligibility.summaryReason, {
+        code: "LISTING_DELETION_BLOCKED",
+        itemId,
+        activeBookingsCount: eligibility.activeBookingsCount,
+        pendingRequestsCount: eligibility.pendingRequestsCount,
+        completedBookingsCount: eligibility.completedBookingsCount,
+        openDisputesCount: eligibility.openDisputesCount,
+        outstandingPaymentsCount: eligibility.outstandingPaymentsCount,
+        outstandingDepositsCount: eligibility.outstandingDepositsCount,
+        outstandingSettlementsCount: eligibility.outstandingSettlementsCount,
+        legalRetentionRecordsCount: eligibility.legalRetentionRecordsCount,
+        totalBookingsCount: eligibility.totalBookingsCount,
+        recommendedAction: eligibility.recommendedAction,
+      });
+    }
+
+    await itemRef.delete();
+    await recordAuditLog(
+      callerUid,
+      actorEmail,
+      actorRole,
+      "DELETE_ITEM",
+      itemId,
+      "ITEM",
+      `Permanently deleted rental listing "${item.title || itemId}"${reason ? `. Reason: ${reason}` : ""}`,
+      {
+        itemId,
+        ownerId: item.ownerId,
+        previousStatus: String(item.moderationStatus || ""),
+        reason: reason || "Permanent deletion verified with zero protected records",
+      }
+    );
+
+    return { success: true, itemId, deleted: true };
+  }
+);
 
 // 17. APPROVE LISTING (ADMIN ONLY; BLOCKS OWNER SELF-APPROVAL)
 export const approveListing = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, async (request) => {
@@ -3738,44 +4333,7 @@ export const rejectListing = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, asyn
   return { success: true, itemId, moderationStatus: nextStatus, approvedByAdmin: false };
 });
 
-// 19. SUSPEND LISTING (ADMIN ONLY)
-export const suspendListing = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, async (request) => {
-  const callerUid = requireAuthUid(request);
-  const callerAdmin = await verifyCallerAdmin(callerUid, "MODERATE_ITEMS", request.auth?.token);
-  const data = request.data || {};
-  const itemId = requireNonEmptyString(data.itemId, "itemId");
-  const reason = requireNonEmptyString(data.reason, "reason").slice(0, 500);
-
-  const itemRef = db.collection(ITEMS_COLLECTION).doc(itemId);
-  const itemDoc = await itemRef.get();
-  if (!itemDoc.exists) throw new HttpsError("not-found", "Listing not found.");
-  const item = itemDoc.data()!;
-  const now = Date.now();
-
-  await itemRef.update({
-    approvedByAdmin: false,
-    moderationStatus: "SUSPENDED",
-    moderationReason: reason,
-    moderatedBy: callerAdmin.uid,
-    moderatedAt: now,
-    inventoryStatus: "INACTIVE",
-    isAvailable: false,
-    updatedAt: now,
-  });
-
-  await recordAuditLog(
-    callerAdmin.uid,
-    callerAdmin.email,
-    callerAdmin.role,
-    "SUSPEND_ITEM",
-    itemId,
-    "ITEM",
-    `Suspended listing "${item.title || itemId}". Reason: ${reason}`,
-    { itemId, ownerId: item.ownerId, reason }
-  );
-
-  return { success: true, itemId, moderationStatus: "SUSPENDED", isAvailable: false };
-});
+// (19. suspendListing is implemented above alongside reactivateListing, archiveListing, and deleteRentalItem)
 
 // 20. CALCULATE AVAILABLE STOCK (SERVER AUTHORITY)
 export const calculateAvailableStock = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, async (request) => {
@@ -4364,8 +4922,10 @@ export const validateBooking = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, as
     !item.isAvailable ||
     item.approvedByAdmin === false ||
     item.moderationStatus === "SUSPENDED" ||
+    item.moderationStatus === "ARCHIVED" ||
     item.moderationStatus === "REJECTED" ||
-    item.inventoryStatus === "INACTIVE"
+    item.inventoryStatus === "INACTIVE" ||
+    item.inventoryStatus === "ARCHIVED"
   ) {
     throw new HttpsError("failed-precondition", "This listing is inactive or not approved for booking.");
   }
@@ -4473,7 +5033,7 @@ export const validateBooking = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, as
 });
 
 // 8. CREATE RENTAL BOOKING (ATOMIC TRANSACTION WITH RESERVATIONS, EXPIRY & TIMELINE)
-export const createRentalBooking = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, async (request) => {
+export const createRentalBooking = onCall({ enforceAppCheck: ENFORCE_APP_CHECK, invoker: "public" }, async (request) => {
   const callerUid = requireAuthUid(request);
   const {
     itemId,
@@ -4542,8 +5102,10 @@ export const createRentalBooking = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }
       !item.isAvailable ||
       item.approvedByAdmin === false ||
       item.moderationStatus === "SUSPENDED" ||
+      item.moderationStatus === "ARCHIVED" ||
       item.moderationStatus === "REJECTED" ||
-      item.inventoryStatus === "INACTIVE"
+      item.inventoryStatus === "INACTIVE" ||
+      item.inventoryStatus === "ARCHIVED"
     ) {
       throw new HttpsError("failed-precondition", "This item is currently inactive, unapproved, or not available for rental.");
     }
@@ -4743,6 +5305,16 @@ export const createRentalBooking = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }
     const takerName = userData.fullName || request.auth!.token.email || "Customer";
     const takerEmail = request.auth!.token.email || userData.phoneOrEmail || "";
 
+    const resolvedPeriods = Math.max(
+      1,
+      typeof numberOfPeriods === "number" && Number.isFinite(numberOfPeriods)
+        ? Math.floor(numberOfPeriods)
+        : Math.ceil((pricingSnapshot.agreedDurationMs || 86_400_000) / 86_400_000)
+    );
+    const rentalSubtotalInr = Math.round((pricingSnapshot.rentalChargePaise || 0) / 100);
+    const refundableDepositInr = Math.round((pricingSnapshot.securityDepositPaise || 0) / 100);
+    const logisticsFeeInr = Math.round((pricingSnapshot.deliveryFeePaise || 0) / 100);
+
     const bookingData: Record<string, any> = {
       id: bookingRef.id,
       itemId: cleanItemId,
@@ -4754,9 +5326,16 @@ export const createRentalBooking = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }
       ownerId: item.ownerId,
       ownerEmail: (item.ownerEmail || ownerData.email || "").toLowerCase(),
       durationMode: normalizedMode,
+      durationDays: resolvedPeriods,
       requestedStartAt: startAt,
       requestedEndAt: endAt,
-      numberOfPeriods: numberOfPeriods || null,
+      requestedStartTimestamp: startAt,
+      requestedEndTimestamp: endAt,
+      agreedDurationMs: pricingSnapshot.agreedDurationMs,
+      numberOfPeriods: resolvedPeriods,
+      rentalSubtotalInr,
+      refundableDepositInr,
+      logisticsFeeInr,
       pricingSnapshot,
       selectedScope: selectedScope || "CITY_WIDE",
       deliveryPartner: deliveryPartner || null,
@@ -4772,9 +5351,9 @@ export const createRentalBooking = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }
       ...(isAutoAccepted ? { approvedAt: now, approvedBy: "SYSTEM_AUTO_ACCEPT" } : {}),
       reservationId: reservationRef.id,
       reservationExpiresAt,
-      actualHandoverAt: null,
-      rentalStartedAt: null,
-      rentalDueAt: null,
+      actualHandoverAt: 0,
+      rentalStartedAt: 0,
+      rentalDueAt: 0,
       rentalDurationMs: pricingSnapshot.agreedDurationMs,
       schemaVersion: 2,
       createdAt: now,
@@ -7965,8 +8544,10 @@ export const validateCart = onCall({ enforceAppCheck: ENFORCE_APP_CHECK, invoker
       (!item.isAvailable ||
         item.approvedByAdmin === false ||
         item.moderationStatus === "SUSPENDED" ||
+        item.moderationStatus === "ARCHIVED" ||
         item.moderationStatus === "REJECTED" ||
-        item.inventoryStatus === "INACTIVE")
+        item.inventoryStatus === "INACTIVE" ||
+        item.inventoryStatus === "ARCHIVED")
     ) {
       isValid = false;
       failureReason = "Listing is currently unavailable or awaiting moderation approval.";
@@ -8121,7 +8702,7 @@ export const validateCart = onCall({ enforceAppCheck: ENFORCE_APP_CHECK, invoker
   };
 });
 
-export const createCheckout = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, async (request) => {
+export const createCheckout = onCall({ enforceAppCheck: ENFORCE_APP_CHECK, invoker: "public" }, async (request) => {
   const callerUid = requireAuthUid(request);
   const userData = await verifyUserAccountActive(callerUid);
   if (userData.kycStatus === "REJECTED" || userData.kycStatus === "RE_KYC_REQUIRED") {
@@ -8281,8 +8862,10 @@ export const createCheckout = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, asy
         !item.isAvailable ||
         item.approvedByAdmin === false ||
         item.moderationStatus === "SUSPENDED" ||
+        item.moderationStatus === "ARCHIVED" ||
         item.moderationStatus === "REJECTED" ||
-        item.inventoryStatus === "INACTIVE"
+        item.inventoryStatus === "INACTIVE" ||
+        item.inventoryStatus === "ARCHIVED"
       ) {
         throw new HttpsError("failed-precondition", `Item "${item.title}" is currently unavailable or not approved.`);
       }
@@ -8364,6 +8947,13 @@ export const createCheckout = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, asy
       const reservationRef = db.collection(INVENTORY_RESERVATIONS_COLLECTION).doc(bookingRef.id);
       const ownerEmail = (item.ownerEmail || ownerData.email || "").toLowerCase();
 
+      const resolvedLinePeriods = Math.max(
+        1,
+        typeof line.numberOfPeriods === "number" && Number.isFinite(line.numberOfPeriods)
+          ? Math.floor(line.numberOfPeriods)
+          : Math.ceil((pricingSnapshot.agreedDurationMs || 86_400_000) / 86_400_000)
+      );
+
       const bookingData: Record<string, any> = {
         id: bookingRef.id,
         checkoutId: checkoutRef.id,
@@ -8376,9 +8966,16 @@ export const createCheckout = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, asy
         ownerId: item.ownerId,
         ownerEmail,
         durationMode: line.durationMode,
+        durationDays: resolvedLinePeriods,
         requestedStartAt: line.requestedStartAt,
         requestedEndAt: line.requestedEndAt,
-        numberOfPeriods: line.numberOfPeriods,
+        requestedStartTimestamp: line.requestedStartAt,
+        requestedEndTimestamp: line.requestedEndAt,
+        agreedDurationMs: pricingSnapshot.agreedDurationMs,
+        numberOfPeriods: resolvedLinePeriods,
+        rentalSubtotalInr: Math.round((pricingSnapshot.rentalChargePaise || 0) / 100),
+        refundableDepositInr: Math.round((pricingSnapshot.securityDepositPaise || 0) / 100),
+        logisticsFeeInr: Math.round((pricingSnapshot.deliveryFeePaise || 0) / 100),
         pricingSnapshot,
         selectedScope: line.selectedScope,
         deliveryPartner: line.deliveryPartner,
@@ -8391,9 +8988,9 @@ export const createCheckout = onCall({ enforceAppCheck: ENFORCE_APP_CHECK }, asy
         status: initialBookingStatus,
         reservationId: reservationRef.id,
         reservationExpiresAt,
-        actualHandoverAt: null,
-        rentalStartedAt: null,
-        rentalDueAt: null,
+        actualHandoverAt: 0,
+        rentalStartedAt: 0,
+        rentalDueAt: 0,
         rentalDurationMs: pricingSnapshot.agreedDurationMs,
         schemaVersion: 2,
         createdAt: now,

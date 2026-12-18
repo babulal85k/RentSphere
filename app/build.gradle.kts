@@ -30,6 +30,40 @@ android {
         versionCode = 4
         versionName = "1.0.4"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        // Keep only languages supported by RentSphere (English & Hindi); strips 75+ unused library locales
+        resourceConfigurations += listOf("en", "hi")
+    }
+
+    bundle {
+        abi {
+            enableSplit = true
+        }
+        density {
+            enableSplit = true
+        }
+        language {
+            enableSplit = true
+        }
+    }
+
+    packaging {
+        resources {
+            // Strip unused protobuf descriptors and duplicate license/metadata files from APK & AAB
+            excludes += setOf(
+                "google/**/*.proto",
+                "**/*.proto",
+                "DebugProbesKt.bin",
+                "META-INF/DEPENDENCIES",
+                "META-INF/LICENSE",
+                "META-INF/LICENSE.txt",
+                "META-INF/LICENSE.md",
+                "META-INF/NOTICE",
+                "META-INF/NOTICE.txt",
+                "META-INF/NOTICE.md",
+                "META-INF/AL2.0",
+                "META-INF/LGPL2.1"
+            )
+        }
     }
 
     testOptions {
@@ -95,8 +129,7 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.activity:activity-compose:1.9.3")
-    implementation("androidx.navigation:navigation-compose:2.8.5")
-    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
 
     val firebaseBom = platform("com.google.firebase:firebase-bom:34.18.0")
     implementation(firebaseBom)

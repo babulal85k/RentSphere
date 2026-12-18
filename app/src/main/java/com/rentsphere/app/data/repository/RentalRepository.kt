@@ -23,6 +23,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -78,21 +79,43 @@ class RentalRepository(
         return item.isAvailable &&
             item.isApprovedByAdmin &&
             !item.moderationStatus.equals("SUSPENDED", ignoreCase = true) &&
+            !item.moderationStatus.equals("ARCHIVED", ignoreCase = true) &&
             !item.moderationStatus.equals("REJECTED", ignoreCase = true) &&
             !item.moderationStatus.equals("PENDING_REVIEW", ignoreCase = true) &&
             item.inventoryStatus.equals("ACTIVE", ignoreCase = true)
+    }
+
+    @Volatile
+    private var cachedFirstPage: PaginatedItemsPage? = null
+    @Volatile
+    private var cachedFirstPageAtMs: Long = 0L
+    private val uploadedThumbnailByOriginalUrl = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    fun invalidateCatalogCache() {
+        cachedFirstPage = null
+        cachedFirstPageAtMs = 0L
     }
 
     /**
      * Cursor-paginated Firestore fetch for approved marketplace listings.
      * Uses the deployed composite index (approvedByAdmin ASC, isAvailable ASC, createdAt DESC)
      * and gracefully falls back to document-ID cursor pagination for legacy items lacking createdAt.
+     * Caches page 1 for 60s in memory to prevent redundant Firestore reads on tab/config transitions.
      */
     suspend fun fetchApprovedItemsPage(
         pageSize: Int = 16,
         lastDocument: com.google.firebase.firestore.DocumentSnapshot? = null,
-        useFallbackCursor: Boolean = false
+        useFallbackCursor: Boolean = false,
+        forceRefresh: Boolean = false
     ): Result<PaginatedItemsPage> = runCatching {
+        val now = System.currentTimeMillis()
+        if (lastDocument == null && !forceRefresh) {
+            val cached = cachedFirstPage
+            if (cached != null && (now - cachedFirstPageAtMs) < 60_000L) {
+                return@runCatching cached
+            }
+        }
+
         val safePageSize = pageSize.coerceIn(4, 40).toLong()
 
         suspend fun runIndexedQuery(): com.google.firebase.firestore.QuerySnapshot {
@@ -134,12 +157,17 @@ class RentalRepository(
         val parsed = docs.mapNotNull { parseRentalItemDoc(it) }
             .filter { isEligiblePublicListing(it) }
 
-        PaginatedItemsPage(
+        val page = PaginatedItemsPage(
             items = parsed,
             lastDocument = docs.lastOrNull(),
             hasMore = docs.size >= safePageSize.toInt(),
             usedFallbackCursor = usedFallback
         )
+        if (lastDocument == null) {
+            cachedFirstPage = page
+            cachedFirstPageAtMs = System.currentTimeMillis()
+        }
+        page
     }
 
     /** Real-time stream of approved & available rental items (bounded for efficiency) */
@@ -191,26 +219,238 @@ class RentalRepository(
         awaitClose { registration.remove() }
     }
 
-    /** Real-time stream of bookings visible to Taker, Renter (owner), Admin, or Super Admin */
-    fun observeBookingsForUser(user: UserProfile): Flow<List<BookingRequest>> = callbackFlow {
-        val query: Query = when (user.effectiveRole) {
+    private fun readLongField(raw: Any?, default: Long = 0L): Long {
+        return when (raw) {
+            is Number -> raw.toLong()
+            is com.google.firebase.Timestamp -> raw.toDate().time
+            is String -> raw.trim().toLongOrNull() ?: default
+            else -> default
+        }
+    }
+
+    private fun readIntField(raw: Any?, default: Int = 0): Int {
+        return when (raw) {
+            is Number -> raw.toInt()
+            is String -> raw.trim().toIntOrNull() ?: default
+            else -> default
+        }
+    }
+
+    private fun parsePricingSnapshot(raw: Any?): BookingPricingSnapshot? {
+        val map = raw as? Map<*, *> ?: return null
+        return BookingPricingSnapshot(
+            durationMode = (map["durationMode"] as? String)?.ifBlank { "twenty_four_hour_periods" } ?: "twenty_four_hour_periods",
+            agreedDurationMs = readLongField(map["agreedDurationMs"]),
+            numberOfPeriods = readIntField(map["numberOfPeriods"], 1).coerceAtLeast(1),
+            rentalChargePaise = readLongField(map["rentalChargePaise"]),
+            securityDepositPaise = readLongField(map["securityDepositPaise"]),
+            deliveryFeePaise = readLongField(map["deliveryFeePaise"]),
+            taxesPaise = readLongField(map["taxesPaise"]),
+            discountsPaise = readLongField(map["discountsPaise"]),
+            grandTotalPaise = readLongField(map["grandTotalPaise"]),
+            platformCommissionPaise = readLongField(map["platformCommissionPaise"]),
+            currency = (map["currency"] as? String)?.ifBlank { "INR" } ?: "INR",
+            calculatedAt = readLongField(map["calculatedAt"]),
+            rentalDurationMode = (map["rentalDurationMode"] as? String).orEmpty(),
+            taxPaise = readLongField(map["taxPaise"]),
+            discountPaise = readLongField(map["discountPaise"]),
+            totalAmountPaise = readLongField(map["totalAmountPaise"])
+        )
+    }
+
+    /**
+     * Resilient Firestore booking parser supporting both Schema v2 backend docs (which may store
+     * null unset timestamps, `requestedStartAt`/`requestedEndAt`, `rentalDurationMs`, and paise
+     * `pricingSnapshot`) and legacy docs without silently dropping records on `toObject()` failures.
+     */
+    internal fun parseBookingDocument(doc: com.google.firebase.firestore.DocumentSnapshot): BookingRequest? {
+        val data = doc.data ?: return null
+        val pricingSnapshot = parsePricingSnapshot(data["pricingSnapshot"])
+        val statusRaw = (data["status"] as? String)?.trim()?.uppercase().orEmpty()
+        val parsedStatus = runCatching { BookingStatus.valueOf(statusRaw) }.getOrElse {
+            when (statusRaw) {
+                "PAYMENT_PENDING" -> BookingStatus.PENDING_PAYMENT
+                "APPROVED", "CONFIRMED" -> BookingStatus.APPROVED_AWAITING_PICKUP
+                "IN_USE" -> BookingStatus.ACTIVE_IN_USE
+                else -> BookingStatus.PENDING_APPROVAL
+            }
+        }
+        val scopeRaw = (data["selectedScope"] as? String)?.trim()?.uppercase().orEmpty()
+        val parsedScope = runCatching { GeoScope.valueOf(scopeRaw) }.getOrDefault(GeoScope.CITY_WIDE)
+        val partnerRaw = (data["deliveryPartner"] as? String)?.trim()?.uppercase().orEmpty()
+        val parsedPartner = if (partnerRaw.isNotBlank()) runCatching { DeliveryPartner.valueOf(partnerRaw) }.getOrNull() else null
+        val returnPartnerRaw = (data["returnDeliveryPartner"] as? String)?.trim()?.uppercase().orEmpty()
+        val parsedReturnPartner = if (returnPartnerRaw.isNotBlank()) runCatching { DeliveryPartner.valueOf(returnPartnerRaw) }.getOrNull() else null
+
+        val createdAt = readLongField(data["createdAt"], System.currentTimeMillis())
+        val reqStart = readLongField(data["requestedStartTimestamp"], readLongField(data["requestedStartAt"], 0L))
+        val reqEnd = readLongField(data["requestedEndTimestamp"], readLongField(data["requestedEndAt"], 0L))
+        val agreedMs = readLongField(
+            data["agreedDurationMs"],
+            readLongField(data["rentalDurationMs"], pricingSnapshot?.agreedDurationMs ?: 0L)
+        )
+        val periods = readIntField(
+            data["numberOfPeriods"],
+            pricingSnapshot?.numberOfPeriods ?: readIntField(data["durationDays"], 1)
+        ).coerceAtLeast(1)
+        val durationDays = readIntField(
+            data["durationDays"],
+            if (agreedMs > 0L) kotlin.math.ceil(agreedMs.toDouble() / 86_400_000.0).toInt().coerceAtLeast(1) else periods
+        ).coerceAtLeast(1)
+
+        val rentalSubtotalInr = readIntField(
+            data["rentalSubtotalInr"],
+            ((pricingSnapshot?.rentalChargePaise ?: 0L) / 100L).toInt()
+        )
+        val refundableDepositInr = readIntField(
+            data["refundableDepositInr"],
+            ((pricingSnapshot?.securityDepositPaise ?: 0L) / 100L).toInt()
+        )
+        val logisticsFeeInr = readIntField(
+            data["logisticsFeeInr"],
+            ((pricingSnapshot?.deliveryFeePaise ?: 0L) / 100L).toInt()
+        )
+
+        return BookingRequest(
+            id = (data["id"] as? String)?.ifBlank { doc.id } ?: doc.id,
+            itemId = (data["itemId"] as? String).orEmpty(),
+            itemTitle = (data["itemTitle"] as? String).orEmpty(),
+            takerId = (data["takerId"] as? String).orEmpty(),
+            takerName = (data["takerName"] as? String).orEmpty(),
+            takerEmail = (data["takerEmail"] as? String).orEmpty(),
+            ownerId = (data["ownerId"] as? String).orEmpty(),
+            ownerEmail = (data["ownerEmail"] as? String).orEmpty(),
+            selectedScope = parsedScope,
+            durationDays = durationDays,
+            rentalSubtotalInr = rentalSubtotalInr,
+            damageShieldInr = readIntField(data["damageShieldInr"]),
+            logisticsFeeInr = logisticsFeeInr,
+            refundableDepositInr = refundableDepositInr,
+            status = parsedStatus,
+            handoverRecordId = data["handoverRecordId"] as? String,
+            deliveryPartner = parsedPartner,
+            trackingNumber = data["trackingNumber"] as? String,
+            returnDeliveryPartner = parsedReturnPartner,
+            returnTrackingNumber = data["returnTrackingNumber"] as? String,
+            startDateDelayDays = readIntField(data["startDateDelayDays"]),
+            extendedDays = readIntField(data["extendedDays"]),
+            rentalStartTimestamp = readLongField(data["rentalStartTimestamp"], reqStart),
+            rentalEndTimestamp = readLongField(data["rentalEndTimestamp"], reqEnd),
+            isEarlyReturnRequested = data["isEarlyReturnRequested"] as? Boolean ?: false,
+            earlyReturnNotes = (data["earlyReturnNotes"] as? String).orEmpty(),
+            returnProofImageUrl = data["returnProofImageUrl"] as? String,
+            isRecentPhotoRequested = data["isRecentPhotoRequested"] as? Boolean ?: false,
+            recentConditionImageUrl = data["recentConditionImageUrl"] as? String,
+            declineReason = (data["declineReason"] as? String).orEmpty(),
+            createdAt = createdAt,
+            durationMode = (data["durationMode"] as? String)?.ifBlank { "TWENTY_FOUR_HOUR_PERIODS" } ?: "TWENTY_FOUR_HOUR_PERIODS",
+            numberOfPeriods = periods,
+            requestedStartTimestamp = reqStart,
+            requestedEndTimestamp = reqEnd,
+            agreedDurationMs = agreedMs,
+            actualHandoverAt = readLongField(data["actualHandoverAt"]),
+            rentalDueAt = readLongField(data["rentalDueAt"]),
+            rentalStartedAt = readLongField(data["rentalStartedAt"]),
+            actualRentalDurationMs = readLongField(data["actualRentalDurationMs"]),
+            returnReceivedAt = readLongField(data["returnReceivedAt"]),
+            overdueDurationMs = readLongField(data["overdueDurationMs"]),
+            lateFeePaise = readLongField(data["lateFeePaise"]),
+            responsibleDelayParty = (data["responsibleDelayParty"] as? String)?.ifBlank { "NONE" } ?: "NONE",
+            pricingSnapshot = pricingSnapshot,
+            returnMethod = (data["returnMethod"] as? String)?.ifBlank { "VENDOR_PICKUP" } ?: "VENDOR_PICKUP",
+            returnStatus = (data["returnStatus"] as? String)?.ifBlank { "NOT_REQUESTED" } ?: "NOT_REQUESTED",
+            paymentMethod = (data["paymentMethod"] as? String)?.ifBlank { "CASH_ON_DELIVERY" } ?: "CASH_ON_DELIVERY",
+            quantity = readIntField(data["quantity"], 1).coerceAtLeast(1),
+            checkoutId = data["checkoutId"] as? String,
+            paymentStatus = (data["paymentStatus"] as? String)?.ifBlank { "PENDING" } ?: "PENDING",
+            paymentId = data["paymentId"] as? String,
+            deliveryMethod = (data["deliveryMethod"] as? String)?.ifBlank { "VENDOR_DELIVERY" } ?: "VENDOR_DELIVERY",
+            deliveryAddress = (data["deliveryAddress"] as? String).orEmpty(),
+            destinationPinCode = data["destinationPinCode"] as? String,
+            activeReturnRequestId = data["activeReturnRequestId"] as? String,
+            cancellationReason = (data["cancellationReason"] as? String).orEmpty(),
+            deliveryTrackingStatus = (data["deliveryTrackingStatus"] as? String).orEmpty(),
+            trackingSource = (data["trackingSource"] as? String).orEmpty(),
+            deliveryProofImageUrl = data["deliveryProofImageUrl"] as? String,
+            deliveryFailureReason = (data["deliveryFailureReason"] as? String).orEmpty(),
+            deliveryNotes = (data["deliveryNotes"] as? String).orEmpty(),
+            deliveryUpdatedAt = readLongField(data["deliveryUpdatedAt"]),
+            reservationId = (data["reservationId"] as? String).orEmpty(),
+            reservationExpiresAt = readLongField(data["reservationExpiresAt"]),
+            handoverChallengeToken = data["handoverChallengeToken"] as? String
+        )
+    }
+
+    private fun buildBookingsQueryForUser(user: UserProfile): Query {
+        return when (user.effectiveRole) {
             UserRole.ADMIN, UserRole.SUPER_ADMIN -> bookingsCollection
             UserRole.RENTER -> bookingsCollection.whereEqualTo("ownerId", user.uid)
             UserRole.TAKER -> bookingsCollection.whereEqualTo("takerId", user.uid)
         }
+    }
 
+    /**
+     * Error-aware real-time stream of bookings scoped strictly to Borrower (takerId),
+     * Owner (ownerId), or authorized Admin. Never silently turns Firestore errors into empty lists.
+     */
+    fun observeBookingsStateForUser(user: UserProfile): Flow<BookingsStreamState> = callbackFlow {
+        if (user.uid.isBlank()) {
+            trySend(BookingsStreamState(bookings = emptyList(), isLoading = false))
+            awaitClose {}
+            return@callbackFlow
+        }
+        trySend(BookingsStreamState(bookings = emptyList(), isLoading = true))
+        val query = buildBookingsQueryForUser(user)
         val registration = query.addSnapshotListener { snapshot, error ->
             if (error != null) {
-                trySend(emptyList())
+                val isPermDenied = error.code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED
+                Log.e("RentalRepository", "observeBookingsForUser failed (${user.effectiveRole}, uid=${user.uid}): ${error.message}", error)
+                val friendly = if (isPermDenied) {
+                    "Permission denied while loading bookings. Please sign out and sign in again, or contact support if this persists."
+                } else {
+                    "Unable to load bookings right now (${error.localizedMessage ?: "network error"}). Tap Retry to refresh."
+                }
+                trySend(
+                    BookingsStreamState(
+                        bookings = emptyList(),
+                        isLoading = false,
+                        errorMessage = friendly,
+                        isPermissionDenied = isPermDenied
+                    )
+                )
                 return@addSnapshotListener
             }
             val list = snapshot?.documents?.mapNotNull { doc ->
-                runCatching { doc.toObject(BookingRequest::class.java)?.copy(id = doc.id) }.getOrNull()
-            }?.sortedBy { if (it.createdAt > 0L) it.createdAt else Long.MAX_VALUE }.orEmpty()
-            trySend(list)
+                runCatching { parseBookingDocument(doc) }
+                    .onFailure { ex -> Log.e("RentalRepository", "Failed to parse booking ${doc.id}: ${ex.message}", ex) }
+                    .getOrNull()
+            }?.sortedByDescending { it.createdAt }.orEmpty()
+            trySend(
+                BookingsStreamState(
+                    bookings = list,
+                    isLoading = false,
+                    errorMessage = null,
+                    isPermissionDenied = false
+                )
+            )
         }
         awaitClose { registration.remove() }
     }
+
+    /** One-shot authoritative Firestore refresh for pull-to-refresh and post-booking verification */
+    suspend fun fetchBookingsForUserOnce(user: UserProfile): Result<List<BookingRequest>> = runCatching {
+        if (user.uid.isBlank()) return@runCatching emptyList()
+        val snap = buildBookingsQueryForUser(user).get().await()
+        snap.documents.mapNotNull { doc ->
+            runCatching { parseBookingDocument(doc) }
+                .onFailure { ex -> Log.e("RentalRepository", "Failed to parse booking ${doc.id}: ${ex.message}", ex) }
+                .getOrNull()
+        }.sortedByDescending { it.createdAt }
+    }
+
+    /** Real-time stream of bookings visible to Taker, Renter (owner), Admin, or Super Admin */
+    fun observeBookingsForUser(user: UserProfile): Flow<List<BookingRequest>> =
+        observeBookingsStateForUser(user).map { it.bookings }
 
     /** Real-time stream of all user profiles (Borrowers & Renters) awaiting Admin KYC approval */
     fun observePendingKycUsers(): Flow<List<UserProfile>> = callbackFlow {
@@ -263,9 +503,10 @@ class RentalRepository(
         awaitClose { registration.remove() }
     }
 
-    /** Real-time stream of all reviews across items */
-    fun observeAllReviews(): Flow<List<ItemReview>> = callbackFlow {
+    /** Bounded real-time stream of recent reviews (avoids unbounded collection scans) */
+    fun observeAllReviews(limitCount: Long = 60L): Flow<List<ItemReview>> = callbackFlow {
         val registration = reviewsCollection
+            .limit(limitCount)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) {
                     trySend(emptyList())
@@ -345,7 +586,7 @@ class RentalRepository(
         val cleanId = bookingId.trim()
         if (cleanId.isBlank()) return@runCatching null
         val snap = bookingsCollection.document(cleanId).get().await()
-        if (!snap.exists()) null else snap.toObject(BookingRequest::class.java)?.copy(id = snap.id)
+        if (!snap.exists()) null else parseBookingDocument(snap)
     }
 
     suspend fun fetchItemById(itemId: String): Result<RentalItem?> = runCatching {
@@ -429,6 +670,9 @@ class RentalRepository(
             )
         }
 
+        val cleanImages = imageUrls.map { it.trim() }.filter { it.isNotBlank() }
+        val resolvedThumbs = cleanImages.mapNotNull { uploadedThumbnailByOriginalUrl[it] }
+
         val payload = hashMapOf<String, Any>(
             "title" to title.trim(),
             "category" to category.trim().ifBlank { "Electronics" },
@@ -440,7 +684,9 @@ class RentalRepository(
             "dailyRateInr" to dailyRateInr,
             "securityDepositInr" to securityDepositInr.coerceAtLeast(0),
             "maxSupportedScope" to maxSupportedScope.name,
-            "imageUrls" to imageUrls.map { it.trim() }.filter { it.isNotBlank() },
+            "imageUrls" to cleanImages,
+            "thumbnailUrl" to (resolvedThumbs.firstOrNull().orEmpty()),
+            "thumbnailUrls" to resolvedThumbs,
             "city" to resolvedCity,
             "state" to resolvedState,
             "pinCode" to resolvedPin,
@@ -470,6 +716,7 @@ class RentalRepository(
             if (!success) {
                 throw IllegalStateException("Backend refused listing creation.")
             }
+            invalidateCatalogCache()
         } catch (fnEx: Exception) {
             throw Exception(
                 RentSphereErrorHandler.parseAndLog(
@@ -566,13 +813,147 @@ class RentalRepository(
         Unit
     }
 
-    suspend fun deleteRentalItem(itemId: String, actor: UserProfile? = null, itemTitle: String = ""): Result<Unit> = runCatching {
+    private fun parseLifecycleSummaryMap(itemId: String, map: Map<*, *>, fallbackMessage: String = ""): ListingLifecycleSummary {
+        fun intVal(key: String): Int = (map[key] as? Number)?.toInt() ?: 0
+        return ListingLifecycleSummary(
+            itemId = (map["itemId"] as? String)?.ifBlank { itemId } ?: itemId,
+            activeBookingsCount = intVal("activeBookingsCount"),
+            pendingRequestsCount = intVal("pendingRequestsCount"),
+            completedBookingsCount = intVal("completedBookingsCount"),
+            openDisputesCount = intVal("openDisputesCount"),
+            outstandingPaymentsCount = intVal("outstandingPaymentsCount"),
+            outstandingDepositsCount = intVal("outstandingDepositsCount"),
+            outstandingSettlementsCount = intVal("outstandingSettlementsCount"),
+            legalRetentionRecordsCount = intVal("legalRetentionRecordsCount"),
+            totalBookingsCount = intVal("totalBookingsCount"),
+            canPermanentlyDelete = map["canPermanentlyDelete"] as? Boolean ?: false,
+            recommendedAction = (map["recommendedAction"] as? String)?.ifBlank { "SUSPEND" } ?: "SUSPEND",
+            summaryReason = (map["summaryReason"] as? String)?.ifBlank { fallbackMessage } ?: fallbackMessage
+        )
+    }
+
+    suspend fun getListingLifecycleSummaryBackend(itemId: String): Result<ListingLifecycleSummary> = runCatching {
         require(itemId.isNotBlank()) { "itemId is required." }
         try {
-            functions.getHttpsCallable("deleteRentalItem")
+            val result = functions.getHttpsCallable("getListingLifecycleSummary")
                 .call(hashMapOf("itemId" to itemId.trim()))
                 .await()
+            val map = result.data as? Map<*, *>
+                ?: throw IllegalStateException("Invalid lifecycle summary response from backend.")
+            parseLifecycleSummaryMap(itemId.trim(), map)
         } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Load Listing Lifecycle Summary",
+                    throwable = fnEx,
+                    functionName = "getListingLifecycleSummary"
+                ).userFriendlyMessage
+            )
+        }
+    }
+
+    suspend fun suspendRentalItem(
+        itemId: String,
+        reason: String,
+        actor: UserProfile? = null
+    ): Result<Unit> = runCatching {
+        require(itemId.isNotBlank()) { "itemId is required." }
+        val cleanReason = reason.trim()
+        require(cleanReason.length >= 5) { "Please provide a suspension reason (at least 5 characters)." }
+        try {
+            functions.getHttpsCallable("suspendListing")
+                .call(hashMapOf("itemId" to itemId.trim(), "reason" to cleanReason))
+                .await()
+            invalidateCatalogCache()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Suspend Listing",
+                    throwable = fnEx,
+                    targetUid = actor?.uid,
+                    functionName = "suspendListing"
+                ).userFriendlyMessage
+            )
+        }
+        Unit
+    }
+
+    suspend fun reactivateRentalItem(
+        itemId: String,
+        reason: String = "Listing verified safe for marketplace reactivation.",
+        actor: UserProfile? = null
+    ): Result<Unit> = runCatching {
+        require(itemId.isNotBlank()) { "itemId is required." }
+        try {
+            functions.getHttpsCallable("reactivateListing")
+                .call(hashMapOf("itemId" to itemId.trim(), "reason" to reason.trim()))
+                .await()
+            invalidateCatalogCache()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Reactivate Listing",
+                    throwable = fnEx,
+                    targetUid = actor?.uid,
+                    functionName = "reactivateListing"
+                ).userFriendlyMessage
+            )
+        }
+        Unit
+    }
+
+    suspend fun archiveRentalItem(
+        itemId: String,
+        reason: String,
+        actor: UserProfile? = null
+    ): Result<Unit> = runCatching {
+        require(itemId.isNotBlank()) { "itemId is required." }
+        val cleanReason = reason.trim()
+        require(cleanReason.length >= 5) { "Please provide an archive reason (at least 5 characters)." }
+        try {
+            functions.getHttpsCallable("archiveListing")
+                .call(hashMapOf("itemId" to itemId.trim(), "reason" to cleanReason))
+                .await()
+            invalidateCatalogCache()
+        } catch (fnEx: Exception) {
+            throw Exception(
+                RentSphereErrorHandler.parseAndLog(
+                    operationName = "Archive Listing",
+                    throwable = fnEx,
+                    targetUid = actor?.uid,
+                    functionName = "archiveListing"
+                ).userFriendlyMessage
+            )
+        }
+        Unit
+    }
+
+    suspend fun deleteRentalItem(
+        itemId: String,
+        actor: UserProfile? = null,
+        itemTitle: String = "",
+        reason: String = ""
+    ): Result<Unit> = runCatching {
+        require(itemId.isNotBlank()) { "itemId is required." }
+        try {
+            val payload = hashMapOf<String, Any>("itemId" to itemId.trim())
+            if (reason.isNotBlank()) payload["reason"] = reason.trim()
+            functions.getHttpsCallable("deleteRentalItem")
+                .call(payload)
+                .await()
+            invalidateCatalogCache()
+        } catch (fnEx: Exception) {
+            if (fnEx is com.google.firebase.functions.FirebaseFunctionsException) {
+                val detailsMap = fnEx.details as? Map<*, *>
+                if (detailsMap != null && detailsMap["code"] == "LISTING_DELETION_BLOCKED") {
+                    val msg = fnEx.message?.takeIf { it.isNotBlank() }
+                        ?: "Permanent deletion is blocked while protected booking or financial records exist."
+                    throw ListingDeletionBlockedException(
+                        message = msg,
+                        summary = parseLifecycleSummaryMap(itemId.trim(), detailsMap, msg)
+                    )
+                }
+            }
             throw Exception(
                 RentSphereErrorHandler.parseAndLog(
                     operationName = "Delete Rental Item",
@@ -591,6 +972,7 @@ class RentalRepository(
             functions.getHttpsCallable("approveListing")
                 .call(hashMapOf("itemId" to itemId.trim()))
                 .await()
+            invalidateCatalogCache()
         } catch (fnEx: Exception) {
             throw Exception(
                 RentSphereErrorHandler.parseAndLog(
@@ -2298,9 +2680,12 @@ class RentalRepository(
                 cleanFolder == "booking_condition" ||
                 cleanFolder == "support_attachments"
 
-            // 1. Compress image to clean JPEG bytes (~60-200KB) and enforce 5 MB ceiling
+            // 1. Encode public catalog/avatar media as WebP (35-45% smaller than JPEG at high clarity);
+            //    keep JPEG for sensitive KYC/evidence documents.
+            val useWebP = !isSensitiveFolder
+            val maxDim = if (cleanFolder == "avatars") 512 else 1400
             val imageBytes: ByteArray = if (appContext != null) {
-                runCatching { compressImage(appContext, uri) }.getOrNull()
+                runCatching { compressImage(appContext, uri, maxDimension = maxDim, useWebP = useWebP) }.getOrNull()
                     ?: appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                     ?: throw IllegalStateException("Could not read image from device")
             } else {
@@ -2316,9 +2701,13 @@ class RentalRepository(
             val firebaseUser = FirebaseAuth.getInstance().currentUser
                 ?: throw IllegalStateException("Authentication required to upload media.")
             val currentUid = firebaseUser.uid
-            val fileName = "$cleanFolder/$currentUid/${UUID.randomUUID()}_${System.currentTimeMillis()}.jpg"
+            val ext = if (useWebP) "webp" else "jpg"
+            val mimeType = if (useWebP) "image/webp" else "image/jpeg"
+            val baseStem = "${UUID.randomUUID()}_${System.currentTimeMillis()}"
+            val fileName = "$cleanFolder/$currentUid/$baseStem.$ext"
             val metadata = StorageMetadata.Builder()
-                .setContentType("image/jpeg")
+                .setContentType(mimeType)
+                .setCacheControl(if (isSensitiveFolder) "private, no-store" else "public, max-age=604800")
                 .setCustomMetadata("uploadedAt", System.currentTimeMillis().toString())
                 .setCustomMetadata("ownerUid", currentUid)
                 .build()
@@ -2333,8 +2722,30 @@ class RentalRepository(
                     fileName
                 } else {
                     val downloadUrl = ref.downloadUrl.await().toString()
+                    // For product listing photos, also generate & upload a compact 360px WebP thumbnail
+                    // so marketplace grids never download full-resolution original images.
+                    if (cleanFolder == "items" || cleanFolder == "recent_photos") {
+                        runCatching {
+                            val thumbBytes = compressImage(appContext, uri, maxDimension = 360, quality = 76, useWebP = true)
+                            if (thumbBytes.isNotEmpty() && thumbBytes.size < imageBytes.size) {
+                                val thumbPath = "$cleanFolder/$currentUid/thumb_$baseStem.webp"
+                                val thumbMeta = StorageMetadata.Builder()
+                                    .setContentType("image/webp")
+                                    .setCacheControl("public, max-age=2592000")
+                                    .setCustomMetadata("variant", "thumbnail_360")
+                                    .setCustomMetadata("ownerUid", currentUid)
+                                    .build()
+                                val thumbRef = storage.reference.child(thumbPath)
+                                thumbRef.putBytes(thumbBytes, thumbMeta).await()
+                                val thumbUrl = thumbRef.downloadUrl.await().toString()
+                                if (thumbUrl.isNotBlank()) {
+                                    uploadedThumbnailByOriginalUrl[downloadUrl] = thumbUrl
+                                }
+                            }
+                        }
+                    }
                     if (!isSensitiveFolder) {
-                        Log.d("RentalRepository", "Uploaded media to $fileName")
+                        Log.d("RentalRepository", "Uploaded media to $fileName (${imageBytes.size} bytes)")
                     }
                     downloadUrl
                 }
@@ -2354,11 +2765,17 @@ class RentalRepository(
             // Resilient fallback only for non-sensitive general item/avatar previews
             val base64 = Base64.encodeToString(imageBytes, Base64.NO_WRAP)
             Log.d("RentalRepository", "Using safe Base64 data URI fallback for image (${imageBytes.size} bytes)")
-            "data:image/jpeg;base64,$base64"
+            "data:$mimeType;base64,$base64"
         }
     }
 
-    private fun compressImage(context: Context, uri: Uri, maxDimension: Int = 1080): ByteArray {
+    private fun compressImage(
+        context: Context,
+        uri: Uri,
+        maxDimension: Int = 1400,
+        quality: Int = 82,
+        useWebP: Boolean = false
+    ): ByteArray {
         val resolver = context.contentResolver
 
         // Inspect bounds only first
@@ -2389,40 +2806,58 @@ class RentalRepository(
             BitmapFactory.decodeStream(inputStream, null, decodeOptions)
         } ?: throw IllegalStateException("Unable to decode bitmap from $uri")
 
-        // Read EXIF rotation if available
-        val rotationDegrees = runCatching {
-            resolver.openInputStream(uri)?.use { stream ->
-                val exif = ExifInterface(stream)
-                when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
-                    ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-                    ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-                    ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-                    else -> 0f
+        var scaled: Bitmap = decoded
+        var finalBitmap: Bitmap = decoded
+        try {
+            // Read EXIF rotation if available
+            val rotationDegrees = runCatching {
+                resolver.openInputStream(uri)?.use { stream ->
+                    val exif = ExifInterface(stream)
+                    when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                        ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                        ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                        ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                        else -> 0f
+                    }
                 }
+            }.getOrNull() ?: 0f
+
+            // Apply scale down if needed
+            scaled = if (decoded.width > maxDimension || decoded.height > maxDimension) {
+                val ratio = minOf(maxDimension.toFloat() / decoded.width, maxDimension.toFloat() / decoded.height)
+                val targetW = (decoded.width * ratio).toInt().coerceAtLeast(1)
+                val targetH = (decoded.height * ratio).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
+            } else {
+                decoded
             }
-        }.getOrNull() ?: 0f
 
-        // Apply scale down if needed
-        val scaled = if (decoded.width > maxDimension || decoded.height > maxDimension) {
-            val ratio = minOf(maxDimension.toFloat() / decoded.width, maxDimension.toFloat() / decoded.height)
-            val targetW = (decoded.width * ratio).toInt().coerceAtLeast(1)
-            val targetH = (decoded.height * ratio).toInt().coerceAtLeast(1)
-            Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
-        } else {
-            decoded
+            // Apply rotation if needed
+            finalBitmap = if (rotationDegrees != 0f) {
+                val matrix = Matrix().apply { postRotate(rotationDegrees) }
+                Bitmap.createBitmap(scaled, 0, 0, scaled.width, scaled.height, matrix, true)
+            } else {
+                scaled
+            }
+
+            val out = ByteArrayOutputStream()
+            val format = if (useWebP) {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                    Bitmap.CompressFormat.WEBP_LOSSY
+                } else {
+                    @Suppress("DEPRECATION")
+                    Bitmap.CompressFormat.WEBP
+                }
+            } else {
+                Bitmap.CompressFormat.JPEG
+            }
+            finalBitmap.compress(format, quality, out)
+            return out.toByteArray()
+        } finally {
+            if (finalBitmap !== scaled && !finalBitmap.isRecycled) finalBitmap.recycle()
+            if (scaled !== decoded && !scaled.isRecycled) scaled.recycle()
+            if (!decoded.isRecycled) decoded.recycle()
         }
-
-        // Apply rotation if needed
-        val finalBitmap = if (rotationDegrees != 0f) {
-            val matrix = Matrix().apply { postRotate(rotationDegrees) }
-            Bitmap.createBitmap(scaled, 0, 0, scaled.width, scaled.height, matrix, true)
-        } else {
-            scaled
-        }
-
-        val out = ByteArrayOutputStream()
-        finalBitmap.compress(Bitmap.CompressFormat.JPEG, 80, out)
-        return out.toByteArray()
     }
 
     suspend fun submitUserKyc(

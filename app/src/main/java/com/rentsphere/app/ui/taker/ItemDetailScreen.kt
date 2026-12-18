@@ -25,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -41,6 +42,7 @@ import com.rentsphere.app.ui.theme.PureWhite
 import com.rentsphere.app.ui.theme.SuccessGreen
 import com.rentsphere.app.ui.theme.TertiaryLight
 import com.rentsphere.app.ui.theme.WarmIvory
+import com.rentsphere.app.util.RentSphereImageRequests
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -53,6 +55,7 @@ fun ItemDetailScreen(
     onDismiss: () -> Unit,
     onConfirmBooking: (days: Int, delayStart: Int, partner: DeliveryPartner?, scope: GeoScope) -> Unit = { _, _, _, _ -> },
     onConfirmBookingAdv: ((durationMode: String, periods: Int, startMs: Long, endMs: Long, partner: DeliveryPartner?, scope: GeoScope, returnMethod: String, paymentMethod: String) -> Unit)? = null,
+    onConfirmBookingResult: (suspend (durationMode: String, periods: Int, startMs: Long, endMs: Long, partner: DeliveryPartner?, scope: GeoScope, returnMethod: String, paymentMethod: String, idempotencyKey: String) -> Result<BookingRequest>)? = null,
     onSubmitReview: (rating: Int, comment: String) -> Unit = { _, _ -> },
     onRequireAuth: ((reason: String) -> Unit)? = null,
     onEditItem: (() -> Unit)? = null,
@@ -67,6 +70,7 @@ fun ItemDetailScreen(
     var isAddingToCart by remember { mutableStateOf(false) }
     var cartActionMessage by remember { mutableStateOf<String?>(null) }
     var cartActionError by remember { mutableStateOf<String?>(null) }
+    var bookingAttemptIdempotencyKey by remember(item.id) { mutableStateOf(java.util.UUID.randomUUID().toString()) }
 
     val isOwner = (user.uid.isNotBlank() && user.uid == item.ownerId) || user.role == UserRole.ADMIN
 
@@ -371,44 +375,79 @@ fun ItemDetailScreen(
                                     onRequireAuth?.invoke("Sign in or create a free RentSphere account to book equipment.")
                                     return@Button
                                 }
+                                if (isSubmittingBooking) return@Button
                                 isSubmittingBooking = true
-                                if (onConfirmBookingAdv != null) {
-                                    onConfirmBookingAdv(
-                                        selectedDurationMode.name,
-                                        rentalDays,
-                                        effectiveStartMs,
-                                        effectiveEndMs,
-                                        selectedPartner,
-                                        selectedScope,
-                                        selectedReturnMethod.name,
-                                        selectedPaymentMethod.id
-                                    )
+                                cartActionError = null
+                                cartActionMessage = null
+                                if (onConfirmBookingResult != null) {
+                                    detailScope.launch {
+                                        val res = onConfirmBookingResult(
+                                            selectedDurationMode.name,
+                                            rentalDays,
+                                            effectiveStartMs,
+                                            effectiveEndMs,
+                                            selectedPartner,
+                                            selectedScope,
+                                            selectedReturnMethod.name,
+                                            selectedPaymentMethod.id,
+                                            bookingAttemptIdempotencyKey
+                                        )
+                                        isSubmittingBooking = false
+                                        res.onSuccess {
+                                            bookingAttemptIdempotencyKey = java.util.UUID.randomUUID().toString()
+                                        }.onFailure { err ->
+                                            cartActionError = err.localizedMessage ?: "Could not complete booking. Please try again."
+                                        }
+                                    }
                                 } else {
-                                    onConfirmBooking(rentalDays, delayStartDays, selectedPartner, selectedScope)
+                                    if (onConfirmBookingAdv != null) {
+                                        onConfirmBookingAdv(
+                                            selectedDurationMode.name,
+                                            rentalDays,
+                                            effectiveStartMs,
+                                            effectiveEndMs,
+                                            selectedPartner,
+                                            selectedScope,
+                                            selectedReturnMethod.name,
+                                            selectedPaymentMethod.id
+                                        )
+                                    } else {
+                                        onConfirmBooking(rentalDays, delayStartDays, selectedPartner, selectedScope)
+                                    }
+                                    onDismiss()
                                 }
-                                onDismiss()
                             },
-                            enabled = user.isGuest || canBook,
+                            enabled = !isSubmittingBooking && (user.isGuest || canBook),
                             shape = RoundedCornerShape(12.dp),
                             colors = if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY && !user.isGuest) ButtonDefaults.buttonColors(containerColor = SuccessGreen) else ButtonDefaults.buttonColors(),
                             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
                         ) {
-                            Icon(
-                                if (user.isGuest) Icons.Rounded.Lock else if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) Icons.Rounded.Payments else Icons.Rounded.Shield,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                when {
-                                    user.isGuest -> "Sign In to Rent"
-                                    !item.isStockAvailable -> "Out of Stock"
-                                    !isDurationValid -> "Duration Invalid"
-                                    selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY -> "Book COD"
-                                    else -> "Book Now"
-                                },
-                                fontWeight = FontWeight.Bold
-                            )
+                            if (isSubmittingBooking) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("Booking...", fontWeight = FontWeight.Bold)
+                            } else {
+                                Icon(
+                                    if (user.isGuest) Icons.Rounded.Lock else if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) Icons.Rounded.Payments else Icons.Rounded.Shield,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    when {
+                                        user.isGuest -> "Sign In to Rent"
+                                        !item.isStockAvailable -> "Out of Stock"
+                                        !isDurationValid -> "Duration Invalid"
+                                        selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY -> "Book COD"
+                                        else -> "Book Now"
+                                    },
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     } else {
                         OutlinedButton(
@@ -457,6 +496,7 @@ fun ItemDetailScreen(
                             .height(276.dp)
                             .background(MidnightNavy)
                     ) {
+                        val detailContext = LocalContext.current
                         HorizontalPager(
                             state = heroPagerState,
                             beyondViewportPageCount = 1,
@@ -465,6 +505,10 @@ fun ItemDetailScreen(
                                 .fillMaxSize()
                                 .testTag("detail_hero_pager")
                         ) { pageIdx ->
+                            val heroUrl = allImages[pageIdx]
+                            val heroRequest = remember(heroUrl) {
+                                RentSphereImageRequests.detailHero(detailContext, heroUrl)
+                            }
                             Box(
                                 modifier = Modifier
                                     .fillMaxSize()
@@ -479,7 +523,7 @@ fun ItemDetailScreen(
                                     .testTag("detail_hero_image_$pageIdx")
                             ) {
                                 AsyncImage(
-                                    model = allImages[pageIdx],
+                                    model = heroRequest,
                                     contentDescription = "${item.title}, photo ${pageIdx + 1} of ${allImages.size}. Tap to view full screen.",
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()
@@ -593,6 +637,7 @@ fun ItemDetailScreen(
 
                     // Multi-Image Thumbnails
                     if (allImages.size > 1) {
+                        val thumbStripContext = LocalContext.current
                         LazyRow(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -602,9 +647,13 @@ fun ItemDetailScreen(
                         ) {
                             itemsIndexed(
                                 items = allImages,
-                                key = { idx, url -> "detail_thumb_${idx}_$url" }
+                                key = { idx, url -> "detail_thumb_${idx}_$url" },
+                                contentType = { _, _ -> "detail_thumb" }
                             ) { index, imgUrl ->
                                 val isSelected = index == safeIndex
+                                val thumbRequest = remember(imgUrl) {
+                                    RentSphereImageRequests.squareThumbnail(thumbStripContext, imgUrl, 160)
+                                }
                                 Box(
                                     modifier = Modifier
                                         .size(56.dp)
@@ -630,7 +679,7 @@ fun ItemDetailScreen(
                                         }
                                 ) {
                                     AsyncImage(
-                                        model = imgUrl,
+                                        model = thumbRequest,
                                         contentDescription = null,
                                         contentScale = ContentScale.Crop,
                                         modifier = Modifier.fillMaxSize()
@@ -1444,42 +1493,77 @@ fun ItemDetailScreen(
                                                 onRequireAuth?.invoke("Sign in or register to create a rental booking.")
                                                 return@Button
                                             }
+                                            if (isSubmittingBooking) return@Button
                                             isSubmittingBooking = true
-                                            if (onConfirmBookingAdv != null) {
-                                                onConfirmBookingAdv(
-                                                    selectedDurationMode.name,
-                                                    rentalDays,
-                                                    effectiveStartMs,
-                                                    effectiveEndMs,
-                                                    selectedPartner,
-                                                    selectedScope,
-                                                    selectedReturnMethod.name,
-                                                    selectedPaymentMethod.id
-                                                )
+                                            cartActionError = null
+                                            cartActionMessage = null
+                                            if (onConfirmBookingResult != null) {
+                                                detailScope.launch {
+                                                    val res = onConfirmBookingResult(
+                                                        selectedDurationMode.name,
+                                                        rentalDays,
+                                                        effectiveStartMs,
+                                                        effectiveEndMs,
+                                                        selectedPartner,
+                                                        selectedScope,
+                                                        selectedReturnMethod.name,
+                                                        selectedPaymentMethod.id,
+                                                        bookingAttemptIdempotencyKey
+                                                    )
+                                                    isSubmittingBooking = false
+                                                    res.onSuccess {
+                                                        bookingAttemptIdempotencyKey = java.util.UUID.randomUUID().toString()
+                                                    }.onFailure { err ->
+                                                        cartActionError = err.localizedMessage ?: "Could not complete booking. Please try again."
+                                                    }
+                                                }
                                             } else {
-                                                onConfirmBooking(rentalDays, delayStartDays, selectedPartner, selectedScope)
+                                                if (onConfirmBookingAdv != null) {
+                                                    onConfirmBookingAdv(
+                                                        selectedDurationMode.name,
+                                                        rentalDays,
+                                                        effectiveStartMs,
+                                                        effectiveEndMs,
+                                                        selectedPartner,
+                                                        selectedScope,
+                                                        selectedReturnMethod.name,
+                                                        selectedPaymentMethod.id
+                                                    )
+                                                } else {
+                                                    onConfirmBooking(rentalDays, delayStartDays, selectedPartner, selectedScope)
+                                                }
+                                                onDismiss()
                                             }
-                                            onDismiss()
                                         },
                                         enabled = user.isGuest || !isSubmittingBooking,
                                         shape = RoundedCornerShape(12.dp),
                                         colors = if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY && !user.isGuest) ButtonDefaults.buttonColors(containerColor = SuccessGreen) else ButtonDefaults.buttonColors(),
                                         modifier = Modifier.weight(1.2f).height(48.dp)
                                     ) {
-                                        Icon(
-                                            if (user.isGuest) Icons.Rounded.Lock else if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) Icons.Rounded.Payments else Icons.Rounded.Shield,
-                                            contentDescription = null,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(
-                                            when {
-                                                user.isGuest -> "Sign In"
-                                                selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY -> "Book COD"
-                                                else -> "Book Now"
-                                            },
-                                            fontWeight = FontWeight.Bold
-                                        )
+                                        if (isSubmittingBooking) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = MaterialTheme.colorScheme.onPrimary
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("Booking...", fontWeight = FontWeight.Bold)
+                                        } else {
+                                            Icon(
+                                                if (user.isGuest) Icons.Rounded.Lock else if (selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY) Icons.Rounded.Payments else Icons.Rounded.Shield,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(
+                                                when {
+                                                    user.isGuest -> "Sign In"
+                                                    selectedPaymentMethod == PaymentMethod.CASH_ON_DELIVERY -> "Book COD"
+                                                    else -> "Book Now"
+                                                },
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
                                     }
                                 }
                             }

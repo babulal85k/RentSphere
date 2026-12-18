@@ -1161,8 +1161,10 @@ export function evaluateBookingAutoAcceptConditions(params: {
     item.approvedByAdmin !== true ||
     item.isAvailable !== true ||
     item.moderationStatus === "SUSPENDED" ||
+    item.moderationStatus === "ARCHIVED" ||
     item.moderationStatus === "REJECTED" ||
-    item.inventoryStatus === "INACTIVE"
+    item.inventoryStatus === "INACTIVE" ||
+    item.inventoryStatus === "ARCHIVED"
   ) {
     return {
       eligible: false,

@@ -20,6 +20,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.rentsphere.app.data.model.*
 import com.rentsphere.app.data.repository.AuthRepository
 import com.rentsphere.app.data.repository.RentalRepository
@@ -65,7 +66,7 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
         super.onCreate(savedInstanceState)
         captureNotificationIntent(intent)
         DeviceNotificationHelper.initNotificationChannel(applicationContext)
-        RazorpayCheckoutManager.preload(applicationContext)
+        // Razorpay Checkout preload is deferred until checkout launch to avoid cold-start WebView overhead
 
         val authRepository = AuthRepository(context = applicationContext).apply {
             cachedActivity = this@MainActivity
@@ -81,15 +82,20 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                 val snackbarHostState = remember { SnackbarHostState() }
 
                 val authState by authRepository.authState.collectAsState()
-                val currentUserState by authRepository.currentUserFlow.collectAsState(initial = null)
-                val superAdminExists by authRepository.observeSuperAdminExists().collectAsState(initial = false)
+                val currentUserState by authRepository.currentUserFlow.collectAsStateWithLifecycle(initialValue = null)
                 var isAuthLoading by remember { mutableStateOf(false) }
                 var authError by remember { mutableStateOf<String?>(null) }
                 var showAuthForGuest by remember { mutableStateOf(false) }
                 var guestAuthReason by remember { mutableStateOf<String?>(null) }
 
-                val items by rentalRepository.observeItems().collectAsState(initial = emptyList())
                 val activeUser = (authState as? RentSphereAuthState.Authenticated)?.user ?: currentUserState
+                val superAdminExists by remember(activeUser == null, showAuthForGuest) {
+                    if (activeUser == null && showAuthForGuest) {
+                        authRepository.observeSuperAdminExists()
+                    } else {
+                        flowOf(true)
+                    }
+                }.collectAsStateWithLifecycle(initialValue = true)
                 var isEmailVerified by remember(activeUser?.uid) {
                     mutableStateOf(authRepository.isCurrentUserEmailVerified())
                 }
@@ -105,45 +111,55 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                     }
                 }
 
-                val bookings by remember(activeUser?.uid, activeUser?.effectiveRole) {
+                val effectiveRole = activeUser?.effectiveRole
+                val activeUid = activeUser?.uid.orEmpty()
+                val isBorrowerMode = activeUser != null && effectiveRole == UserRole.TAKER
+                val isOwnerMode = activeUser != null && effectiveRole == UserRole.RENTER
+                val isAdminMode = activeUser?.isAdminOrSuper == true
+
+                var bookingsRefreshNonce by remember(activeUid, effectiveRole) { mutableIntStateOf(0) }
+                val bookingsStreamState by remember(activeUid, effectiveRole, bookingsRefreshNonce) {
                     if (activeUser != null) {
-                        rentalRepository.observeBookingsForUser(activeUser)
+                        rentalRepository.observeBookingsStateForUser(activeUser)
+                    } else {
+                        flowOf(BookingsStreamState(bookings = emptyList(), isLoading = false))
+                    }
+                }.collectAsStateWithLifecycle(
+                    initialValue = BookingsStreamState(bookings = emptyList(), isLoading = activeUser != null)
+                )
+                val bookings = bookingsStreamState.bookings
+
+                val ownerItems by remember(activeUid, isOwnerMode) {
+                    if (isOwnerMode && activeUid.isNotBlank()) {
+                        rentalRepository.observeItemsForOwner(activeUid)
                     } else {
                         flowOf(emptyList())
                     }
-                }.collectAsState(initial = emptyList())
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
 
-                val ownerItems by remember(activeUser?.uid) {
-                    if (activeUser != null) {
-                        rentalRepository.observeItemsForOwner(activeUser.uid)
-                    } else {
-                        flowOf(emptyList())
-                    }
-                }.collectAsState(initial = emptyList())
-
-                val allAdminItems by remember(activeUser?.role) {
-                    if (activeUser?.isAdminOrSuper == true) {
+                val allAdminItems by remember(isAdminMode) {
+                    if (isAdminMode) {
                         rentalRepository.observeAllItemsForAdmin()
                     } else {
                         flowOf(emptyList())
                     }
-                }.collectAsState(initial = emptyList())
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
 
-                val pendingKycUsers by remember(activeUser?.role) {
-                    if (activeUser?.isAdminOrSuper == true) {
-                        rentalRepository.observePendingKycUsers()
-                    } else {
-                        flowOf(emptyList())
-                    }
-                }.collectAsState(initial = emptyList())
-
-                val allUsers by remember(activeUser?.role) {
-                    if (activeUser?.isAdminOrSuper == true) {
+                val allUsers by remember(isAdminMode) {
+                    if (isAdminMode) {
                         rentalRepository.observeAllUsers()
                     } else {
                         flowOf(emptyList())
                     }
-                }.collectAsState(initial = emptyList())
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
+
+                // Derived in-memory from allUsers (eliminates duplicate full-collection users snapshot listener)
+                val pendingKycUsers = remember(allUsers) {
+                    allUsers.filter {
+                        !it.isSuperAdmin && it.role != UserRole.SUPER_ADMIN && it.adminLevel != "MASTER_ROOT" &&
+                            !it.isActuallyVerified && (it.kycStatus == "PENDING" || it.kycStatus == "RE_KYC_REQUIRED" || it.kycDocumentNumber.isNotBlank())
+                    }
+                }
 
                 val adminLogs by remember(activeUser?.role) {
                     if (activeUser?.role == UserRole.SUPER_ADMIN) {
@@ -151,25 +167,24 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                     } else {
                         flowOf(emptyList())
                     }
-                }.collectAsState(initial = emptyList())
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
 
-                // UID-scoped real-time notification stream (works identically across email, phone, Google & all roles)
-                val notifications by remember(activeUser?.uid) {
-                    val uid = activeUser?.uid.orEmpty()
-                    if (uid.isNotBlank()) {
-                        rentalRepository.observeNotificationsForUid(uid)
+                // UID-scoped real-time notification stream (lifecycle-aware; pauses in background)
+                val notifications by remember(activeUid) {
+                    if (activeUid.isNotBlank()) {
+                        rentalRepository.observeNotificationsForUid(activeUid)
                     } else {
                         flowOf(emptyList())
                     }
-                }.collectAsState(initial = emptyList())
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
 
-                val adminUserRecords by remember(activeUser?.role) {
-                    if (activeUser?.isAdminOrSuper == true) {
+                val adminUserRecords by remember(isAdminMode) {
+                    if (isAdminMode) {
                         rentalRepository.observeAdminUsers()
                     } else {
                         flowOf(emptyList())
                     }
-                }.collectAsState(initial = emptyList())
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
 
                 var dashboardStats by remember { mutableStateOf(AdminDashboardStats()) }
                 val refreshAdminDashboard: () -> Unit = {
@@ -199,68 +214,64 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                     }
                 }
 
-                val allReviews by rentalRepository.observeAllReviews().collectAsState(initial = emptyList())
+                val allReviews by remember {
+                    rentalRepository.observeAllReviews(limitCount = 60L)
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
+                val reviewsByItemId = remember(allReviews) {
+                    allReviews.groupBy { it.itemId }
+                }
 
-                val cartItems by remember(activeUser?.uid) {
-                    val uid = activeUser?.uid.orEmpty()
-                    if (uid.isNotBlank()) rentalRepository.observeCartItems(uid) else flowOf(emptyList())
-                }.collectAsState(initial = emptyList())
+                val cartItems by remember(activeUid, isBorrowerMode) {
+                    if (isBorrowerMode && activeUid.isNotBlank()) rentalRepository.observeCartItems(activeUid) else flowOf(emptyList())
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
 
-                val userPayments by remember(activeUser?.uid) {
-                    val uid = activeUser?.uid.orEmpty()
-                    if (uid.isNotBlank()) rentalRepository.observePaymentsForUser(uid) else flowOf(emptyList())
-                }.collectAsState(initial = emptyList())
+                val userPayments by remember(activeUid, isBorrowerMode) {
+                    if (isBorrowerMode && activeUid.isNotBlank()) rentalRepository.observePaymentsForUser(activeUid) else flowOf(emptyList())
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
 
-                val userRefunds by remember(activeUser?.uid) {
-                    val uid = activeUser?.uid.orEmpty()
-                    if (uid.isNotBlank()) rentalRepository.observeRefundsForUser(uid) else flowOf(emptyList())
-                }.collectAsState(initial = emptyList())
+                val userRefunds by remember(activeUid, isBorrowerMode) {
+                    if (isBorrowerMode && activeUid.isNotBlank()) rentalRepository.observeRefundsForUser(activeUid) else flowOf(emptyList())
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
 
-                val userCheckouts by remember(activeUser?.uid) {
-                    val uid = activeUser?.uid.orEmpty()
-                    if (uid.isNotBlank()) rentalRepository.observeCheckoutsForUser(uid) else flowOf(emptyList())
-                }.collectAsState(initial = emptyList())
+                val userCheckouts by remember(activeUid, isBorrowerMode) {
+                    if (isBorrowerMode && activeUid.isNotBlank()) rentalRepository.observeCheckoutsForUser(activeUid) else flowOf(emptyList())
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
 
-                val ownerSettlements by remember(activeUser?.uid) {
-                    val uid = activeUser?.uid.orEmpty()
-                    if (uid.isNotBlank()) rentalRepository.observeSettlementsForOwner(uid) else flowOf(emptyList())
-                }.collectAsState(initial = emptyList())
+                val ownerSettlements by remember(activeUid, isOwnerMode) {
+                    if (isOwnerMode && activeUid.isNotBlank()) rentalRepository.observeSettlementsForOwner(activeUid) else flowOf(emptyList())
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
 
-                val inventoryAuditLogs by remember(activeUser?.uid) {
-                    val uid = activeUser?.uid.orEmpty()
-                    if (uid.isNotBlank()) rentalRepository.observeInventoryAuditLogsForOwner(uid) else flowOf(emptyList())
-                }.collectAsState(initial = emptyList())
+                val inventoryAuditLogs by remember(activeUid, isOwnerMode) {
+                    if (isOwnerMode && activeUid.isNotBlank()) rentalRepository.observeInventoryAuditLogsForOwner(activeUid) else flowOf(emptyList())
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
 
-                val ownerDisputes by remember(activeUser?.uid) {
-                    val uid = activeUser?.uid.orEmpty()
-                    if (uid.isNotBlank()) rentalRepository.observeDisputesForOwner(uid) else flowOf(emptyList())
-                }.collectAsState(initial = emptyList())
+                val ownerDisputes by remember(activeUid, isOwnerMode) {
+                    if (isOwnerMode && activeUid.isNotBlank()) rentalRepository.observeDisputesForOwner(activeUid) else flowOf(emptyList())
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
 
-                val ownerDamageClaims by remember(activeUser?.uid) {
-                    val uid = activeUser?.uid.orEmpty()
-                    if (uid.isNotBlank()) rentalRepository.observeDamageClaimsForOwner(uid) else flowOf(emptyList())
-                }.collectAsState(initial = emptyList())
+                val ownerDamageClaims by remember(activeUid, isOwnerMode) {
+                    if (isOwnerMode && activeUid.isNotBlank()) rentalRepository.observeDamageClaimsForOwner(activeUid) else flowOf(emptyList())
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
 
-                val borrowerDisputes by remember(activeUser?.uid) {
-                    val uid = activeUser?.uid.orEmpty()
-                    if (uid.isNotBlank()) rentalRepository.observeDisputesForBorrower(uid) else flowOf(emptyList())
-                }.collectAsState(initial = emptyList())
+                val borrowerDisputes by remember(activeUid, isBorrowerMode) {
+                    if (isBorrowerMode && activeUid.isNotBlank()) rentalRepository.observeDisputesForBorrower(activeUid) else flowOf(emptyList())
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
 
-                val adminDisputes by remember(activeUser?.uid, activeUser?.role) {
-                    if (activeUser?.role == UserRole.ADMIN || activeUser?.role == UserRole.SUPER_ADMIN) {
+                val adminDisputes by remember(isAdminMode) {
+                    if (isAdminMode) {
                         rentalRepository.observeAllDisputesForAdmin()
                     } else {
                         flowOf(emptyList())
                     }
-                }.collectAsState(initial = emptyList())
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
 
-                val adminSupportTickets by remember(activeUser?.uid, activeUser?.role) {
-                    if (activeUser?.role == UserRole.ADMIN || activeUser?.role == UserRole.SUPER_ADMIN) {
+                val adminSupportTickets by remember(isAdminMode) {
+                    if (isAdminMode) {
                         rentalRepository.observeSupportTicketsForAdmin()
                     } else {
                         flowOf(emptyList())
                     }
-                }.collectAsState(initial = emptyList())
+                }.collectAsStateWithLifecycle(initialValue = emptyList())
 
                 // Permission Request on Android 13+ (API 33+)
                 var hasOsNotificationPermission by remember {
@@ -391,10 +402,10 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                             val guestUser = remember { UserProfile.guest() }
                             TakerHomeScreen(
                                 user = guestUser,
-                                allItems = items,
+                                allItems = emptyList(),
                                 userBookings = emptyList(),
                                 notifications = emptyList(),
-                                reviewsForItem = { itemId -> allReviews.filter { it.itemId == itemId } },
+                                reviewsForItem = { itemId -> reviewsByItemId[itemId].orEmpty() },
                                 onBookItem = { _, _, _, _, _ ->
                                     guestAuthReason = "Sign in or register to create a rental booking."
                                     showAuthForGuest = true
@@ -826,10 +837,10 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                         when (activeUser.effectiveRole) {
                             UserRole.TAKER -> TakerHomeScreen(
                                 user = activeUser,
-                                allItems = items,
+                                allItems = emptyList(),
                                 userBookings = bookings,
                                 notifications = notifications,
-                                reviewsForItem = { itemId -> allReviews.filter { it.itemId == itemId } },
+                                reviewsForItem = { itemId -> reviewsByItemId[itemId].orEmpty() },
                                 onBookItem = { item, geoScope, days, delayStart, partner ->
                                     scope.launch {
                                         rentalRepository.createBooking(
@@ -1154,6 +1165,40 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                                         useFallbackCursor = useFallback
                                     )
                                 },
+                                bookingsLoading = bookingsStreamState.isLoading,
+                                bookingsError = bookingsStreamState.errorMessage,
+                                onRetryLoadBookings = { bookingsRefreshNonce += 1 },
+                                onBookItemAdvResult = { item, geoScope, periods, delayStart, partner, mode, startMs, endMs, returnMethod, paymentMethod, idempKey ->
+                                    rentalRepository.createBooking(
+                                        taker = activeUser,
+                                        item = item,
+                                        scope = geoScope,
+                                        durationDays = periods,
+                                        delayStartDays = delayStart,
+                                        deliveryPartner = partner,
+                                        durationMode = mode,
+                                        numberOfPeriods = periods,
+                                        requestedStartTimestamp = startMs,
+                                        requestedEndTimestamp = endMs,
+                                        returnMethod = returnMethod,
+                                        paymentMethod = paymentMethod,
+                                        idempotencyKey = idempKey
+                                    ).onSuccess { created ->
+                                        bookingsRefreshNonce += 1
+                                        val message = if (created.isCashOnDelivery) {
+                                            "Booking #${created.id.take(6)} reserved (COD)! Status: ${created.status.displayTitle}"
+                                        } else {
+                                            "Booking #${created.id.take(6)} reserved! Status: ${created.status.displayTitle}"
+                                        }
+                                        scope.launch { snackbarHostState.showSnackbar(message) }
+                                    }.onFailure { err ->
+                                        scope.launch {
+                                            snackbarHostState.showSnackbar(
+                                                err.localizedMessage ?: "Could not create booking"
+                                            )
+                                        }
+                                    }
+                                },
                                 onLogout = { authRepository.logout() }
                             )
 
@@ -1162,7 +1207,10 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                                 incomingBookings = bookings,
                                 ownerItems = ownerItems,
                                 notifications = notifications,
-                                reviewsForItem = { itemId -> allReviews.filter { it.itemId == itemId } },
+                                reviewsForItem = { itemId -> reviewsByItemId[itemId].orEmpty() },
+                                bookingsLoading = bookingsStreamState.isLoading,
+                                bookingsError = bookingsStreamState.errorMessage,
+                                onRetryLoadBookings = { bookingsRefreshNonce += 1 },
                                 onPublishItem = { title, category, desc, rate, deposit, maxScope, images ->
                                     scope.launch {
                                         rentalRepository.publishItem(
@@ -1494,7 +1542,7 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                                 supportTickets = adminSupportTickets,
                                 adminLogs = adminLogs,
                                 notifications = notifications,
-                                reviewsForItem = { itemId -> allReviews.filter { it.itemId == itemId } },
+                                reviewsForItem = { itemId -> reviewsByItemId[itemId].orEmpty() },
                                 onLoadFinancialReport = { startMs, endMs ->
                                     rentalRepository.getAdminFinancialReportBackend(startMs, endMs)
                                 },
@@ -1560,9 +1608,24 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                                 onDeleteItem = { item ->
                                     scope.launch {
                                         rentalRepository.deleteRentalItem(item.id, actor = activeUser)
-                                            .onSuccess { snackbarHostState.showSnackbar("Removed \"${item.title}\".") }
+                                            .onSuccess { snackbarHostState.showSnackbar("Deleted \"${item.title}\".") }
                                             .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Delete failed") }
                                     }
+                                },
+                                onSuspendItem = { item, reason ->
+                                    rentalRepository.suspendRentalItem(item.id, reason, actor = activeUser)
+                                },
+                                onReactivateItem = { item, reason ->
+                                    rentalRepository.reactivateRentalItem(item.id, reason, actor = activeUser)
+                                },
+                                onArchiveItem = { item, reason ->
+                                    rentalRepository.archiveRentalItem(item.id, reason, actor = activeUser)
+                                },
+                                onPermanentDeleteItem = { item, reason ->
+                                    rentalRepository.deleteRentalItem(item.id, actor = activeUser, itemTitle = item.title, reason = reason)
+                                },
+                                onLoadListingLifecycleSummary = { itemId ->
+                                    rentalRepository.getListingLifecycleSummaryBackend(itemId)
                                 },
                                 onResolveDisputeRecord = { dId, dec, deduct, sum, settleAfter ->
                                     runCatching {
@@ -1621,7 +1684,7 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                                 adminLogs = adminLogs,
                                 dashboardStats = dashboardStats,
                                 notifications = notifications,
-                                reviewsForItem = { itemId -> allReviews.filter { it.itemId == itemId } },
+                                reviewsForItem = { itemId -> reviewsByItemId[itemId].orEmpty() },
                                 onRefreshDashboardWithRange = { startMs, endMs ->
                                     rentalRepository.getAdminDashboardStats(startMs, endMs).onSuccess {
                                         dashboardStats = it
@@ -1744,6 +1807,21 @@ class MainActivity : ComponentActivity(), PaymentResultWithDataListener {
                                             .onSuccess { snackbarHostState.showSnackbar("Deleted \"${item.title}\".") }
                                             .onFailure { snackbarHostState.showSnackbar(it.localizedMessage ?: "Delete failed") }
                                     }
+                                },
+                                onSuspendItem = { item, reason ->
+                                    rentalRepository.suspendRentalItem(item.id, reason, actor = activeUser)
+                                },
+                                onReactivateItem = { item, reason ->
+                                    rentalRepository.reactivateRentalItem(item.id, reason, actor = activeUser)
+                                },
+                                onArchiveItem = { item, reason ->
+                                    rentalRepository.archiveRentalItem(item.id, reason, actor = activeUser)
+                                },
+                                onPermanentDeleteItem = { item, reason ->
+                                    rentalRepository.deleteRentalItem(item.id, actor = activeUser, itemTitle = item.title, reason = reason)
+                                },
+                                onLoadListingLifecycleSummary = { itemId ->
+                                    rentalRepository.getListingLifecycleSummaryBackend(itemId)
                                 },
                                 onOverrideBookingStatus = { booking, newStatus, notes ->
                                     scope.launch {

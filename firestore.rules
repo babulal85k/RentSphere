@@ -127,18 +127,28 @@ service cloud.firestore {
 
     function isBookingParticipant(data) {
       return isAuthenticated() && (
-        data.get('takerId', '') == request.auth.uid ||
-        data.get('ownerId', '') == request.auth.uid
+        data.takerId == request.auth.uid ||
+        data.ownerId == request.auth.uid
       );
     }
 
-    function isPartyRecordParticipant(data) {
+    function isPartyRecordParticipantGet(data) {
       return isAuthenticated() && (
         data.get('customerId', '') == request.auth.uid ||
         data.get('takerId', '') == request.auth.uid ||
         data.get('vendorId', '') == request.auth.uid ||
         data.get('ownerId', '') == request.auth.uid ||
         data.get('assignedStaffId', '') == request.auth.uid
+      );
+    }
+
+    function isPartyRecordParticipantList(data) {
+      return isAuthenticated() && (
+        data.customerId == request.auth.uid ||
+        data.takerId == request.auth.uid ||
+        data.vendorId == request.auth.uid ||
+        data.ownerId == request.auth.uid ||
+        data.assignedStaffId == request.auth.uid
       );
     }
 
@@ -456,38 +466,51 @@ service cloud.firestore {
     // =========================================================================
 
     match /handoverRecords/{handoverId} {
-      allow read: if isPartyRecordParticipant(resource.data)
+      allow get: if isPartyRecordParticipantGet(resource.data)
+        || hasAnyPermission(['BOOKINGS_VIEW', 'BOOKINGS_MANAGE', 'SUPPORT_VIEW', 'MANAGE_BOOKINGS']);
+      allow list: if isPartyRecordParticipantList(resource.data)
         || hasAnyPermission(['BOOKINGS_VIEW', 'BOOKINGS_MANAGE', 'SUPPORT_VIEW', 'MANAGE_BOOKINGS']);
       allow write: if false;
     }
 
     match /returnRequests/{requestId} {
-      allow read: if isPartyRecordParticipant(resource.data)
+      allow get: if isPartyRecordParticipantGet(resource.data)
+        || hasAnyPermission(['BOOKINGS_VIEW', 'BOOKINGS_MANAGE', 'SUPPORT_VIEW', 'MANAGE_BOOKINGS']);
+      allow list: if isPartyRecordParticipantList(resource.data)
         || hasAnyPermission(['BOOKINGS_VIEW', 'BOOKINGS_MANAGE', 'SUPPORT_VIEW', 'MANAGE_BOOKINGS']);
       allow write: if false;
     }
 
     match /returnInspections/{inspectionId} {
-      allow read: if isPartyRecordParticipant(resource.data)
+      allow get: if isPartyRecordParticipantGet(resource.data)
+        || hasAnyPermission(['BOOKINGS_VIEW', 'BOOKINGS_MANAGE', 'SUPPORT_VIEW', 'RESOLVE_DISPUTES']);
+      allow list: if isPartyRecordParticipantList(resource.data)
         || hasAnyPermission(['BOOKINGS_VIEW', 'BOOKINGS_MANAGE', 'SUPPORT_VIEW', 'RESOLVE_DISPUTES']);
       allow write: if false;
     }
 
     match /damageClaims/{claimId} {
-      allow read: if isPartyRecordParticipant(resource.data)
+      allow get: if isPartyRecordParticipantGet(resource.data)
+        || hasAnyPermission(['SUPPORT_VIEW', 'SUPPORT_MANAGE', 'PAYMENTS_VIEW', 'RESOLVE_DISPUTES', 'MANAGE_FINANCE']);
+      allow list: if isPartyRecordParticipantList(resource.data)
         || hasAnyPermission(['SUPPORT_VIEW', 'SUPPORT_MANAGE', 'PAYMENTS_VIEW', 'RESOLVE_DISPUTES', 'MANAGE_FINANCE']);
       allow write: if false;
     }
 
     match /disputes/{disputeId} {
-      allow read: if isPartyRecordParticipant(resource.data)
+      allow get: if isPartyRecordParticipantGet(resource.data)
+        || hasAnyPermission(['SUPPORT_VIEW', 'SUPPORT_MANAGE', 'BOOKINGS_VIEW', 'RESOLVE_DISPUTES']);
+      allow list: if isPartyRecordParticipantList(resource.data)
         || hasAnyPermission(['SUPPORT_VIEW', 'SUPPORT_MANAGE', 'BOOKINGS_VIEW', 'RESOLVE_DISPUTES']);
       allow write: if false;
     }
 
     match /disputeEvidence/{evidenceId} {
-      allow read: if isPartyRecordParticipant(resource.data)
+      allow get: if isPartyRecordParticipantGet(resource.data)
         || (isAuthenticated() && resource.data.get('submittedBy', '') == request.auth.uid)
+        || hasAnyPermission(['SUPPORT_VIEW', 'SUPPORT_MANAGE', 'RESOLVE_DISPUTES']);
+      allow list: if isPartyRecordParticipantList(resource.data)
+        || (isAuthenticated() && resource.data.submittedBy == request.auth.uid)
         || hasAnyPermission(['SUPPORT_VIEW', 'SUPPORT_MANAGE', 'RESOLVE_DISPUTES']);
       allow write: if false;
     }
@@ -514,8 +537,8 @@ service cloud.firestore {
 
     match /payments/{paymentId} {
       allow read: if (isAuthenticated() && (
-          resource.data.get('takerId', '') == request.auth.uid ||
-          resource.data.get('ownerId', '') == request.auth.uid
+          resource.data.takerId == request.auth.uid ||
+          resource.data.ownerId == request.auth.uid
         ))
         || hasAnyPermission(['PAYMENTS_VIEW', 'REPORTS_VIEW', 'MANAGE_FINANCE']);
       allow write: if false;
@@ -528,15 +551,17 @@ service cloud.firestore {
 
     match /refunds/{refundId} {
       allow read: if (isAuthenticated() && (
-          resource.data.get('takerId', '') == request.auth.uid ||
-          resource.data.get('ownerId', '') == request.auth.uid
+          resource.data.takerId == request.auth.uid ||
+          resource.data.ownerId == request.auth.uid
         ))
         || hasAnyPermission(['PAYMENTS_VIEW', 'REFUNDS_MANAGE', 'REPORTS_VIEW', 'MANAGE_FINANCE']);
       allow write: if false;
     }
 
     match /securityDeposits/{depositId} {
-      allow read: if isPartyRecordParticipant(resource.data)
+      allow get: if isPartyRecordParticipantGet(resource.data)
+        || hasAnyPermission(['PAYMENTS_VIEW', 'REFUNDS_MANAGE', 'REPORTS_VIEW', 'MANAGE_FINANCE']);
+      allow list: if isPartyRecordParticipantList(resource.data)
         || hasAnyPermission(['PAYMENTS_VIEW', 'REFUNDS_MANAGE', 'REPORTS_VIEW', 'MANAGE_FINANCE']);
       allow write: if false;
     }
@@ -558,13 +583,17 @@ service cloud.firestore {
     }
 
     match /codCollections/{collectionId} {
-      allow read: if isPartyRecordParticipant(resource.data)
+      allow get: if isPartyRecordParticipantGet(resource.data)
+        || hasAnyPermission(['PAYMENTS_VIEW', 'REPORTS_VIEW', 'MANAGE_FINANCE']);
+      allow list: if isPartyRecordParticipantList(resource.data)
         || hasAnyPermission(['PAYMENTS_VIEW', 'REPORTS_VIEW', 'MANAGE_FINANCE']);
       allow write: if false;
     }
 
     match /transactions/{txId} {
-      allow read: if isPartyRecordParticipant(resource.data)
+      allow get: if isPartyRecordParticipantGet(resource.data)
+        || hasAnyPermission(['PAYMENTS_VIEW', 'REPORTS_VIEW', 'MANAGE_FINANCE']);
+      allow list: if isPartyRecordParticipantList(resource.data)
         || hasAnyPermission(['PAYMENTS_VIEW', 'REPORTS_VIEW', 'MANAGE_FINANCE']);
       allow write: if false;
     }

@@ -11,6 +11,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -124,6 +125,10 @@ fun TakerHomeScreen(
     onSubmitDisputeEvidence: (suspend (disputeId: String, notes: String, evidenceImages: List<String>) -> Result<Map<String, Any>>)? = null,
     onRespondToDispute: (suspend (disputeId: String, response: String, evidenceImages: List<String>) -> Result<Map<String, Any>>)? = null,
     onLoadItemsPage: (suspend (lastDocument: DocumentSnapshot?, useFallbackCursor: Boolean) -> Result<RentalRepository.PaginatedItemsPage>)? = null,
+    bookingsLoading: Boolean = false,
+    bookingsError: String? = null,
+    onRetryLoadBookings: (() -> Unit)? = null,
+    onBookItemAdvResult: (suspend (RentalItem, GeoScope, Int, Int, DeliveryPartner?, String, Long, Long, String, String, String) -> Result<BookingRequest>)? = null,
     onLogout: () -> Unit
 ) {
     val context = LocalContext.current
@@ -218,14 +223,24 @@ fun TakerHomeScreen(
         }
     }
 
-    // Deduplicated authoritative catalog (cursor pages merged with live snapshot fallback)
-    val effectiveCatalog = remember(paginatedItems, allItems) {
-        val base = if (paginatedItems.isNotEmpty()) {
-            paginatedItems + allItems.filter { live -> paginatedItems.none { it.id == live.id } }
+    // Deduplicated authoritative catalog in O(N) without duplicating full-collection listeners
+    val effectiveCatalog = remember(paginatedItems, allItems, onLoadItemsPage != null) {
+        if (onLoadItemsPage != null && paginatedItems.isNotEmpty()) {
+            paginatedItems
+        } else if (paginatedItems.isEmpty()) {
+            BorrowerDiscoveryEngine.deduplicateById(allItems)
         } else {
-            allItems
+            val map = LinkedHashMap<String, RentalItem>(paginatedItems.size + allItems.size)
+            for (item in paginatedItems) {
+                if (item.id.isNotBlank()) map[item.id] = item
+            }
+            for (live in allItems) {
+                if (live.id.isNotBlank() && !map.containsKey(live.id)) {
+                    map[live.id] = live
+                }
+            }
+            map.values.toList()
         }
-        BorrowerDiscoveryEngine.deduplicateById(base)
     }
 
     // Automatic next-page cursor fetch when scrolling near the end of the grid
@@ -361,14 +376,22 @@ fun TakerHomeScreen(
     }
 
     var selectedBookingFilter by rememberSaveable { mutableStateOf("All") }
-    val bookingFilters = listOf("All", "Active", "Pending", "Completed", "Disputed")
+    val bookingFilters = listOf("All", "Pending", "Active", "Returns", "Completed", "Declined", "Disputed")
 
     val activeBookingsCount = remember(userBookings) {
         userBookings.count {
             it.status == BookingStatus.ACTIVE_IN_USE ||
                 it.status == BookingStatus.APPROVED_AWAITING_PICKUP ||
                 it.status == BookingStatus.READY_FOR_HANDOVER ||
-                it.status == BookingStatus.PENDING_APPROVAL
+                it.status == BookingStatus.PENDING_APPROVAL ||
+                it.status == BookingStatus.PENDING_PAYMENT ||
+                it.status == BookingStatus.RETURN_REQUESTED ||
+                it.status == BookingStatus.RETURN_SCHEDULED ||
+                it.status == BookingStatus.RETURN_IN_TRANSIT ||
+                it.status == BookingStatus.RETURN_RECEIVED ||
+                it.status == BookingStatus.RETURN_INSPECTION_PENDING ||
+                it.status == BookingStatus.RETURN_INSPECTED ||
+                it.status == BookingStatus.DEPOSIT_SETTLEMENT_PENDING
         }
     }
 
@@ -378,19 +401,33 @@ fun TakerHomeScreen(
 
     val displayedBookings = remember(userBookings, selectedBookingFilter) {
         when (selectedBookingFilter) {
-            "Active" -> userBookings.filter {
-                it.status == BookingStatus.ACTIVE_IN_USE ||
-                    it.status == BookingStatus.APPROVED_AWAITING_PICKUP ||
-                    it.status == BookingStatus.READY_FOR_HANDOVER
-            }
             "Pending" -> userBookings.filter {
                 it.status == BookingStatus.PENDING_APPROVAL ||
                     it.status == BookingStatus.PENDING_PAYMENT ||
                     it.status == BookingStatus.PAYMENT_FAILED
             }
+            "Active" -> userBookings.filter {
+                it.status == BookingStatus.ACTIVE_IN_USE ||
+                    it.status == BookingStatus.APPROVED_AWAITING_PICKUP ||
+                    it.status == BookingStatus.READY_FOR_HANDOVER
+            }
+            "Returns" -> userBookings.filter {
+                it.status == BookingStatus.RETURN_REQUESTED ||
+                    it.status == BookingStatus.RETURN_SCHEDULED ||
+                    it.status == BookingStatus.RETURN_IN_TRANSIT ||
+                    it.status == BookingStatus.RETURN_RECEIVED ||
+                    it.status == BookingStatus.RETURN_INSPECTION_PENDING ||
+                    it.status == BookingStatus.RETURN_INSPECTED ||
+                    it.status == BookingStatus.DEPOSIT_SETTLEMENT_PENDING
+            }
             "Completed" -> userBookings.filter {
                 it.status == BookingStatus.COMPLETED ||
                     it.status == BookingStatus.COMPLETED_RETURNED
+            }
+            "Declined" -> userBookings.filter {
+                it.status == BookingStatus.DECLINED ||
+                    it.status == BookingStatus.CANCELLED ||
+                    it.status == BookingStatus.EXPIRED
             }
             "Disputed" -> userBookings.filter { it.status == BookingStatus.DISPUTED }
             else -> userBookings
@@ -413,6 +450,8 @@ fun TakerHomeScreen(
             onConfirmBooking = { days, delayStart, partner, scopeChoice ->
                 onBookItem(detailItem, scopeChoice, days, delayStart, partner)
                 selectedDetailItem = null
+                selectedBookingFilter = "All"
+                selectedTab = 2
             },
             onConfirmBookingAdv = { mode, periods, startMs, endMs, partner, scopeChoice, returnMethod, paymentMethod ->
                 if (onBookItemAdv != null) {
@@ -421,6 +460,19 @@ fun TakerHomeScreen(
                     onBookItem(detailItem, scopeChoice, periods, 0, partner)
                 }
                 selectedDetailItem = null
+                selectedBookingFilter = "All"
+                selectedTab = 2
+            },
+            onConfirmBookingResult = onBookItemAdvResult?.let { submitFn ->
+                { mode, periods, startMs, endMs, partner, scopeChoice, returnMethod, paymentMethod, idempKey ->
+                    submitFn(detailItem, scopeChoice, periods, 0, partner, mode, startMs, endMs, returnMethod, paymentMethod, idempKey)
+                        .onSuccess {
+                            selectedDetailItem = null
+                            selectedBookingFilter = "All"
+                            selectedTab = 2
+                            onRetryLoadBookings?.invoke()
+                        }
+                }
             },
             onSubmitReview = { rating, comment ->
                 onSubmitReview(detailItem.id, rating, comment)
@@ -517,7 +569,11 @@ fun TakerHomeScreen(
                             modifier = Modifier.fillMaxSize()
                         ) {
                             if (user.isReKycRequired) {
-                                item(key = "re_kyc_alert", span = { GridItemSpan(maxLineSpan) }) {
+                                item(
+                                    key = "re_kyc_alert",
+                                    span = { GridItemSpan(maxLineSpan) },
+                                    contentType = "re_kyc_alert"
+                                ) {
                                     Card(
                                         shape = RoundedCornerShape(12.dp),
                                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
@@ -551,7 +607,11 @@ fun TakerHomeScreen(
                                 }
                             }
 
-                            item(key = "search_location_header", span = { GridItemSpan(maxLineSpan) }) {
+                            item(
+                                key = "search_location_header",
+                                span = { GridItemSpan(maxLineSpan) },
+                                contentType = "search_location_header"
+                            ) {
                                 BorrowerSearchAndLocationBar(
                                     searchQuery = searchQuery,
                                     onSearchQueryChange = { searchQuery = it },
@@ -577,7 +637,11 @@ fun TakerHomeScreen(
                             }
 
                             if (showEditorialShelves && !isEditorialBannerDismissed) {
-                                item(key = "editorial_banner", span = { GridItemSpan(maxLineSpan) }) {
+                                item(
+                                    key = "editorial_banner",
+                                    span = { GridItemSpan(maxLineSpan) },
+                                    contentType = "editorial_banner"
+                                ) {
                                     BorrowerEditorialBanner(
                                         featuredPhotoUrl = featuredBannerPhoto,
                                         onExploreClick = {
@@ -591,7 +655,11 @@ fun TakerHomeScreen(
                                 }
                             }
 
-                            item(key = "category_tiles", span = { GridItemSpan(maxLineSpan) }) {
+                            item(
+                                key = "category_tiles",
+                                span = { GridItemSpan(maxLineSpan) },
+                                contentType = "category_tiles"
+                            ) {
                                 BorrowerCategoryStrip(
                                     categories = availableCategories,
                                     selectedCategory = filterState.selectedCategory,
@@ -602,13 +670,21 @@ fun TakerHomeScreen(
                             }
 
                             if (isInitialLoading && effectiveCatalog.isEmpty()) {
-                                item(key = "skeleton_header", span = { GridItemSpan(maxLineSpan) }) {
+                                item(
+                                    key = "skeleton_header",
+                                    span = { GridItemSpan(maxLineSpan) },
+                                    contentType = "section_header"
+                                ) {
                                     BorrowerSectionHeader(
                                         title = "Explore all rentals",
                                         subtitle = "Loading verified marketplace catalog..."
                                     )
                                 }
-                                items(count = 6, key = { "skeleton_$it" }) { idx ->
+                                items(
+                                    count = 6,
+                                    key = { "skeleton_$it" },
+                                    contentType = { "skeleton_card" }
+                                ) { idx ->
                                     ProductSkeletonCard(
                                         modifier = Modifier.padding(
                                             start = if (idx % 2 == 0) RentSphereSpacing.lg else 0.dp,
@@ -617,7 +693,11 @@ fun TakerHomeScreen(
                                     )
                                 }
                             } else if (catalogError != null && effectiveCatalog.isEmpty()) {
-                                item(key = "catalog_error", span = { GridItemSpan(maxLineSpan) }) {
+                                item(
+                                    key = "catalog_error",
+                                    span = { GridItemSpan(maxLineSpan) },
+                                    contentType = "catalog_error"
+                                ) {
                                     Box(modifier = Modifier.padding(RentSphereSpacing.lg)) {
                                         RentSphereErrorState(
                                             message = catalogError ?: "Could not load rentals.",
@@ -628,7 +708,11 @@ fun TakerHomeScreen(
                             } else {
                                 if (showEditorialShelves) {
                                     if (discoverySections.curatedForYou.isNotEmpty()) {
-                                        item(key = "shelf_curated", span = { GridItemSpan(maxLineSpan) }) {
+                                        item(
+                                            key = "shelf_curated",
+                                            span = { GridItemSpan(maxLineSpan) },
+                                            contentType = "horizontal_shelf"
+                                        ) {
                                             DiscoveryHorizontalShelf(
                                                 title = "Curated for you",
                                                 subtitle = "Verified, high-craft equipment ready to rent",
@@ -645,7 +729,11 @@ fun TakerHomeScreen(
                                     }
 
                                     if (discoverySections.popularNearby.size > 1) {
-                                        item(key = "shelf_popular_nearby", span = { GridItemSpan(maxLineSpan) }) {
+                                        item(
+                                            key = "shelf_popular_nearby",
+                                            span = { GridItemSpan(maxLineSpan) },
+                                            contentType = "horizontal_shelf"
+                                        ) {
                                             DiscoveryHorizontalShelf(
                                                 title = "Popular rentals nearby",
                                                 subtitle = if (localityLabel.isNotBlank()) "Around $localityLabel" else "Top requested rentals",
@@ -662,7 +750,11 @@ fun TakerHomeScreen(
                                     }
 
                                     if (discoverySections.availableToday.isNotEmpty()) {
-                                        item(key = "shelf_available_today", span = { GridItemSpan(maxLineSpan) }) {
+                                        item(
+                                            key = "shelf_available_today",
+                                            span = { GridItemSpan(maxLineSpan) },
+                                            contentType = "horizontal_shelf"
+                                        ) {
                                             DiscoveryHorizontalShelf(
                                                 title = "Available today",
                                                 subtitle = "Ready for same-day pickup or 24h dispatch",
@@ -682,7 +774,11 @@ fun TakerHomeScreen(
                                     }
 
                                     if (discoverySections.recentlyListed.size > 1) {
-                                        item(key = "shelf_recently_listed", span = { GridItemSpan(maxLineSpan) }) {
+                                        item(
+                                            key = "shelf_recently_listed",
+                                            span = { GridItemSpan(maxLineSpan) },
+                                            contentType = "horizontal_shelf"
+                                        ) {
                                             DiscoveryHorizontalShelf(
                                                 title = "Recently listed",
                                                 subtitle = "Newest approved gear on RentSphere",
@@ -702,7 +798,11 @@ fun TakerHomeScreen(
                                     }
 
                                     if (discoverySections.nearbyStores.isNotEmpty()) {
-                                        item(key = "shelf_nearby_stores", span = { GridItemSpan(maxLineSpan) }) {
+                                        item(
+                                            key = "shelf_nearby_stores",
+                                            span = { GridItemSpan(maxLineSpan) },
+                                            contentType = "stores_shelf"
+                                        ) {
                                             NearbyStoresHorizontalShelf(
                                                 stores = discoverySections.nearbyStores,
                                                 onStoreClick = { selectedStoreProfile = it },
@@ -712,7 +812,11 @@ fun TakerHomeScreen(
                                     }
                                 }
 
-                                item(key = "explore_all_header", span = { GridItemSpan(maxLineSpan) }) {
+                                item(
+                                    key = "explore_all_header",
+                                    span = { GridItemSpan(maxLineSpan) },
+                                    contentType = "section_header"
+                                ) {
                                     BorrowerSectionHeader(
                                         title = if (debouncedSearchQuery.isNotBlank()) {
                                             "Results for \"$debouncedSearchQuery\""
@@ -734,7 +838,11 @@ fun TakerHomeScreen(
                                 }
 
                                 if (discoverySections.exploreAll.isEmpty()) {
-                                    item(key = "empty_grid", span = { GridItemSpan(maxLineSpan) }) {
+                                    item(
+                                        key = "empty_grid",
+                                        span = { GridItemSpan(maxLineSpan) },
+                                        contentType = "empty_state"
+                                    ) {
                                         Box(modifier = Modifier.padding(horizontal = RentSphereSpacing.lg, vertical = 12.dp)) {
                                             RentSphereEmptyState(
                                                 icon = Icons.Rounded.SearchOff,
@@ -756,16 +864,16 @@ fun TakerHomeScreen(
                                         }
                                     }
                                 } else {
-                                    items(
-                                        count = discoverySections.exploreAll.size,
-                                        key = { idx -> "grid_${discoverySections.exploreAll[idx].id}" }
-                                    ) { idx ->
-                                        val item = discoverySections.exploreAll[idx]
+                                    itemsIndexed(
+                                        items = discoverySections.exploreAll,
+                                        key = { _, item -> "grid_${item.id}" },
+                                        contentType = { _, _ -> "product_card" }
+                                    ) { idx, item ->
                                         PremiumProductCard(
                                             item = item,
                                             serviceability = serviceabilityMap[item.id],
                                             customerPinCode = customerPinCode,
-                                            isWishlisted = wishlistedIds.contains(item.id),
+                                            isWishlistedProvider = { wishlistedIds.contains(item.id) },
                                             onToggleWishlist = {
                                                 wishlistedIds = BorrowerWishlistStore.toggle(context, user.uid, item.id)
                                             },
@@ -773,12 +881,17 @@ fun TakerHomeScreen(
                                             modifier = Modifier.padding(
                                                 start = if (idx % 2 == 0) RentSphereSpacing.lg else 0.dp,
                                                 end = if (idx % 2 == 1) RentSphereSpacing.lg else 0.dp
-                                            )
+                                            ),
+                                            imageContext = context
                                         )
                                     }
 
                                     if (onLoadItemsPage != null && (isLoadingMore || hasMorePages)) {
-                                        item(key = "pagination_footer", span = { GridItemSpan(maxLineSpan) }) {
+                                        item(
+                                            key = "pagination_footer",
+                                            span = { GridItemSpan(maxLineSpan) },
+                                            contentType = "pagination_footer"
+                                        ) {
                                             Box(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
@@ -837,69 +950,115 @@ fun TakerHomeScreen(
                 }
 
                 2 -> {
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        LazyRow(
-                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            items(items = bookingFilters) { filter ->
-                                val count = when (filter) {
-                                    "All" -> userBookings.size
-                                    "Active" -> userBookings.count {
-                                        it.status == BookingStatus.ACTIVE_IN_USE ||
-                                            it.status == BookingStatus.APPROVED_AWAITING_PICKUP ||
-                                            it.status == BookingStatus.READY_FOR_HANDOVER
+                    PullToRefreshBox(
+                        isRefreshing = bookingsLoading && userBookings.isNotEmpty(),
+                        onRefresh = { onRetryLoadBookings?.invoke() },
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            LazyRow(
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                items(items = bookingFilters, key = { "bfilter_$it" }, contentType = { "booking_filter" }) { filter ->
+                                    val count = when (filter) {
+                                        "All" -> userBookings.size
+                                        "Pending" -> userBookings.count {
+                                            it.status == BookingStatus.PENDING_APPROVAL ||
+                                                it.status == BookingStatus.PENDING_PAYMENT ||
+                                                it.status == BookingStatus.PAYMENT_FAILED
+                                        }
+                                        "Active" -> userBookings.count {
+                                            it.status == BookingStatus.ACTIVE_IN_USE ||
+                                                it.status == BookingStatus.APPROVED_AWAITING_PICKUP ||
+                                                it.status == BookingStatus.READY_FOR_HANDOVER
+                                        }
+                                        "Returns" -> userBookings.count {
+                                            it.status == BookingStatus.RETURN_REQUESTED ||
+                                                it.status == BookingStatus.RETURN_SCHEDULED ||
+                                                it.status == BookingStatus.RETURN_IN_TRANSIT ||
+                                                it.status == BookingStatus.RETURN_RECEIVED ||
+                                                it.status == BookingStatus.RETURN_INSPECTION_PENDING ||
+                                                it.status == BookingStatus.RETURN_INSPECTED ||
+                                                it.status == BookingStatus.DEPOSIT_SETTLEMENT_PENDING
+                                        }
+                                        "Completed" -> userBookings.count {
+                                            it.status == BookingStatus.COMPLETED ||
+                                                it.status == BookingStatus.COMPLETED_RETURNED
+                                        }
+                                        "Declined" -> userBookings.count {
+                                            it.status == BookingStatus.DECLINED ||
+                                                it.status == BookingStatus.CANCELLED ||
+                                                it.status == BookingStatus.EXPIRED
+                                        }
+                                        "Disputed" -> userBookings.count { it.status == BookingStatus.DISPUTED }
+                                        else -> 0
                                     }
-                                    "Pending" -> userBookings.count {
-                                        it.status == BookingStatus.PENDING_APPROVAL ||
-                                            it.status == BookingStatus.PENDING_PAYMENT
-                                    }
-                                    "Completed" -> userBookings.count {
-                                        it.status == BookingStatus.COMPLETED ||
-                                            it.status == BookingStatus.COMPLETED_RETURNED
-                                    }
-                                    "Disputed" -> userBookings.count { it.status == BookingStatus.DISPUTED }
-                                    else -> 0
-                                }
-                                FilterChip(
-                                    selected = selectedBookingFilter == filter,
-                                    onClick = { selectedBookingFilter = filter },
-                                    label = { Text("$filter ($count)", style = MaterialTheme.typography.labelMedium) },
-                                    shape = RoundedCornerShape(10.dp),
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = MidnightNavy,
-                                        selectedLabelColor = PureWhite
+                                    FilterChip(
+                                        selected = selectedBookingFilter == filter,
+                                        onClick = { selectedBookingFilter = filter },
+                                        label = { Text("$filter ($count)", style = MaterialTheme.typography.labelMedium) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = MidnightNavy,
+                                            selectedLabelColor = PureWhite
+                                        )
                                     )
-                                )
+                                }
                             }
-                        }
 
-                        LazyColumn(
-                            contentPadding = PaddingValues(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(14.dp),
-                            modifier = Modifier.fillMaxSize()
-                        ) {
-                            if (displayedBookings.isEmpty()) {
-                                item {
-                                    if (userBookings.isEmpty()) {
-                                        RentSphereEmptyState(
-                                            icon = Icons.Rounded.ShoppingBag,
-                                            title = "No Bookings Yet",
-                                            description = "Browse verified cameras, drones, audio, tools, and electronics available near you.",
-                                            actionLabel = "Explore Rentals",
-                                            onAction = { selectedTab = 0 }
-                                        )
-                                    } else {
-                                        RentSphereEmptyState(
-                                            icon = Icons.Rounded.SearchOff,
-                                            title = "No $selectedBookingFilter Bookings",
-                                            description = "There are no bookings matching the \"$selectedBookingFilter\" filter.",
-                                            actionLabel = "View All Bookings",
-                                            onAction = { selectedBookingFilter = "All" }
+                            LazyColumn(
+                                contentPadding = PaddingValues(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(14.dp),
+                                modifier = Modifier.fillMaxSize()
+                            ) {
+                                if (!bookingsError.isNullOrBlank()) {
+                                    item(key = "bookings_error_banner", contentType = "error_state") {
+                                        RentSphereErrorState(
+                                            message = bookingsError,
+                                            onRetry = { onRetryLoadBookings?.invoke() }
                                         )
                                     }
-                                }
-                            } else {
+                                } else if (bookingsLoading && userBookings.isEmpty()) {
+                                    item(key = "bookings_loading", contentType = "loading_state") {
+                                        Box(
+                                            modifier = Modifier.fillMaxWidth().padding(32.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Column(
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                                            ) {
+                                                CircularProgressIndicator(color = MidnightNavy)
+                                                Text(
+                                                    "Loading your bookings...",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    }
+                                } else if (displayedBookings.isEmpty()) {
+                                    item(key = "bookings_empty", contentType = "empty_state") {
+                                        if (userBookings.isEmpty()) {
+                                            RentSphereEmptyState(
+                                                icon = Icons.Rounded.ShoppingBag,
+                                                title = "No Bookings Yet",
+                                                description = "Browse verified cameras, drones, audio, tools, and electronics available near you.",
+                                                actionLabel = "Explore Rentals",
+                                                onAction = { selectedTab = 0 }
+                                            )
+                                        } else {
+                                            RentSphereEmptyState(
+                                                icon = Icons.Rounded.SearchOff,
+                                                title = "No $selectedBookingFilter Bookings",
+                                                description = "There are no bookings matching the \"$selectedBookingFilter\" filter.",
+                                                actionLabel = "View All Bookings",
+                                                onAction = { selectedBookingFilter = "All" }
+                                            )
+                                        }
+                                    }
+                                } else {
                                 item {
                                     Surface(
                                         shape = RoundedCornerShape(14.dp),
@@ -968,6 +1127,7 @@ fun TakerHomeScreen(
                                     )
                                 }
                             }
+                        }
                         }
                     }
                 }

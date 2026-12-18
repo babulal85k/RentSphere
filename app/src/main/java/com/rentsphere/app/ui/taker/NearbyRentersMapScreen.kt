@@ -33,6 +33,7 @@ import com.rentsphere.app.ui.common.StatusTone
 import com.rentsphere.app.ui.theme.SuccessGreen
 import com.rentsphere.app.ui.theme.TertiaryLight
 import com.rentsphere.app.util.LocationServiceHelper
+import com.rentsphere.app.util.RentSphereImageRequests
 import com.rentsphere.app.util.ResolvedDeviceLocation
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -639,6 +640,7 @@ fun StoreProfileSheetContent(
             color = MaterialTheme.colorScheme.onSurface
         )
 
+        val listContext = LocalContext.current
         LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
@@ -646,7 +648,11 @@ fun StoreProfileSheetContent(
             verticalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(bottom = 16.dp)
         ) {
-            items(renter.items, key = { "profile_item_${it.id}" }) { item ->
+            items(
+                items = renter.items,
+                key = { "profile_item_${it.id}" },
+                contentType = { "store_profile_item" }
+            ) { item ->
                 Card(
                     onClick = { onSelectItem(item) },
                     shape = RoundedCornerShape(14.dp),
@@ -658,10 +664,13 @@ fun StoreProfileSheetContent(
                         modifier = Modifier.padding(10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        val thumb = item.allDisplayImages().firstOrNull().orEmpty()
+                        val thumb = item.bestGridThumbnailUrl()
                         if (thumb.isNotBlank()) {
+                            val req = remember(thumb) {
+                                RentSphereImageRequests.squareThumbnail(listContext, thumb, 160)
+                            }
                             AsyncImage(
-                                model = thumb,
+                                model = req,
                                 contentDescription = item.title,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
@@ -823,10 +832,14 @@ private fun NearbyRenterCard(
                             modifier = Modifier.padding(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            val thumb = item.allDisplayImages().firstOrNull().orEmpty()
+                            val thumb = item.bestGridThumbnailUrl()
                             if (thumb.isNotBlank()) {
+                                val cardContext = LocalContext.current
+                                val req = remember(thumb) {
+                                    RentSphereImageRequests.squareThumbnail(cardContext, thumb, 128)
+                                }
                                 AsyncImage(
-                                    model = thumb,
+                                    model = req,
                                     contentDescription = item.title,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier

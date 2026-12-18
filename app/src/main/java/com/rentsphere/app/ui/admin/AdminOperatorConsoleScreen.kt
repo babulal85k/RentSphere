@@ -55,6 +55,11 @@ fun AdminOperatorConsoleScreen(
     onApproveItem: (RentalItem) -> Unit,
     onRejectItem: (RentalItem) -> Unit,
     onDeleteItem: (RentalItem) -> Unit,
+    onSuspendItem: (suspend (RentalItem, reason: String) -> Result<Unit>)? = null,
+    onReactivateItem: (suspend (RentalItem, reason: String) -> Result<Unit>)? = null,
+    onArchiveItem: (suspend (RentalItem, reason: String) -> Result<Unit>)? = null,
+    onPermanentDeleteItem: (suspend (RentalItem, reason: String) -> Result<Unit>)? = null,
+    onLoadListingLifecycleSummary: (suspend (itemId: String) -> Result<ListingLifecycleSummary>)? = null,
     onResolveDisputeRecord: suspend (disputeId: String, decision: String, deductionPaise: Long, summary: String, settleAfter: Boolean) -> Result<Unit>,
     onUpdateSupportTicket: suspend (ticketId: String, status: String, resolutionNotes: String, assignedAdminUid: String, internalNote: String) -> Result<Map<String, Any>>,
     onDeleteNotification: (String) -> Unit,
@@ -245,10 +250,28 @@ fun AdminOperatorConsoleScreen(
                         items = allItems,
                         searchQuery = searchQuery,
                         canModerate = canModerateListings,
+                        canViewBookings = canViewBookings,
+                        canViewDisputes = canViewSupport || canViewBookings,
                         onInspectItem = { selectedDetailItem = it },
                         onApproveItem = onApproveItem,
                         onRejectItem = onRejectItem,
-                        onDeleteItem = onDeleteItem
+                        onSuspendItem = onSuspendItem,
+                        onReactivateItem = onReactivateItem,
+                        onArchiveItem = onArchiveItem,
+                        onPermanentDeleteItem = onPermanentDeleteItem ?: { item, _ ->
+                            onDeleteItem(item)
+                            Result.success(Unit)
+                        },
+                        onLoadListingLifecycleSummary = onLoadListingLifecycleSummary,
+                        onViewRelatedBookings = if (canViewBookings) { item ->
+                            searchQuery = item.title
+                            selectedNav = "bookings"
+                        } else null,
+                        onViewRelatedDisputes = if (canViewSupport || canViewBookings) { item ->
+                            searchQuery = item.title
+                            selectedNav = "disputes"
+                        } else null,
+                        onStatusMessage = { statusBanner = it }
                     )
                 }
 

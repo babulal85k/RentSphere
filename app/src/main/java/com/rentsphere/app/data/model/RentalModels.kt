@@ -674,6 +674,9 @@ data class RentalItem(
     val reviewCount: Int = 5,
     val imageUrl: String = "",
     val imageUrls: List<String> = emptyList(),
+    val thumbnailUrl: String = "",
+    val thumbnailUrls: List<String> = emptyList(),
+    val detailImageUrl: String = "",
     val recentConditionImageUrl: String = "",
     val recentConditionTimestamp: Long = 0L,
     val rentalSettings: ProductRentalSettings? = null,
@@ -705,12 +708,44 @@ data class RentalItem(
     val supportedReturnMethods: List<String> = listOf("VENDOR_PICKUP", "CUSTOMER_DROP_OFF"),
     val cancellationPolicy: String = "Flexible: Free cancellation 24h before handover",
     val damagePolicy: String = "Refundable security deposit covers verified physical damage",
+    val suspendedBy: String = "",
+    val suspendedReason: String = "",
+    val suspendedAt: Long = 0L,
+    val archivedBy: String = "",
+    val archivedReason: String = "",
+    val archivedAt: Long = 0L,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 ) {
     @get:Exclude
     val effectiveModerationStatus: String
-        get() = moderationStatus.ifBlank { if (isApprovedByAdmin) "APPROVED" else "PENDING_REVIEW" }
+        get() = when {
+            moderationStatus.equals("ARCHIVED", ignoreCase = true) ||
+                inventoryStatus.equals("ARCHIVED", ignoreCase = true) -> "ARCHIVED"
+            moderationStatus.equals("SUSPENDED", ignoreCase = true) -> "SUSPENDED"
+            moderationStatus.isNotBlank() -> moderationStatus.uppercase(Locale.US)
+            isApprovedByAdmin -> "APPROVED"
+            else -> "PENDING_REVIEW"
+        }
+
+    @get:Exclude
+    val isSuspendedListing: Boolean
+        get() = effectiveModerationStatus == "SUSPENDED"
+
+    @get:Exclude
+    val isArchivedListing: Boolean
+        get() = effectiveModerationStatus == "ARCHIVED"
+
+    @get:Exclude
+    val lifecycleBadgeLabel: String
+        get() = when (effectiveModerationStatus) {
+            "APPROVED" -> if (isApprovedByAdmin) "Approved" else "Pending Review"
+            "SUSPENDED" -> "Suspended"
+            "ARCHIVED" -> "Archived"
+            "REJECTED" -> "Rejected"
+            "CHANGES_REQUESTED" -> "Changes Requested"
+            else -> "Pending Review"
+        }
 
     @get:Exclude
     val usableStock: Int
@@ -733,6 +768,29 @@ data class RentalItem(
         if (imageUrl.isNotBlank() && imageUrl != recentConditionImageUrl) list.add(imageUrl)
         list.addAll(imageUrls.filter { it.isNotBlank() && it != imageUrl && it != recentConditionImageUrl })
         return list
+    }
+
+    /**
+     * Preferred lightweight thumbnail URL for 2-column marketplace grid cards and shelves.
+     * Uses backend/client-generated WebP thumbnail when available, falling back seamlessly
+     * to existing primary listing URLs so legacy listings stay 100% compatible.
+     */
+    fun bestGridThumbnailUrl(): String {
+        if (thumbnailUrl.isNotBlank()) return thumbnailUrl
+        val firstThumb = thumbnailUrls.firstOrNull { it.isNotBlank() }
+        if (!firstThumb.isNullOrBlank()) return firstThumb
+        if (recentConditionImageUrl.isNotBlank()) return recentConditionImageUrl
+        if (imageUrl.isNotBlank()) return imageUrl
+        return imageUrls.firstOrNull { it.isNotBlank() }.orEmpty()
+    }
+
+    /**
+     * Preferred medium-resolution URL for Product Detail hero previews, preserving
+     * full original imageUrls for ProductPhotoGalleryViewer inspection zoom.
+     */
+    fun bestDetailPrimaryUrl(): String {
+        if (detailImageUrl.isNotBlank()) return detailImageUrl
+        return allDisplayImages().firstOrNull().orEmpty()
     }
 
     fun isInAdminArea(admin: UserProfile): Boolean {
@@ -758,6 +816,45 @@ data class RentalItem(
         return areaWords.any { aWord -> itemWords.any { iWord -> aWord == iWord || aWord.contains(iWord) || iWord.contains(aWord) } }
     }
 }
+
+/**
+ * Server-authoritative listing lifecycle & deletion eligibility summary.
+ * Contains privacy-safe aggregate counts only (zero other-user PII).
+ */
+data class ListingLifecycleSummary(
+    val itemId: String = "",
+    val activeBookingsCount: Int = 0,
+    val pendingRequestsCount: Int = 0,
+    val completedBookingsCount: Int = 0,
+    val openDisputesCount: Int = 0,
+    val outstandingPaymentsCount: Int = 0,
+    val outstandingDepositsCount: Int = 0,
+    val outstandingSettlementsCount: Int = 0,
+    val legalRetentionRecordsCount: Int = 0,
+    val totalBookingsCount: Int = 0,
+    val canPermanentlyDelete: Boolean = false,
+    val recommendedAction: String = "SUSPEND", // DELETE, SUSPEND, ARCHIVE
+    val summaryReason: String = ""
+) {
+    val totalOutstandingFinancialCount: Int
+        get() = outstandingSettlementsCount + outstandingPaymentsCount + outstandingDepositsCount
+}
+
+class ListingDeletionBlockedException(
+    message: String,
+    val summary: ListingLifecycleSummary
+) : Exception(message)
+
+/**
+ * Explicit real-time bookings stream state so Firestore errors and permission denials
+ * are surfaced honestly to the UI rather than silently collapsed into empty lists.
+ */
+data class BookingsStreamState(
+    val bookings: List<BookingRequest> = emptyList(),
+    val isLoading: Boolean = true,
+    val errorMessage: String? = null,
+    val isPermissionDenied: Boolean = false
+)
 
 @IgnoreExtraProperties
 data class BookingRequest(

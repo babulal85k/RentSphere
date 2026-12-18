@@ -45,10 +45,16 @@ object RazorpayCheckoutManager {
     private var activeOnSuccess: ((CheckoutSuccessPayload) -> Unit)? = null
     private var activeOnError: ((code: Int, message: String) -> Unit)? = null
 
+    @Volatile
+    private var hasPreloaded: Boolean = false
+
     fun preload(context: Context) {
+        if (hasPreloaded) return
+        hasPreloaded = true
         runCatching {
             Checkout.preload(context.applicationContext)
         }.onFailure { err ->
+            hasPreloaded = false
             Log.w(TAG, "Razorpay preload skipped: ${err.message}")
         }
     }
@@ -80,6 +86,8 @@ object RazorpayCheckoutManager {
             onError(-1, validationError)
             return
         }
+
+        preload(activity.applicationContext)
 
         activeInternalPaymentId = request.internalPaymentId
         activeGatewayOrderId = request.gatewayOrderId

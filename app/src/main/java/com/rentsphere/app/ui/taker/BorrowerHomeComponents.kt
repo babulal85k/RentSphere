@@ -30,6 +30,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import android.content.Context
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -45,6 +47,7 @@ import com.rentsphere.app.data.model.*
 import com.rentsphere.app.ui.common.AppLanguage
 import com.rentsphere.app.ui.common.WorkspaceRoleSwitcherBar
 import com.rentsphere.app.ui.theme.*
+import com.rentsphere.app.util.RentSphereImageRequests
 import java.util.Locale
 
 enum class BorrowerNavDestination(
@@ -199,8 +202,12 @@ fun BorrowerCompactHeader(
                         modifier = Modifier.size(32.dp)
                     ) {
                         if (user.photoUrl.isNotBlank()) {
+                            val headerContext = LocalContext.current
+                            val avatarRequest = remember(user.photoUrl) {
+                                RentSphereImageRequests.squareThumbnail(headerContext, user.photoUrl, 128)
+                            }
                             AsyncImage(
-                                model = user.photoUrl,
+                                model = avatarRequest,
                                 contentDescription = null,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()
@@ -573,8 +580,12 @@ fun BorrowerEditorialBanner(
                     modifier = Modifier.size(76.dp)
                 ) {
                     if (!featuredPhotoUrl.isNullOrBlank()) {
+                        val bannerContext = LocalContext.current
+                        val bannerRequest = remember(featuredPhotoUrl) {
+                            RentSphereImageRequests.squareThumbnail(bannerContext, featuredPhotoUrl, 240)
+                        }
                         AsyncImage(
-                            model = featuredPhotoUrl,
+                            model = bannerRequest,
                             contentDescription = "Featured rental equipment",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()
@@ -643,7 +654,11 @@ fun BorrowerCategoryStrip(
         contentPadding = PaddingValues(horizontal = RentSphereSpacing.lg),
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        items(items = allList, key = { "cat_tile_$it" }) { category ->
+        items(
+            items = allList,
+            key = { "cat_tile_$it" },
+            contentType = { "category_tile" }
+        ) { category ->
             val selected = selectedCategory.equals(category, ignoreCase = true)
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
@@ -760,31 +775,76 @@ fun BorrowerSectionHeader(
 }
 
 @Composable
+private fun WishlistHeartButton(
+    isWishlistedProvider: () -> Boolean,
+    onToggleWishlist: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isWishlisted = isWishlistedProvider()
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .size(RentSphereSpacing.minTouchTarget)
+            .clickable(
+                role = Role.Button,
+                onClickLabel = if (isWishlisted) "Remove from wishlist" else "Save to wishlist",
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onToggleWishlist
+            )
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = PureWhite.copy(alpha = 0.92f),
+            border = BorderStroke(0.5.dp, HairlineBorder),
+            modifier = Modifier.size(30.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = if (isWishlisted) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                    contentDescription = if (isWishlisted) "Wishlisted" else "Add to wishlist",
+                    tint = if (isWishlisted) MidnightNavy else SlateBlue,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun PremiumProductCard(
     item: RentalItem,
     serviceability: ProductServiceability?,
     customerPinCode: String,
-    isWishlisted: Boolean,
+    isWishlisted: Boolean = false,
+    isWishlistedProvider: (() -> Boolean)? = null,
     onToggleWishlist: () -> Unit,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    imageContext: Context? = null
 ) {
-    val primaryImage = remember(item.id, item.imageUrl, item.recentConditionImageUrl, item.imageUrls) {
-        item.allDisplayImages().firstOrNull().orEmpty()
-    }
-    val isBookable = BorrowerDiscoveryEngine.isBookableForLocation(item, serviceability, customerPinCode)
-    val availabilityBadge = remember(item.isStockAvailable, serviceability?.status, customerPinCode) {
-        when {
-            !item.isStockAvailable -> "Out of stock" to false
-            customerPinCode.isNotBlank() && serviceability?.status == ServiceabilityStatus.DELIVERABLE -> "Available" to true
-            customerPinCode.isNotBlank() && serviceability?.status == ServiceabilityStatus.PICKUP_ONLY -> "Pickup only" to true
-            customerPinCode.isNotBlank() && serviceability?.status == ServiceabilityStatus.UNAVAILABLE -> "Not serviceable" to false
-            else -> "Available" to true
+    val resolvedContext = imageContext ?: LocalContext.current
+    val primaryImage = item.bestGridThumbnailUrl()
+    val thumbnailRequest = remember(primaryImage) {
+        if (primaryImage.isNotBlank()) {
+            RentSphereImageRequests.gridThumbnail(resolvedContext, primaryImage)
+        } else {
+            null
         }
     }
-    val billingUnit = remember(item.pricingUnit) {
-        BorrowerDiscoveryEngine.formatBillingPeriodShort(item.pricingUnit)
+    var imageFailed by remember(primaryImage) { mutableStateOf(false) }
+
+    val isBookable = BorrowerDiscoveryEngine.isBookableForLocation(item, serviceability, customerPinCode)
+    val availabilityLabel = when {
+        !item.isStockAvailable -> "Out of stock"
+        customerPinCode.isNotBlank() && serviceability?.status == ServiceabilityStatus.DELIVERABLE -> "Available"
+        customerPinCode.isNotBlank() && serviceability?.status == ServiceabilityStatus.PICKUP_ONLY -> "Pickup only"
+        customerPinCode.isNotBlank() && serviceability?.status == ServiceabilityStatus.UNAVAILABLE -> "Not serviceable"
+        else -> "Available"
     }
+    val availabilityPositive = item.isStockAvailable &&
+        !(customerPinCode.isNotBlank() && serviceability?.status == ServiceabilityStatus.UNAVAILABLE)
+    val billingUnit = BorrowerDiscoveryEngine.formatBillingPeriodShort(item.pricingUnit)
 
     Card(
         onClick = onClick,
@@ -795,22 +855,23 @@ fun PremiumProductCard(
         modifier = modifier
             .fillMaxWidth()
             .semantics {
-                contentDescription = "${item.title}, ${item.category}, ₹${item.dailyRateInr} per $billingUnit, ${availabilityBadge.first}"
+                contentDescription = "${item.title}, ${item.category}, ₹${item.dailyRateInr} per $billingUnit, $availabilityLabel"
             }
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // 4:3 Product Photography Frame
+            // 4:3 Product Photography Frame (downsampled RGB_565 thumbnail request + clean error fallback)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(4f / 3f)
                     .background(MaterialTheme.colorScheme.surfaceVariant)
             ) {
-                if (primaryImage.isNotBlank()) {
+                if (thumbnailRequest != null && !imageFailed) {
                     AsyncImage(
-                        model = primaryImage,
+                        model = thumbnailRequest,
                         contentDescription = item.title,
                         contentScale = ContentScale.Crop,
+                        onError = { imageFailed = true },
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
@@ -827,41 +888,17 @@ fun PremiumProductCard(
                     }
                 }
 
-                // Minimal Wishlist Heart Toggle (48dp accessible touch target)
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(RentSphereSpacing.minTouchTarget)
-                        .clickable(
-                            role = Role.Button,
-                            onClickLabel = if (isWishlisted) "Remove from wishlist" else "Save to wishlist",
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = onToggleWishlist
-                        )
-                ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = PureWhite.copy(alpha = 0.92f),
-                        border = BorderStroke(0.5.dp, HairlineBorder),
-                        modifier = Modifier.size(30.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = if (isWishlisted) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                                contentDescription = if (isWishlisted) "Wishlisted" else "Add to wishlist",
-                                tint = if (isWishlisted) MidnightNavy else SlateBlue,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
-                    }
-                }
+                // Minimal Wishlist Heart Toggle (isolated leaf read avoids grid-wide recomposition)
+                WishlistHeartButton(
+                    isWishlistedProvider = isWishlistedProvider ?: { isWishlisted },
+                    onToggleWishlist = onToggleWishlist,
+                    modifier = Modifier.align(Alignment.TopEnd)
+                )
 
                 // Restrained Availability Indicator Pill
                 Surface(
                     shape = RoundedCornerShape(999.dp),
-                    color = if (availabilityBadge.second) PureWhite.copy(alpha = 0.94f) else Color(0xFFF3F4F2).copy(alpha = 0.95f),
+                    color = if (availabilityPositive) PureWhite.copy(alpha = 0.94f) else Color(0xFFF3F4F2).copy(alpha = 0.95f),
                     border = BorderStroke(0.5.dp, HairlineBorder),
                     modifier = Modifier
                         .align(Alignment.BottomStart)
@@ -881,7 +918,7 @@ fun PremiumProductCard(
                                 )
                         )
                         Text(
-                            text = availabilityBadge.first,
+                            text = availabilityLabel,
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Medium,
                             color = if (isBookable) PrimaryTextInk else SecondaryTextSlate,
@@ -992,6 +1029,7 @@ fun DiscoveryHorizontalShelf(
     onSeeAllClick: (() -> Unit)? = null
 ) {
     if (items.isEmpty()) return
+    val shelfContext = LocalContext.current
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         BorrowerSectionHeader(
             title = title,
@@ -1003,15 +1041,20 @@ fun DiscoveryHorizontalShelf(
             contentPadding = PaddingValues(horizontal = RentSphereSpacing.lg),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            items(items = items, key = { "${title}_${it.id}" }) { item ->
+            items(
+                items = items,
+                key = { "${title}_${it.id}" },
+                contentType = { "shelf_product_card" }
+            ) { item ->
                 PremiumProductCard(
                     item = item,
                     serviceability = serviceabilityMap[item.id],
                     customerPinCode = customerPinCode,
-                    isWishlisted = wishlistedIds.contains(item.id),
+                    isWishlistedProvider = { wishlistedIds.contains(item.id) },
                     onToggleWishlist = { onToggleWishlist(item.id) },
                     onClick = { onItemClick(item) },
-                    modifier = Modifier.width(172.dp)
+                    modifier = Modifier.width(172.dp),
+                    imageContext = shelfContext
                 )
             }
         }
@@ -1036,7 +1079,11 @@ fun NearbyStoresHorizontalShelf(
             contentPadding = PaddingValues(horizontal = RentSphereSpacing.lg),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            items(items = stores, key = { "store_shelf_${it.ownerId}" }) { store ->
+            items(
+                items = stores,
+                key = { "store_shelf_${it.ownerId}" },
+                contentType = { "store_shelf_card" }
+            ) { store ->
                 Card(
                     onClick = { onStoreClick(store) },
                     shape = RoundedCornerShape(14.dp),
@@ -1511,8 +1558,12 @@ fun BorrowerProfileTab(
                     modifier = Modifier.size(54.dp)
                 ) {
                     if (user.photoUrl.isNotBlank()) {
+                        val profileContext = LocalContext.current
+                        val profilePhotoRequest = remember(user.photoUrl) {
+                            RentSphereImageRequests.squareThumbnail(profileContext, user.photoUrl, 192)
+                        }
                         AsyncImage(
-                            model = user.photoUrl,
+                            model = profilePhotoRequest,
                             contentDescription = "Profile photo",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()

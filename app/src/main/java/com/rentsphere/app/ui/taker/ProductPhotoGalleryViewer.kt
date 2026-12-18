@@ -109,6 +109,7 @@ import com.rentsphere.app.ui.theme.ChampagneGold
 import com.rentsphere.app.ui.theme.MidnightNavy
 import com.rentsphere.app.ui.theme.PureWhite
 import com.rentsphere.app.ui.theme.WarmIvory
+import com.rentsphere.app.util.RentSphereImageRequests
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -847,18 +848,13 @@ fun ProductPhotoGalleryContent(
                         ) {
                             itemsIndexed(
                                 items = images,
-                                key = { idx, url -> "thumb_${idx}_$url" }
+                                key = { idx, url -> "thumb_${idx}_$url" },
+                                contentType = { _, _ -> "gallery_thumb" }
                             ) { idx, thumbUrl ->
                                 val isSelected = idx == currentIndex
                                 val thumbPx = (thumbnailSize.value * 3f).roundToInt().coerceAtLeast(120)
                                 val thumbRequest = remember(thumbUrl, thumbPx) {
-                                    ImageRequest.Builder(context)
-                                        .data(thumbUrl)
-                                        .size(Size(thumbPx, thumbPx))
-                                        .crossfade(true)
-                                        .memoryCachePolicy(CachePolicy.ENABLED)
-                                        .diskCachePolicy(CachePolicy.ENABLED)
-                                        .build()
+                                    RentSphereImageRequests.squareThumbnail(context, thumbUrl, thumbPx)
                                 }
 
                                 Box(
@@ -988,13 +984,7 @@ private fun ZoomableGalleryPage(
     latestDoubleTapScale.floatValue = doubleTapScale
 
     val imageRequest = remember(imageUrl, retryNonce) {
-        ImageRequest.Builder(context)
-            .data(imageUrl)
-            .crossfade(220)
-            .memoryCacheKey("${imageUrl}_v${retryNonce}")
-            .memoryCachePolicy(if (retryNonce > 0) CachePolicy.WRITE_ONLY else CachePolicy.ENABLED)
-            .diskCachePolicy(CachePolicy.ENABLED)
-            .build()
+        RentSphereImageRequests.fullScreenOriginal(context, imageUrl, retryNonce)
     }
 
     Box(

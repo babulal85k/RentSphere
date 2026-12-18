@@ -24,15 +24,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
 import com.rentsphere.app.data.model.*
 import com.rentsphere.app.ui.common.*
 import com.rentsphere.app.ui.taker.ItemDetailScreen
 import com.rentsphere.app.ui.taker.NearbyRentersEngine
 import com.rentsphere.app.ui.theme.*
+import com.rentsphere.app.util.RentSphereImageRequests
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -72,6 +76,11 @@ fun SuperAdminConsoleScreen(
     onApproveItem: (RentalItem) -> Unit,
     onRejectItem: (RentalItem) -> Unit,
     onDeleteItem: (RentalItem) -> Unit,
+    onSuspendItem: (suspend (RentalItem, reason: String) -> Result<Unit>)? = null,
+    onReactivateItem: (suspend (RentalItem, reason: String) -> Result<Unit>)? = null,
+    onArchiveItem: (suspend (RentalItem, reason: String) -> Result<Unit>)? = null,
+    onPermanentDeleteItem: (suspend (RentalItem, reason: String) -> Result<Unit>)? = null,
+    onLoadListingLifecycleSummary: (suspend (itemId: String) -> Result<ListingLifecycleSummary>)? = null,
     onOverrideBookingStatus: (BookingRequest, BookingStatus, reason: String) -> Unit,
     onResolveDisputeRecord: suspend (disputeId: String, decision: String, deductionPaise: Long, summary: String, settleAfter: Boolean) -> Result<Unit>,
     onUpdateSupportTicket: suspend (ticketId: String, status: String, resolutionNotes: String, assignedAdminUid: String, internalNote: String) -> Result<Map<String, Any>>,
@@ -330,10 +339,28 @@ fun SuperAdminConsoleScreen(
                     items = allItems,
                     searchQuery = searchQuery,
                     canModerate = true,
+                    canViewBookings = true,
+                    canViewDisputes = true,
                     onInspectItem = { selectedDetailItem = it },
                     onApproveItem = onApproveItem,
                     onRejectItem = onRejectItem,
-                    onDeleteItem = onDeleteItem
+                    onSuspendItem = onSuspendItem,
+                    onReactivateItem = onReactivateItem,
+                    onArchiveItem = onArchiveItem,
+                    onPermanentDeleteItem = onPermanentDeleteItem ?: { item, _ ->
+                        onDeleteItem(item)
+                        Result.success(Unit)
+                    },
+                    onLoadListingLifecycleSummary = onLoadListingLifecycleSummary,
+                    onViewRelatedBookings = { item ->
+                        searchQuery = item.title
+                        selectedNav = "bookings"
+                    },
+                    onViewRelatedDisputes = { item ->
+                        searchQuery = item.title
+                        selectedNav = "disputes"
+                    },
+                    onStatusMessage = { statusBanner = it }
                 )
 
                 "stores" -> AdminStoresModule(
@@ -1053,23 +1080,87 @@ internal fun AdminOwnersKycModule(
     }
 }
 
+private enum class AdminListingLifecycleAction(
+    val title: String,
+    val buttonLabel: String,
+    val description: String,
+    val isDestructive: Boolean
+) {
+    SUSPEND(
+        title = "Suspend Listing",
+        buttonLabel = "Confirm Suspend",
+        description = "Immediately stops new bookings and hides this listing from public discovery while preserving all existing bookings, payments, deposits, and disputes.",
+        isDestructive = false
+    ),
+    ARCHIVE(
+        title = "Archive Listing",
+        buttonLabel = "Confirm Archive",
+        description = "Removes this listing from the public marketplace and blocks new bookings while preserving listing details, historical booking references, financial records, and audit logs.",
+        isDestructive = false
+    ),
+    REACTIVATE(
+        title = "Reactivate Listing",
+        buttonLabel = "Confirm Reactivate",
+        description = "Restores this listing to Approved status in the public marketplace after verifying owner KYC and inventory stock on the backend.",
+        isDestructive = false
+    ),
+    PERMANENT_DELETE(
+        title = "Permanent Delete",
+        buttonLabel = "Delete Permanently",
+        description = "Permanently deletes this listing only if backend validation confirms zero active/pending bookings, zero open disputes, zero outstanding payments/deposits/settlements, and zero retention records.",
+        isDestructive = true
+    )
+}
+
 @Composable
 internal fun AdminListingModerationModule(
     items: List<RentalItem>,
     searchQuery: String,
     canModerate: Boolean,
+    canViewBookings: Boolean = true,
+    canViewDisputes: Boolean = true,
     onInspectItem: (RentalItem) -> Unit,
     onApproveItem: (RentalItem) -> Unit,
     onRejectItem: (RentalItem) -> Unit,
-    onDeleteItem: (RentalItem) -> Unit
+    onSuspendItem: (suspend (RentalItem, reason: String) -> Result<Unit>)? = null,
+    onReactivateItem: (suspend (RentalItem, reason: String) -> Result<Unit>)? = null,
+    onArchiveItem: (suspend (RentalItem, reason: String) -> Result<Unit>)? = null,
+    onPermanentDeleteItem: (suspend (RentalItem, reason: String) -> Result<Unit>)? = null,
+    onLoadListingLifecycleSummary: (suspend (itemId: String) -> Result<ListingLifecycleSummary>)? = null,
+    onViewRelatedBookings: ((RentalItem) -> Unit)? = null,
+    onViewRelatedDisputes: ((RentalItem) -> Unit)? = null,
+    onStatusMessage: ((String) -> Unit)? = null
 ) {
-    var statusFilter by remember { mutableStateOf("PENDING") }
+    val scope = rememberCoroutineScope()
+    val listContext = LocalContext.current
+    var statusFilter by remember { mutableStateOf("ALL") }
+    var activeDialog by remember { mutableStateOf<Pair<RentalItem, AdminListingLifecycleAction>?>(null) }
+    var reasonInput by remember { mutableStateOf("") }
+    var isProcessing by remember { mutableStateOf(false) }
+    var isLoadingSummary by remember { mutableStateOf(false) }
+    var lifecycleSummary by remember { mutableStateOf<ListingLifecycleSummary?>(null) }
+    var dialogError by remember { mutableStateOf<String?>(null) }
+    var inlineFeedback by remember { mutableStateOf<String?>(null) }
+
+    val pendingCount = remember(items) {
+        items.count { it.effectiveModerationStatus == "PENDING_REVIEW" || it.effectiveModerationStatus == "CHANGES_REQUESTED" }
+    }
+    val approvedCount = remember(items) {
+        items.count { it.isApprovedByAdmin && it.effectiveModerationStatus == "APPROVED" }
+    }
+    val suspendedCount = remember(items) { items.count { it.isSuspendedListing } }
+    val archivedCount = remember(items) { items.count { it.isArchivedListing } }
+    val rejectedCount = remember(items) { items.count { it.effectiveModerationStatus == "REJECTED" } }
+
     val filtered = remember(items, statusFilter, searchQuery) {
         val q = searchQuery.trim()
         items.filter { item ->
             val stOk = when (statusFilter) {
-                "PENDING" -> !item.isApprovedByAdmin
-                "APPROVED" -> item.isApprovedByAdmin
+                "PENDING" -> item.effectiveModerationStatus == "PENDING_REVIEW" || item.effectiveModerationStatus == "CHANGES_REQUESTED"
+                "APPROVED" -> item.isApprovedByAdmin && item.effectiveModerationStatus == "APPROVED"
+                "SUSPENDED" -> item.isSuspendedListing
+                "ARCHIVED" -> item.isArchivedListing
+                "REJECTED" -> item.effectiveModerationStatus == "REJECTED"
                 else -> true
             }
             val searchOk = q.isBlank() ||
@@ -1081,42 +1172,129 @@ internal fun AdminListingModerationModule(
         }
     }
 
+    LaunchedEffect(activeDialog) {
+        val target = activeDialog ?: return@LaunchedEffect
+        val (item, action) = target
+        lifecycleSummary = null
+        dialogError = null
+        if (action == AdminListingLifecycleAction.PERMANENT_DELETE && onLoadListingLifecycleSummary != null) {
+            isLoadingSummary = true
+            onLoadListingLifecycleSummary(item.id)
+                .onSuccess { lifecycleSummary = it }
+                .onFailure { dialogError = it.localizedMessage }
+            isLoadingSummary = false
+        }
+    }
+
     LazyColumn(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("admin_listing_moderation_list"),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(selected = statusFilter == "PENDING", onClick = { statusFilter = "PENDING" }, label = { Text("Pending (${items.count { !it.isApprovedByAdmin }})") })
-                FilterChip(selected = statusFilter == "APPROVED", onClick = { statusFilter = "APPROVED" }, label = { Text("Approved (${items.count { it.isApprovedByAdmin }})") })
-                FilterChip(selected = statusFilter == "ALL", onClick = { statusFilter = "ALL" }, label = { Text("All (${items.size})") })
+        item(key = "listing_filters", contentType = "filter_bar") {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item(key = "f_all", contentType = "chip") {
+                    FilterChip(
+                        selected = statusFilter == "ALL",
+                        onClick = { statusFilter = "ALL" },
+                        label = { Text("All (${items.size})") }
+                    )
+                }
+                item(key = "f_pending", contentType = "chip") {
+                    FilterChip(
+                        selected = statusFilter == "PENDING",
+                        onClick = { statusFilter = "PENDING" },
+                        label = { Text("Pending Review ($pendingCount)") }
+                    )
+                }
+                item(key = "f_approved", contentType = "chip") {
+                    FilterChip(
+                        selected = statusFilter == "APPROVED",
+                        onClick = { statusFilter = "APPROVED" },
+                        label = { Text("Approved ($approvedCount)") }
+                    )
+                }
+                item(key = "f_suspended", contentType = "chip") {
+                    FilterChip(
+                        selected = statusFilter == "SUSPENDED",
+                        onClick = { statusFilter = "SUSPENDED" },
+                        label = { Text("Suspended ($suspendedCount)") }
+                    )
+                }
+                item(key = "f_archived", contentType = "chip") {
+                    FilterChip(
+                        selected = statusFilter == "ARCHIVED",
+                        onClick = { statusFilter = "ARCHIVED" },
+                        label = { Text("Archived ($archivedCount)") }
+                    )
+                }
+                item(key = "f_rejected", contentType = "chip") {
+                    FilterChip(
+                        selected = statusFilter == "REJECTED",
+                        onClick = { statusFilter = "REJECTED" },
+                        label = { Text("Rejected ($rejectedCount)") }
+                    )
+                }
+            }
+        }
+
+        if (!inlineFeedback.isNullOrBlank()) {
+            item(key = "listing_feedback", contentType = "feedback") {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(inlineFeedback.orEmpty(), style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                        IconButton(onClick = { inlineFeedback = null }, modifier = Modifier.size(24.dp)) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Dismiss", modifier = Modifier.size(15.dp))
+                        }
+                    }
+                }
             }
         }
 
         if (filtered.isEmpty()) {
-            item {
+            item(key = "listing_empty", contentType = "empty") {
                 RentSphereEmptyState(
                     icon = Icons.Rounded.Inventory2,
                     title = "No listings in this queue",
-                    description = "All submitted product listings have been reviewed."
+                    description = "No listings match the selected lifecycle status or search filter."
                 )
             }
         } else {
-            items(filtered, key = { it.id }) { item ->
+            items(filtered, key = { it.id }, contentType = { "admin_listing_card" }) { item ->
+                val badgeTone = when (item.effectiveModerationStatus) {
+                    "APPROVED" -> if (item.isApprovedByAdmin) StatusTone.SUCCESS else StatusTone.WARNING
+                    "SUSPENDED" -> StatusTone.WARNING
+                    "ARCHIVED" -> StatusTone.NEUTRAL
+                    "REJECTED" -> StatusTone.ERROR
+                    else -> StatusTone.WARNING
+                }
                 Card(
                     onClick = { onInspectItem(item) },
                     shape = RoundedCornerShape(14.dp),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("admin_listing_card_${item.id}")
                 ) {
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            val img = item.allDisplayImages().firstOrNull().orEmpty()
+                            val img = item.bestGridThumbnailUrl()
                             if (img.isNotBlank()) {
+                                val thumbReq = remember(img) {
+                                    RentSphereImageRequests.squareThumbnail(listContext, img, 160)
+                                }
                                 AsyncImage(
-                                    model = img,
+                                    model = thumbReq,
                                     contentDescription = item.title,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.size(56.dp).clip(RoundedCornerShape(10.dp)).background(MaterialTheme.colorScheme.background)
@@ -1129,20 +1307,320 @@ internal fun AdminListingModerationModule(
                                 Text("₹${item.dailyRateInr}/day • Deposit ₹${item.securityDepositInr} • Stock ${item.usableStock}/${item.totalStock}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
                             }
                             RentSphereStatusPill(
-                                text = if (item.isApprovedByAdmin) "APPROVED" else item.effectiveModerationStatus,
-                                tone = if (item.isApprovedByAdmin) StatusTone.SUCCESS else StatusTone.WARNING
+                                text = item.lifecycleBadgeLabel,
+                                tone = badgeTone
                             )
                         }
+
+                        if (item.moderationReason.isNotBlank() && (item.isSuspendedListing || item.isArchivedListing || item.effectiveModerationStatus == "REJECTED")) {
+                            Text(
+                                text = "Reason: ${item.moderationReason}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
                         if (canModerate) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                if (!item.isApprovedByAdmin) {
-                                    Button(onClick = { onApproveItem(item) }) { Text("Approve") }
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (!item.isApprovedByAdmin && !item.isSuspendedListing && !item.isArchivedListing) {
+                                    item(key = "act_approve", contentType = "btn") {
+                                        Button(
+                                            onClick = { onApproveItem(item) },
+                                            shape = RoundedCornerShape(10.dp)
+                                        ) { Text("Approve") }
+                                    }
+                                    item(key = "act_reject", contentType = "btn") {
+                                        OutlinedButton(
+                                            onClick = { onRejectItem(item) },
+                                            shape = RoundedCornerShape(10.dp)
+                                        ) { Text("Reject") }
+                                    }
                                 }
-                                OutlinedButton(onClick = { onRejectItem(item) }) { Text(if (item.isApprovedByAdmin) "Suspend" else "Reject") }
-                                OutlinedButton(
-                                    onClick = { onDeleteItem(item) },
-                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = ErrorRed)
-                                ) { Text("Remove") }
+                                if (item.isSuspendedListing || item.isArchivedListing) {
+                                    item(key = "act_reactivate", contentType = "btn") {
+                                        Button(
+                                            onClick = {
+                                                reasonInput = "Listing verified safe for marketplace reactivation."
+                                                activeDialog = item to AdminListingLifecycleAction.REACTIVATE
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.testTag("listing_reactivate_${item.id}")
+                                        ) { Text("Reactivate") }
+                                    }
+                                }
+                                if (!item.isSuspendedListing && !item.isArchivedListing) {
+                                    item(key = "act_suspend", contentType = "btn") {
+                                        OutlinedButton(
+                                            onClick = {
+                                                reasonInput = ""
+                                                activeDialog = item to AdminListingLifecycleAction.SUSPEND
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.testTag("listing_suspend_${item.id}")
+                                        ) { Text("Suspend") }
+                                    }
+                                }
+                                if (!item.isArchivedListing) {
+                                    item(key = "act_archive", contentType = "btn") {
+                                        OutlinedButton(
+                                            onClick = {
+                                                reasonInput = ""
+                                                activeDialog = item to AdminListingLifecycleAction.ARCHIVE
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier.testTag("listing_archive_${item.id}")
+                                        ) { Text("Archive") }
+                                    }
+                                }
+                                item(key = "act_delete", contentType = "btn") {
+                                    OutlinedButton(
+                                        onClick = {
+                                            reasonInput = ""
+                                            activeDialog = item to AdminListingLifecycleAction.PERMANENT_DELETE
+                                        },
+                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = ErrorRed),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.testTag("listing_delete_${item.id}")
+                                    ) { Text("Permanent Delete") }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    activeDialog?.let { (item, action) ->
+        val summary = lifecycleSummary
+        val isBlockedDelete = action == AdminListingLifecycleAction.PERMANENT_DELETE &&
+            summary != null && !summary.canPermanentlyDelete
+
+        Dialog(
+            onDismissRequest = { if (!isProcessing) activeDialog = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surface,
+                tonalElevation = 6.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .padding(20.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = action.title,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = if (action.isDestructive) ErrorRed else MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Listing: ${item.title} (${item.lifecycleBadgeLabel})",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = action.description,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    if (action == AdminListingLifecycleAction.PERMANENT_DELETE && isLoadingSummary) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                            Text("Validating bookings, disputes, payments, and settlements on backend...", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+
+                    if (isBlockedDelete && summary != null) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("listing_deletion_blockers_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "Permanent deletion is blocked by protected records",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Text("• Active bookings: ${summary.activeBookingsCount}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
+                                Text("• Pending requests: ${summary.pendingRequestsCount}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
+                                Text("• Open disputes: ${summary.openDisputesCount}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
+                                Text("• Outstanding settlements: ${summary.outstandingSettlementsCount}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
+                                if (summary.outstandingPaymentsCount > 0 || summary.outstandingDepositsCount > 0) {
+                                    Text(
+                                        "• Pending payments / held deposits: ${summary.outstandingPaymentsCount + summary.outstandingDepositsCount}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                }
+                                if (summary.completedBookingsCount > 0 || summary.legalRetentionRecordsCount > 0) {
+                                    Text(
+                                        "• Completed / financial retention records: ${maxOf(summary.completedBookingsCount, summary.legalRetentionRecordsCount)}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                }
+                                if (summary.summaryReason.isNotBlank()) {
+                                    Text(
+                                        text = summary.summaryReason,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                }
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.padding(top = 4.dp)
+                                ) {
+                                    if (canViewBookings && onViewRelatedBookings != null && (summary.activeBookingsCount + summary.pendingRequestsCount + summary.completedBookingsCount > 0)) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                activeDialog = null
+                                                onViewRelatedBookings(item)
+                                            },
+                                            modifier = Modifier.testTag("listing_blocker_view_bookings")
+                                        ) { Text("View Bookings") }
+                                    }
+                                    if (canViewDisputes && onViewRelatedDisputes != null && summary.openDisputesCount > 0) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                activeDialog = null
+                                                onViewRelatedDisputes(item)
+                                            },
+                                            modifier = Modifier.testTag("listing_blocker_view_disputes")
+                                        ) { Text("View Disputes") }
+                                    }
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (!item.isSuspendedListing) {
+                                        Button(
+                                            onClick = {
+                                                reasonInput = ""
+                                                activeDialog = item to AdminListingLifecycleAction.SUSPEND
+                                            },
+                                            modifier = Modifier.testTag("listing_blocker_suspend_instead")
+                                        ) { Text("Suspend Instead") }
+                                    }
+                                    if (!item.isArchivedListing) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                reasonInput = ""
+                                                activeDialog = item to AdminListingLifecycleAction.ARCHIVE
+                                            },
+                                            modifier = Modifier.testTag("listing_blocker_archive_instead")
+                                        ) { Text("Archive Instead") }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (!dialogError.isNullOrBlank() && !isBlockedDelete) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = dialogError.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+
+                    if (!isBlockedDelete) {
+                        OutlinedTextField(
+                            value = reasonInput,
+                            onValueChange = { reasonInput = it },
+                            label = { Text("Audit reason (minimum 5 characters)") },
+                            singleLine = false,
+                            maxLines = 3,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("listing_lifecycle_reason_input")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(
+                            enabled = !isProcessing,
+                            onClick = { activeDialog = null }
+                        ) { Text("Close") }
+
+                        if (!isBlockedDelete) {
+                            Spacer(Modifier.width(8.dp))
+                            Button(
+                                enabled = !isProcessing && !isLoadingSummary && reasonInput.trim().length >= 5,
+                                colors = if (action.isDestructive) {
+                                    ButtonDefaults.buttonColors(containerColor = ErrorRed)
+                                } else {
+                                    ButtonDefaults.buttonColors()
+                                },
+                                modifier = Modifier.testTag("listing_lifecycle_confirm_btn"),
+                                onClick = {
+                                    scope.launch {
+                                        isProcessing = true
+                                        dialogError = null
+                                        val cleanReason = reasonInput.trim()
+                                        val result: Result<Unit> = when (action) {
+                                            AdminListingLifecycleAction.SUSPEND ->
+                                                onSuspendItem?.invoke(item, cleanReason)
+                                                    ?: Result.failure(IllegalStateException("Suspend handler unavailable."))
+                                            AdminListingLifecycleAction.ARCHIVE ->
+                                                onArchiveItem?.invoke(item, cleanReason)
+                                                    ?: Result.failure(IllegalStateException("Archive handler unavailable."))
+                                            AdminListingLifecycleAction.REACTIVATE ->
+                                                onReactivateItem?.invoke(item, cleanReason)
+                                                    ?: Result.failure(IllegalStateException("Reactivate handler unavailable."))
+                                            AdminListingLifecycleAction.PERMANENT_DELETE ->
+                                                onPermanentDeleteItem?.invoke(item, cleanReason)
+                                                    ?: Result.failure(IllegalStateException("Delete handler unavailable."))
+                                        }
+                                        result.onSuccess {
+                                            val msg = when (action) {
+                                                AdminListingLifecycleAction.SUSPEND -> "Suspended \"${item.title}\". New bookings blocked; existing records preserved."
+                                                AdminListingLifecycleAction.ARCHIVE -> "Archived \"${item.title}\". Removed from marketplace; historical records retained."
+                                                AdminListingLifecycleAction.REACTIVATE -> "Reactivated \"${item.title}\" for public discovery."
+                                                AdminListingLifecycleAction.PERMANENT_DELETE -> "Permanently deleted \"${item.title}\"."
+                                            }
+                                            inlineFeedback = msg
+                                            onStatusMessage?.invoke(msg)
+                                            activeDialog = null
+                                        }.onFailure { err ->
+                                            if (err is ListingDeletionBlockedException) {
+                                                lifecycleSummary = err.summary
+                                            }
+                                            dialogError = err.localizedMessage ?: "Lifecycle action failed."
+                                        }
+                                        isProcessing = false
+                                    }
+                                }
+                            ) {
+                                Text(if (isProcessing) "Working..." else action.buttonLabel)
                             }
                         }
                     }

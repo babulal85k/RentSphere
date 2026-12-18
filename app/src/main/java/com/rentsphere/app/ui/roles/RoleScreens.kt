@@ -133,14 +133,17 @@ fun RenterStudioScreen(
     onCreateDispute: (suspend (bookingId: String, category: String, reason: String, description: String, disputedAmountPaise: Long, evidenceImages: List<String>) -> Result<Map<String, Any>>)? = null,
     onSubmitDisputeEvidence: (suspend (disputeId: String, notes: String, evidenceImages: List<String>) -> Result<Map<String, Any>>)? = null,
     onRespondToDispute: (suspend (disputeId: String, response: String, evidenceImages: List<String>) -> Result<Map<String, Any>>)? = null,
+    bookingsLoading: Boolean = false,
+    bookingsError: String? = null,
+    onRetryLoadBookings: (() -> Unit)? = null,
     onLogout: () -> Unit
 ) {
     var selectedTab by remember { mutableIntStateOf(0) } // 0: Dashboard & Calendar, 1: My Assets & Stock, 2: Bookings & Delivery, 3: Earnings & Payouts
     var isAddingItem by remember { mutableStateOf(false) }
 
     // Booking queue sorting: "FIRST_IN_FIRST" (FIFO - Earliest created first, latest in last) vs "LAST_IN_FIRST" (LIFO)
-    var bookingSortOrder by remember { mutableStateOf("FIRST_IN_FIRST") }
-    var bookingStatusFilter by remember { mutableStateOf<BookingStatus?>(null) }
+    var bookingSortOrder by remember { mutableStateOf("LAST_IN_FIRST") }
+    var bookingStatusFilter by remember { mutableStateOf<String?>(null) }
 
     // New Item Form State
     var title by remember { mutableStateOf("") }
@@ -537,7 +540,18 @@ fun RenterStudioScreen(
                     damageClaims = ownerDamageClaims,
                     onGoToAssets = { selectedTab = 1 },
                     onGoToBookings = { statusFilter ->
-                        bookingStatusFilter = statusFilter
+                        bookingStatusFilter = when (statusFilter) {
+                            BookingStatus.PENDING_APPROVAL, BookingStatus.PENDING_PAYMENT, BookingStatus.PAYMENT_FAILED -> "PENDING"
+                            BookingStatus.APPROVED_AWAITING_PICKUP, BookingStatus.READY_FOR_HANDOVER -> "PICKUP"
+                            BookingStatus.ACTIVE_IN_USE -> "ACTIVE"
+                            BookingStatus.RETURN_REQUESTED, BookingStatus.RETURN_SCHEDULED, BookingStatus.RETURN_IN_TRANSIT,
+                            BookingStatus.RETURN_RECEIVED, BookingStatus.RETURN_INSPECTION_PENDING, BookingStatus.RETURN_INSPECTED,
+                            BookingStatus.DEPOSIT_SETTLEMENT_PENDING -> "RETURNS"
+                            BookingStatus.COMPLETED, BookingStatus.COMPLETED_RETURNED -> "COMPLETED"
+                            BookingStatus.DECLINED, BookingStatus.CANCELLED, BookingStatus.EXPIRED -> "DECLINED"
+                            BookingStatus.DISPUTED -> "DISPUTED"
+                            null -> null
+                        }
                         selectedTab = 2
                     },
                     onGoToEarnings = { selectedTab = 3 },
@@ -1075,12 +1089,39 @@ fun RenterStudioScreen(
                 }
 
                 2 -> {
-                    // Bookings & Delivery Tab (FIFO / LIFO + Filters + Manual/Provider Tracking)
+                    // Bookings & Delivery Tab (All lifecycle states + FIFO/LIFO + Error/Retry)
                     val filteredBookings = remember(incomingBookings, bookingStatusFilter, bookingSortOrder) {
-                        val baseList = if (bookingStatusFilter == null) {
-                            incomingBookings
-                        } else {
-                            incomingBookings.filter { it.status == bookingStatusFilter }
+                        val baseList = when (bookingStatusFilter) {
+                            "PENDING" -> incomingBookings.filter {
+                                it.status == BookingStatus.PENDING_APPROVAL ||
+                                    it.status == BookingStatus.PENDING_PAYMENT ||
+                                    it.status == BookingStatus.PAYMENT_FAILED
+                            }
+                            "PICKUP" -> incomingBookings.filter {
+                                it.status == BookingStatus.APPROVED_AWAITING_PICKUP ||
+                                    it.status == BookingStatus.READY_FOR_HANDOVER
+                            }
+                            "ACTIVE" -> incomingBookings.filter { it.status == BookingStatus.ACTIVE_IN_USE }
+                            "RETURNS" -> incomingBookings.filter {
+                                it.status == BookingStatus.RETURN_REQUESTED ||
+                                    it.status == BookingStatus.RETURN_SCHEDULED ||
+                                    it.status == BookingStatus.RETURN_IN_TRANSIT ||
+                                    it.status == BookingStatus.RETURN_RECEIVED ||
+                                    it.status == BookingStatus.RETURN_INSPECTION_PENDING ||
+                                    it.status == BookingStatus.RETURN_INSPECTED ||
+                                    it.status == BookingStatus.DEPOSIT_SETTLEMENT_PENDING
+                            }
+                            "COMPLETED" -> incomingBookings.filter {
+                                it.status == BookingStatus.COMPLETED ||
+                                    it.status == BookingStatus.COMPLETED_RETURNED
+                            }
+                            "DECLINED" -> incomingBookings.filter {
+                                it.status == BookingStatus.DECLINED ||
+                                    it.status == BookingStatus.CANCELLED ||
+                                    it.status == BookingStatus.EXPIRED
+                            }
+                            "DISPUTED" -> incomingBookings.filter { it.status == BookingStatus.DISPUTED }
+                            else -> incomingBookings
                         }
                         if (bookingSortOrder == "FIRST_IN_FIRST") {
                             baseList.sortedBy { if (it.createdAt > 0L) it.createdAt else Long.MAX_VALUE }
@@ -1105,8 +1146,8 @@ fun RenterStudioScreen(
                             }
                         }
 
-                        // Header info card with sort and filter controls
-                        item {
+                        // Header info card with sort, refresh and full lifecycle filter controls
+                        item(key = "owner_bookings_controls") {
                             Card(
                                 shape = RoundedCornerShape(16.dp),
                                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)),
@@ -1121,13 +1162,23 @@ fun RenterStudioScreen(
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             Icon(Icons.Rounded.SwapVert, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
                                             Spacer(Modifier.width(6.dp))
-                                            Text("Queue & Order Sorting", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
+                                            Text("Booking Requests & Queue", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleSmall)
                                         }
-                                        Badge(
-                                            containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                                        ) {
-                                            Text(if (bookingSortOrder == "FIRST_IN_FIRST") "FIFO (First In First)" else "LIFO (Last In First)")
+                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Badge(
+                                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                            ) {
+                                                Text(if (bookingSortOrder == "FIRST_IN_FIRST") "FIFO" else "Newest")
+                                            }
+                                            if (onRetryLoadBookings != null) {
+                                                IconButton(
+                                                    onClick = onRetryLoadBookings,
+                                                    modifier = Modifier.size(32.dp)
+                                                ) {
+                                                    Icon(Icons.Rounded.Refresh, contentDescription = "Refresh bookings", modifier = Modifier.size(18.dp))
+                                                }
+                                            }
                                         }
                                     }
 
@@ -1137,73 +1188,89 @@ fun RenterStudioScreen(
                                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
                                         FilterChip(
+                                            selected = bookingSortOrder == "LAST_IN_FIRST",
+                                            onClick = { bookingSortOrder = "LAST_IN_FIRST" },
+                                            leadingIcon = { Icon(Icons.Rounded.South, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                            label = { Text("Newest First") },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        FilterChip(
                                             selected = bookingSortOrder == "FIRST_IN_FIRST",
                                             onClick = { bookingSortOrder = "FIRST_IN_FIRST" },
                                             leadingIcon = { Icon(Icons.Rounded.North, contentDescription = null, modifier = Modifier.size(16.dp)) },
                                             label = { Text("First In First (FIFO)") },
                                             modifier = Modifier.weight(1f)
                                         )
-                                        FilterChip(
-                                            selected = bookingSortOrder == "LAST_IN_FIRST",
-                                            onClick = { bookingSortOrder = "LAST_IN_FIRST" },
-                                            leadingIcon = { Icon(Icons.Rounded.South, contentDescription = null, modifier = Modifier.size(16.dp)) },
-                                            label = { Text("Last In First (LIFO)") },
-                                            modifier = Modifier.weight(1f)
-                                        )
                                     }
 
-                                    // Status filter chips
-                                    ScrollableTabRow(
-                                        selectedTabIndex = when (bookingStatusFilter) {
-                                            null -> 0
-                                            BookingStatus.PENDING_APPROVAL -> 1
-                                            BookingStatus.APPROVED_AWAITING_PICKUP -> 2
-                                            BookingStatus.ACTIVE_IN_USE -> 3
-                                            BookingStatus.COMPLETED_RETURNED -> 4
-                                            BookingStatus.DECLINED -> 5
-                                            else -> 0
-                                        },
-                                        edgePadding = 0.dp,
-                                        divider = {},
-                                        indicator = {}
-                                    ) {
-                                        FilterChip(
-                                            selected = bookingStatusFilter == null,
-                                            onClick = { bookingStatusFilter = null },
-                                            label = { Text("All (${incomingBookings.size})") },
-                                            modifier = Modifier.padding(end = 6.dp)
-                                        )
-                                        FilterChip(
-                                            selected = bookingStatusFilter == BookingStatus.PENDING_APPROVAL,
-                                            onClick = { bookingStatusFilter = if (bookingStatusFilter == BookingStatus.PENDING_APPROVAL) null else BookingStatus.PENDING_APPROVAL },
-                                            label = { Text("Pending (${incomingBookings.count { it.status == BookingStatus.PENDING_APPROVAL }})") },
-                                            modifier = Modifier.padding(end = 6.dp)
-                                        )
-                                        FilterChip(
-                                            selected = bookingStatusFilter == BookingStatus.APPROVED_AWAITING_PICKUP,
-                                            onClick = { bookingStatusFilter = if (bookingStatusFilter == BookingStatus.APPROVED_AWAITING_PICKUP) null else BookingStatus.APPROVED_AWAITING_PICKUP },
-                                            label = { Text("Pickup Ready (${incomingBookings.count { it.status == BookingStatus.APPROVED_AWAITING_PICKUP }})") },
-                                            modifier = Modifier.padding(end = 6.dp)
-                                        )
-                                        FilterChip(
-                                            selected = bookingStatusFilter == BookingStatus.ACTIVE_IN_USE,
-                                            onClick = { bookingStatusFilter = if (bookingStatusFilter == BookingStatus.ACTIVE_IN_USE) null else BookingStatus.ACTIVE_IN_USE },
-                                            label = { Text("Active (${incomingBookings.count { it.status == BookingStatus.ACTIVE_IN_USE }})") },
-                                            modifier = Modifier.padding(end = 6.dp)
-                                        )
-                                        FilterChip(
-                                            selected = bookingStatusFilter == BookingStatus.COMPLETED_RETURNED,
-                                            onClick = { bookingStatusFilter = if (bookingStatusFilter == BookingStatus.COMPLETED_RETURNED) null else BookingStatus.COMPLETED_RETURNED },
-                                            label = { Text("Completed (${incomingBookings.count { it.status == BookingStatus.COMPLETED_RETURNED }})") },
-                                            modifier = Modifier.padding(end = 6.dp)
-                                        )
+                                    val ownerBuckets = listOf(
+                                        null to "All (${incomingBookings.size})",
+                                        "PENDING" to "Pending (${incomingBookings.count { it.status == BookingStatus.PENDING_APPROVAL || it.status == BookingStatus.PENDING_PAYMENT || it.status == BookingStatus.PAYMENT_FAILED }})",
+                                        "PICKUP" to "Pickup Ready (${incomingBookings.count { it.status == BookingStatus.APPROVED_AWAITING_PICKUP || it.status == BookingStatus.READY_FOR_HANDOVER }})",
+                                        "ACTIVE" to "Active (${incomingBookings.count { it.status == BookingStatus.ACTIVE_IN_USE }})",
+                                        "RETURNS" to "Returns (${incomingBookings.count { it.status == BookingStatus.RETURN_REQUESTED || it.status == BookingStatus.RETURN_SCHEDULED || it.status == BookingStatus.RETURN_IN_TRANSIT || it.status == BookingStatus.RETURN_RECEIVED || it.status == BookingStatus.RETURN_INSPECTION_PENDING || it.status == BookingStatus.RETURN_INSPECTED || it.status == BookingStatus.DEPOSIT_SETTLEMENT_PENDING }})",
+                                        "COMPLETED" to "Completed (${incomingBookings.count { it.status == BookingStatus.COMPLETED || it.status == BookingStatus.COMPLETED_RETURNED }})",
+                                        "DECLINED" to "Declined (${incomingBookings.count { it.status == BookingStatus.DECLINED || it.status == BookingStatus.CANCELLED || it.status == BookingStatus.EXPIRED }})",
+                                        "DISPUTED" to "Disputed (${incomingBookings.count { it.status == BookingStatus.DISPUTED }})"
+                                    )
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        items(ownerBuckets, key = { it.first ?: "ALL" }) { (bucketKey, label) ->
+                                            FilterChip(
+                                                selected = bookingStatusFilter == bucketKey,
+                                                onClick = {
+                                                    bookingStatusFilter = if (bookingStatusFilter == bucketKey) null else bucketKey
+                                                },
+                                                label = { Text(label) }
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
 
-                        if (filteredBookings.isEmpty()) {
-                            item {
+                        if (!bookingsError.isNullOrBlank()) {
+                            item(key = "owner_bookings_error") {
+                                Card(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+                                ) {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(
+                                            "Could not load booking requests",
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                        Text(
+                                            bookingsError,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                        if (onRetryLoadBookings != null) {
+                                            Button(onClick = onRetryLoadBookings) { Text("Retry") }
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (bookingsLoading && incomingBookings.isEmpty()) {
+                            item(key = "owner_bookings_loading") {
+                                Box(
+                                    modifier = Modifier.fillMaxWidth().padding(32.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        CircularProgressIndicator()
+                                        Text("Loading booking requests...", style = MaterialTheme.typography.bodySmall)
+                                    }
+                                }
+                            }
+                        } else if (filteredBookings.isEmpty()) {
+                            item(key = "owner_bookings_empty") {
                                 Card(
                                     modifier = Modifier.fillMaxWidth(),
                                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
@@ -1219,7 +1286,7 @@ fun RenterStudioScreen(
                                             fontWeight = FontWeight.Bold
                                         )
                                         Text(
-                                            if (bookingStatusFilter != null) "Try selecting another status tab above." else "Incoming borrower requests will appear here with OTP verification controls.",
+                                            if (bookingStatusFilter != null) "Try selecting another status filter above." else "Incoming borrower requests will appear here with approval and OTP handover controls.",
                                             style = MaterialTheme.typography.bodySmall,
                                             textAlign = TextAlign.Center
                                         )
